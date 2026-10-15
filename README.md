@@ -42,10 +42,6 @@ addons/         sqlite, postgres, and valkey
 test/           end-to-end fixtures
 ```
 
-## Extensions
-
-`extensions` in `lacho.toml` is a list of shared libraries. A library exports `lacho_extension_init` and registers for events the server already has. With nothing listed, the server behaves as shipped.
-
 ## License
 
 [Apache License 2.0](LICENSE).
