@@ -1,0 +1,47 @@
+[package]
+name = "lacho-core"
+description = "Lacho control plane: orgs, apps, deploys, domains, certificates, keys, env, limits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+brotli = "8"
+chrono.workspace = true
+flate2 = "1"
+futures-util.workspace = true
+hex.workspace = true
+hickory-resolver = "0.24"
+hmac.workspace = true
+http.workspace = true
+http-body-util = "0.1"
+instant-acme = "0.8"
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+libloading = "0.8"
+lacho-guest-io.workspace = true
+lacho-runtime.workspace = true
+rand.workspace = true
+rcgen = "0.13"
+schemars = "1"
+reqwest = { workspace = true, features = ["rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "uuid"] }
+subtle.workspace = true
+tar = "0.4"
+tokio.workspace = true
+tower.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+tower.workspace = true
+wat = "1"

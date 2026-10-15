@@ -1,0 +1,15 @@
+[package]
+name = "lacho-sqlite"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "SQLite addon for Lacho apps (WASI)"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+lacho-addon-protocol = { path = "../../crates/addon-abi" }
+rusqlite = { version = "0.32", features = ["bundled"] }

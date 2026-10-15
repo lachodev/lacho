@@ -1,0 +1,10 @@
+[package]
+name = "lacho-addon-protocol"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Generic compact binary ABI shared by Lacho addon WASMs and guest adapters"
+
+[lib]
+path = "src/lib.rs"

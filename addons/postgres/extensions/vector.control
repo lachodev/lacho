@@ -1,0 +1,6 @@
+# SQL-only stub for Electric WASI PGlite (no pgvector .so).
+# Formbricks Prisma uses CREATE EXTENSION vector + vector(512) columns.
+comment = 'vector data type (Lacho SQL-only stub)'
+default_version = '0.8.0'
+relocatable = true
+trusted = true

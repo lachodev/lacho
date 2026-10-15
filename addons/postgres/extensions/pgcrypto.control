@@ -1,0 +1,7 @@
+# SQL-only stub for Electric WASI PGlite (no OpenSSL / .so).
+# Real Postgres apps often `CREATE EXTENSION pgcrypto` for gen_random_uuid();
+# that function is in core PostgreSQL ≥13, so the extension only needs to exist.
+comment = 'cryptographic functions (Lacho SQL-only stub)'
+default_version = '1.3'
+relocatable = true
+trusted = true

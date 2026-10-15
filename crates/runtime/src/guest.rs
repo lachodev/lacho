@@ -1,0 +1,904 @@
+//! One live guest instance plus the addons attached to it.
+//!
+//! The guest ABI is event-driven (see `lacho_guest_io::abi`). Guest exports:
+//! - `memory`, `cabi_realloc(old_ptr, old_len, align, new_len) -> ptr`
+//! - `lacho_start(task, kind, ptr, len)`: start a task (boot, request, command)
+//! - `lacho_wake(op, status, ptr, len)`: an operation the guest submitted is done
+//! - `lacho_cancel(task)`: drop a task the host gave up on
+//! - optional `_initialize` (wasi reactor ctors)
+//!
+//! Imports: `lacho_host::{submit, finish, abandon}`. They only record what
+//! the guest asked for; the host acts on it after the call returns. Each
+//! call into the guest runs until every task is done or waiting on the host,
+//! so one instance has many requests in flight and runs one call at a time.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::{Bytes, BytesMut};
+use lacho_guest_io::abi;
+use serde::Serialize;
+use wasmtime::{
+    Caller, Engine, Instance, InstancePre, Linker, Memory, Module, Store, Trap, TypedFunc,
+};
+use wasmtime_wasi::preview1::{self, WasiP1Ctx};
+use wasmtime_wasi::{
+    async_trait, HostOutputStream, StdoutStream, StreamError, Subscribe, WasiCtxBuilder,
+};
+
+use crate::addons::{self, AddonBundle};
+use crate::egress::FetchCallContext;
+use crate::limits::EffectiveLimits;
+use crate::memory_budget::AppMemoryBudget;
+use crate::ops::{self, OpEnv};
+use crate::{app_logs, cabi_xfer, snapshot, vfs};
+
+/// Engine epoch tick. Call deadlines are counted in ticks.
+pub(crate) const EPOCH_TICK_MS: u64 = 10;
+
+/// Fuel set before each guest call. Fuel meters CPU; it is not a limit.
+const CALL_FUEL: u64 = u64::MAX / 4;
+
+/// Tasks one instance holds at once. More are refused with 503.
+const MAX_TASKS: usize = 4096;
+
+pub struct HostState {
+    pub(crate) wasi: WasiP1Ctx,
+    pub(crate) memory_budget: AppMemoryBudget,
+    /// Reused `cabi_realloc` slot for host→guest copies.
+    pub(crate) cabi_xfer_ptr: i32,
+    pub(crate) cabi_xfer_cap: i32,
+    next_op: u32,
+    /// Largest `finish` payload the host accepts.
+    max_output: u64,
+    turn: Turn,
+}
+
+/// What the guest asked for during one call.
+#[derive(Default)]
+pub(crate) struct Turn {
+    pub finished: Vec<Finished>,
+    pub submitted: Vec<Submitted>,
+    pub abandoned: Vec<u32>,
+    pub fuel_used: u64,
+}
+
+pub(crate) struct Finished {
+    pub task: u32,
+    pub result: Result<Vec<u8>, String>,
+}
+
+pub(crate) struct Submitted {
+    pub op: u32,
+    pub kind: i32,
+    pub payload: Vec<u8>,
+}
+
+/// Captures guest stdout/stderr for the app log. Capped between drains.
+#[derive(Clone, Default)]
+pub(crate) struct LogCapture {
+    buffer: Arc<Mutex<BytesMut>>,
+}
+
+const LOG_CAPTURE_CAP: usize = 256 * 1024;
+
+impl LogCapture {
+    fn take(&self) -> String {
+        let mut buf = self.buffer.lock().expect("log capture poisoned");
+        let text = String::from_utf8_lossy(buf.as_ref()).into_owned();
+        buf.clear();
+        text
+    }
+}
+
+impl HostOutputStream for LogCapture {
+    fn write(&mut self, bytes: Bytes) -> Result<(), StreamError> {
+        let mut buf = self.buffer.lock().expect("log capture poisoned");
+        if buf.len() >= LOG_CAPTURE_CAP {
+            return Ok(());
+        }
+        let room = LOG_CAPTURE_CAP - buf.len();
+        let chunk = &bytes.as_ref()[..bytes.len().min(room)];
+        buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), StreamError> {
+        Ok(())
+    }
+
+    fn check_write(&mut self) -> Result<usize, StreamError> {
+        Ok(usize::MAX)
+    }
+}
+
+#[async_trait]
+impl Subscribe for LogCapture {
+    async fn ready(&mut self) {}
+}
+
+impl StdoutStream for LogCapture {
+    fn stream(&self) -> Box<dyn HostOutputStream> {
+        Box::new(self.clone())
+    }
+
+    fn isatty(&self) -> bool {
+        false
+    }
+}
+
+fn guest_bytes(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> Result<Vec<u8>> {
+    if len < 0 {
+        bail!("negative length");
+    }
+    let memory = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .context("guest has no memory export")?;
+    let mut out = vec![0u8; len as usize];
+    memory
+        .read(&*caller, ptr as usize, &mut out)
+        .context("read guest memory")?;
+    Ok(out)
+}
+
+/// The host imports every guest may use. Built once per engine.
+pub(crate) fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
+    let mut linker: Linker<HostState> = Linker::new(engine);
+    preview1::add_to_linker_sync(&mut linker, |s: &mut HostState| &mut s.wasi)
+        .context("link WASI preview1")?;
+    linker.func_wrap(
+        "lacho_host",
+        "submit",
+        |mut c: Caller<'_, HostState>, kind: i32, ptr: i32, len: i32| -> Result<i32> {
+            let payload = guest_bytes(&mut c, ptr, len)?;
+            let data = c.data_mut();
+            let op = next_id(&mut data.next_op);
+            data.turn.submitted.push(Submitted { op, kind, payload });
+            Ok(op as i32)
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "finish",
+        |mut c: Caller<'_, HostState>, task: i32, status: i32, ptr: i32, len: i32| -> Result<()> {
+            let max = c.data().max_output;
+            let result = if len as u64 > max {
+                Err(format!("response too large: {len} bytes (max {max})"))
+            } else {
+                let bytes = guest_bytes(&mut c, ptr, len)?;
+                if status == abi::STATUS_OK {
+                    Ok(bytes)
+                } else {
+                    Err(String::from_utf8_lossy(&bytes).into_owned())
+                }
+            };
+            c.data_mut().turn.finished.push(Finished {
+                task: task as u32,
+                result,
+            });
+            Ok(())
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "abandon",
+        |mut c: Caller<'_, HostState>, op: i32| {
+            c.data_mut().turn.abandoned.push(op as u32);
+        },
+    )?;
+    Ok(linker)
+}
+
+const REQUIRED_EXPORTS: &[&str] = &[
+    "memory",
+    "cabi_realloc",
+    "lacho_start",
+    "lacho_wake",
+    "lacho_cancel",
+];
+
+/// Reject modules that cannot run as a guest before they replace a live deploy.
+pub(crate) fn validate_module(linker: &Linker<HostState>, module: &Module) -> Result<()> {
+    for name in REQUIRED_EXPORTS {
+        if module.get_export(name).is_none() {
+            bail!("guest is missing export `{name}` (build it with the Lacho SDK)");
+        }
+    }
+    linker
+        .instantiate_pre(module)
+        .context("guest imports something Lacho does not provide")?;
+    Ok(())
+}
+
+/// A compiled guest for one deploy.
+pub(crate) struct LoadedGuest {
+    pub deploy_id: String,
+    pub runtime_id: String,
+    pub pre: InstancePre<HostState>,
+    pub vfs: Option<Arc<vfs::VfsStore>>,
+}
+
+/// Why a task did not produce a result.
+#[derive(Debug)]
+pub enum GuestFailure {
+    /// The request deadline passed, or one guest call ran past it.
+    Timeout,
+    /// Memory limit refused growth.
+    Memory,
+    Trap(anyhow::Error),
+    /// The guest finished the task with an error or an unusable result.
+    BadReply(anyhow::Error),
+    /// The instance holds as many tasks as it may.
+    Busy,
+    /// The instance was stopped (slept, restarted, or failed) before or
+    /// while the task ran.
+    Stopped,
+}
+
+impl std::fmt::Display for GuestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GuestFailure::Timeout => f.write_str("request timed out"),
+            GuestFailure::Memory => f.write_str("memory limit reached"),
+            GuestFailure::Trap(e) => write!(f, "guest trapped: {e:#}"),
+            GuestFailure::BadReply(e) => write!(f, "bad guest reply: {e:#}"),
+            GuestFailure::Busy => f.write_str("too many requests in flight"),
+            GuestFailure::Stopped => f.write_str("the app stopped while handling this request"),
+        }
+    }
+}
+
+impl std::error::Error for GuestFailure {}
+
+impl GuestFailure {
+    /// True when the instance may hold half-applied state and must not serve again.
+    pub fn poisons_instance(&self) -> bool {
+        matches!(
+            self,
+            GuestFailure::Timeout | GuestFailure::Memory | GuestFailure::Trap(_)
+        )
+    }
+
+    fn classify(err: anyhow::Error) -> Self {
+        if let Some(Trap::Interrupt) = err.downcast_ref::<Trap>() {
+            return GuestFailure::Timeout;
+        }
+        let text = format!("{err:#}").to_ascii_lowercase();
+        if text.contains("forcing a memory growth failure")
+            || text.contains("memory limit")
+            || text.contains("out of memory")
+        {
+            return GuestFailure::Memory;
+        }
+        GuestFailure::Trap(err)
+    }
+
+    /// The same failure for another task that was in flight on the instance.
+    pub(crate) fn again(&self) -> Self {
+        match self {
+            GuestFailure::Timeout => GuestFailure::Timeout,
+            GuestFailure::Memory => GuestFailure::Memory,
+            GuestFailure::Busy => GuestFailure::Busy,
+            GuestFailure::Stopped => GuestFailure::Stopped,
+            GuestFailure::Trap(e) => GuestFailure::Trap(anyhow!("{e:#}")),
+            GuestFailure::BadReply(e) => GuestFailure::BadReply(anyhow!("{e:#}")),
+        }
+    }
+}
+
+/// Memory held by one part of a warm slot.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MemoryPart {
+    pub kind: String,
+    pub memory_bytes: u64,
+}
+
+pub(crate) type TaskResult = Result<Vec<u8>, GuestFailure>;
+
+struct GuestInstance {
+    store: Store<HostState>,
+    instance: Instance,
+    memory: Memory,
+    realloc: TypedFunc<(i32, i32, i32, i32), i32>,
+    start: TypedFunc<(i32, i32, i32, i32), ()>,
+    wake: TypedFunc<(i32, i32, i32, i32), ()>,
+    cancel: TypedFunc<i32, ()>,
+    logs: LogCapture,
+    runtime_id: String,
+}
+
+/// A warm app: the guest (absent for addon-only slots), its addons, and the
+/// tasks and operations in flight.
+pub(crate) struct Warm {
+    app_id: String,
+    durable_dir: PathBuf,
+    limits: EffectiveLimits,
+    addons: Arc<AddonBundle>,
+    guest: Option<GuestInstance>,
+    ops: Arc<OpEnv>,
+    /// Shares the refusal flag with the stores' budgets.
+    memory_probe: AppMemoryBudget,
+    tasks: HashMap<u32, SyncSender<TaskResult>>,
+    live_ops: HashSet<u32>,
+    next_task: u32,
+    /// Set once the instance failed or left the warm set. Late results are dropped.
+    closed: bool,
+}
+
+pub(crate) struct WakeInput<'a> {
+    pub engine: &'a Engine,
+    pub app_id: &'a str,
+    pub durable_dir: &'a Path,
+    pub limits: EffectiveLimits,
+    pub guest: Option<Arc<LoadedGuest>>,
+    pub addon_modules: &'a addons::AddonModules,
+    pub budget: AppMemoryBudget,
+    pub env: HashMap<String, String>,
+    pub fetch_ctx: FetchCallContext,
+}
+
+/// Snap labels for the guest's reusable transfer slot.
+const LABEL_XFER_PTR: &str = "xfer_ptr";
+const LABEL_XFER_CAP: &str = "xfer_cap";
+
+/// Restoring a snap that fills the remaining budget leaves no room for the
+/// next request to grow.
+const RESTORE_HEADROOM: usize = 1024 * 1024;
+
+impl Warm {
+    pub(crate) fn wake(input: WakeInput<'_>) -> Result<Warm> {
+        let WakeInput {
+            engine,
+            app_id,
+            durable_dir,
+            limits,
+            guest,
+            addon_modules,
+            budget,
+            mut env,
+            fetch_ctx,
+        } = input;
+        let started = Instant::now();
+        let deploy_id = guest
+            .as_ref()
+            .map(|g| g.deploy_id.clone())
+            .unwrap_or_default();
+        let memory_probe = budget.fork();
+
+        let snap_bytes = snapshot::image_bytes_on_disk(durable_dir) as usize;
+        let restore_images =
+            snap_bytes == 0 || budget.remaining().saturating_sub(RESTORE_HEADROOM) >= snap_bytes;
+
+        let addons = Arc::new(
+            AddonBundle::wake_all(
+                engine,
+                addon_modules,
+                durable_dir,
+                app_id,
+                &deploy_id,
+                &limits.addons,
+                &budget.fork(),
+                restore_images,
+            )
+            .with_context(|| format!("wake addons for {app_id}"))?,
+        );
+        addons::inject_env(&mut env, &limits.addons);
+        let ops = Arc::new(OpEnv {
+            app_id: app_id.to_string(),
+            fetch: fetch_ctx,
+            addons: Arc::clone(&addons),
+            vfs: guest.as_ref().and_then(|g| g.vfs.clone()),
+        });
+
+        let guest = match guest {
+            None => None,
+            Some(loaded) => Some(
+                GuestInstance::wake(
+                    &loaded,
+                    app_id,
+                    durable_dir,
+                    &limits,
+                    budget,
+                    env,
+                    &ops,
+                    restore_images,
+                )
+                .inspect_err(|_| addons.prepare_drop())?,
+            ),
+        };
+        tracing::info!(
+            "{app_id}: woke in {:.1}ms ({})",
+            started.elapsed().as_secs_f64() * 1000.0,
+            if guest.is_some() {
+                "guest"
+            } else {
+                "addons only"
+            }
+        );
+        Ok(Warm {
+            app_id: app_id.to_string(),
+            durable_dir: durable_dir.to_path_buf(),
+            limits,
+            addons,
+            guest,
+            ops,
+            memory_probe,
+            tasks: HashMap::new(),
+            live_ops: HashSet::new(),
+            next_task: 0,
+            closed: false,
+        })
+    }
+
+    fn refine(&self, failure: GuestFailure) -> GuestFailure {
+        let refused = self.memory_probe.take_refused();
+        match failure {
+            GuestFailure::Trap(_) if refused => GuestFailure::Memory,
+            other => other,
+        }
+    }
+
+    pub(crate) fn has_guest(&self) -> bool {
+        self.guest.is_some()
+    }
+
+    pub(crate) fn addons(&self) -> &Arc<AddonBundle> {
+        &self.addons
+    }
+
+    pub(crate) fn op_env(&self) -> Arc<OpEnv> {
+        Arc::clone(&self.ops)
+    }
+
+    /// No task in flight and no operation the guest still waits for.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.tasks.is_empty() && self.live_ops.is_empty()
+    }
+
+    pub(crate) fn memory_parts(&self) -> Vec<MemoryPart> {
+        let mut parts = Vec::new();
+        if let Some(g) = &self.guest {
+            parts.push(MemoryPart {
+                kind: "app".into(),
+                memory_bytes: g.memory.data_size(&g.store) as u64,
+            });
+        }
+        parts.extend(
+            self.addons
+                .memory_by_kind()
+                .into_iter()
+                .map(|(kind, n)| MemoryPart {
+                    kind,
+                    memory_bytes: n as u64,
+                }),
+        );
+        parts
+    }
+
+    /// Start a task. Its result is sent on `done`. Returns the task id and
+    /// the operations the guest submitted.
+    pub(crate) fn start(
+        &mut self,
+        kind: i32,
+        input: &[u8],
+        done: SyncSender<TaskResult>,
+    ) -> Result<(u32, Turn), GuestFailure> {
+        if self.closed {
+            return Err(GuestFailure::Stopped);
+        }
+        if self.tasks.len() >= MAX_TASKS {
+            return Err(GuestFailure::Busy);
+        }
+        let timeout = self.limits.request_timeout_ms;
+        let max_output = self.limits.http_response.max(16 * 1024 * 1024);
+        let Some(g) = self.guest.as_mut() else {
+            return Err(GuestFailure::BadReply(anyhow!("app has no guest")));
+        };
+        let task = next_id(&mut self.next_task);
+        self.tasks.insert(task, done);
+        let start = g.start.clone();
+        let turn = g.enter(
+            &self.durable_dir,
+            &self.app_id,
+            timeout,
+            max_output,
+            input,
+            |s, ptr, len| start.call(s, (task as i32, kind, ptr, len)),
+        );
+        self.settle(turn).map(|t| (task, t))
+    }
+
+    /// Deliver an operation's result. Results for operations the guest
+    /// abandoned are dropped.
+    pub(crate) fn deliver(
+        &mut self,
+        op: u32,
+        status: i32,
+        payload: &[u8],
+    ) -> Result<Turn, GuestFailure> {
+        if self.closed || !self.live_ops.remove(&op) {
+            return Ok(Turn::default());
+        }
+        let timeout = self.limits.request_timeout_ms;
+        let max_output = self.limits.http_response.max(16 * 1024 * 1024);
+        let Some(g) = self.guest.as_mut() else {
+            return Ok(Turn::default());
+        };
+        let wake = g.wake.clone();
+        let turn = g.enter(
+            &self.durable_dir,
+            &self.app_id,
+            timeout,
+            max_output,
+            payload,
+            |s, ptr, len| wake.call(s, (op as i32, status, ptr, len)),
+        );
+        self.settle(turn)
+    }
+
+    /// Drop a task the host stopped waiting for.
+    pub(crate) fn cancel(&mut self, task: u32) -> Result<Turn, GuestFailure> {
+        if self.tasks.remove(&task).is_none() || self.closed {
+            return Ok(Turn::default());
+        }
+        let timeout = self.limits.request_timeout_ms;
+        let max_output = self.limits.http_response.max(16 * 1024 * 1024);
+        let Some(g) = self.guest.as_mut() else {
+            return Ok(Turn::default());
+        };
+        let cancel = g.cancel.clone();
+        let turn = g.enter(
+            &self.durable_dir,
+            &self.app_id,
+            timeout,
+            max_output,
+            &[],
+            |s, _, _| cancel.call(s, task as i32),
+        );
+        self.settle(turn)
+    }
+
+    /// Apply a turn: answer finished tasks and track submitted operations.
+    fn settle(&mut self, turn: Result<Turn>) -> Result<Turn, GuestFailure> {
+        let turn = match turn {
+            Ok(t) => t,
+            Err(e) => {
+                let failure = self.refine(GuestFailure::classify(e));
+                let _ = app_logs::append(&self.durable_dir, "error", "host", &failure.to_string());
+                return Err(failure);
+            }
+        };
+        for s in &turn.submitted {
+            self.live_ops.insert(s.op);
+        }
+        for op in &turn.abandoned {
+            self.live_ops.remove(op);
+        }
+        for f in &turn.finished {
+            if let Some(done) = self.tasks.remove(&f.task) {
+                let result = f.result.clone().map_err(|e| {
+                    let _ = app_logs::append(
+                        &self.durable_dir,
+                        "error",
+                        "host",
+                        &format!("request failed: {e}"),
+                    );
+                    GuestFailure::BadReply(anyhow!(e))
+                });
+                let _ = done.try_send(result);
+            }
+        }
+        Ok(turn)
+    }
+
+    /// Fail every task in flight and refuse new work.
+    pub(crate) fn close(&mut self, failure: Option<&GuestFailure>) {
+        self.closed = true;
+        self.live_ops.clear();
+        for (_, done) in self.tasks.drain() {
+            let f = failure
+                .map(GuestFailure::again)
+                .unwrap_or(GuestFailure::Stopped);
+            let _ = done.try_send(Err(f));
+        }
+    }
+
+    /// Dump guest + addon images. `None` when cancelled, stopped, or while
+    /// work is in flight: an image holds no half-done task.
+    pub(crate) fn dump_images(
+        &mut self,
+        deploy_id: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<Vec<(PathBuf, Vec<u8>)>>> {
+        if self.closed || !self.is_quiet() {
+            return Ok(None);
+        }
+        let mut files = Vec::new();
+        if let Some(g) = self.guest.as_mut() {
+            let mut meta = snapshot::SnapshotMeta {
+                deploy_id: deploy_id.to_string(),
+                runtime_id: g.runtime_id.clone(),
+                labels: Default::default(),
+            };
+            meta.set_label(LABEL_XFER_PTR, g.store.data().cabi_xfer_ptr as i64);
+            meta.set_label(LABEL_XFER_CAP, g.store.data().cabi_xfer_cap as i64);
+            match snapshot::dump(&mut g.store, &g.instance, &meta, cancel)? {
+                snapshot::DumpResult::Cancelled => return Ok(None),
+                snapshot::DumpResult::Bytes(bytes) => {
+                    files.push((snapshot::image_path(&self.durable_dir, "guest"), bytes));
+                }
+            }
+        }
+        match self.addons.dump_all(&self.durable_dir, deploy_id, cancel)? {
+            None => return Ok(None),
+            Some(more) => files.extend(more),
+        }
+        Ok(Some(files))
+    }
+
+    /// Clean shutdown of addons. Call only once the slot left the warm set.
+    pub(crate) fn prepare_drop(&mut self) {
+        self.close(None);
+        self.addons.prepare_drop();
+    }
+}
+
+impl GuestInstance {
+    #[allow(clippy::too_many_arguments)]
+    fn wake(
+        loaded: &LoadedGuest,
+        app_id: &str,
+        durable_dir: &Path,
+        limits: &EffectiveLimits,
+        budget: AppMemoryBudget,
+        env: HashMap<String, String>,
+        ops: &OpEnv,
+        restore_images: bool,
+    ) -> Result<Self> {
+        let logs = LogCapture::default();
+        let wasi = WasiCtxBuilder::new()
+            .stdout(logs.clone())
+            .stderr(logs.clone())
+            .build_p1();
+        let mut store = Store::new(
+            loaded.pre.module().engine(),
+            HostState {
+                wasi,
+                memory_budget: budget,
+                cabi_xfer_ptr: 0,
+                cabi_xfer_cap: 0,
+                next_op: 0,
+                max_output: 16 * 1024 * 1024,
+                turn: Turn::default(),
+            },
+        );
+        store.limiter(|s| &mut s.memory_budget);
+        store.set_fuel(CALL_FUEL)?;
+        store.epoch_deadline_trap();
+        store.set_epoch_deadline(ticks(limits.boot_timeout_ms));
+
+        let instance = loaded
+            .pre
+            .instantiate(&mut store)
+            .context("instantiate guest")?;
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .context("guest has no memory export")?;
+        let mut guest = GuestInstance {
+            realloc: instance.get_typed_func(&mut store, "cabi_realloc")?,
+            start: instance.get_typed_func(&mut store, "lacho_start")?,
+            wake: instance.get_typed_func(&mut store, "lacho_wake")?,
+            cancel: instance.get_typed_func(&mut store, "lacho_cancel")?,
+            store,
+            instance,
+            memory,
+            logs,
+            runtime_id: loaded.runtime_id.clone(),
+        };
+
+        let snap = snapshot::image_path(durable_dir, "guest");
+        if restore_images && snap.exists() {
+            match guest.try_restore(&snap, &loaded.deploy_id) {
+                Ok(true) => return Ok(guest),
+                Ok(false) => {}
+                Err(e) => {
+                    // A partial restore leaves the heap undefined. Start over.
+                    let _ = snapshot::invalidate_guest(durable_dir);
+                    return Err(e).context("guest snapshot restore failed; image discarded");
+                }
+            }
+        }
+        guest.boot(durable_dir, app_id, limits, &env, ops)?;
+        Ok(guest)
+    }
+
+    /// `Ok(false)` when the image belongs to another deploy or module build.
+    fn try_restore(&mut self, snap: &Path, deploy_id: &str) -> Result<bool> {
+        let meta = match snapshot::peek_meta(snap) {
+            Ok(m) => m,
+            Err(_) => return Ok(false),
+        };
+        if meta.deploy_id != deploy_id || meta.runtime_id != self.runtime_id {
+            return Ok(false);
+        }
+        snapshot::restore(&mut self.store, &self.instance, snap)?;
+        let data = self.store.data_mut();
+        data.cabi_xfer_ptr = meta.label(LABEL_XFER_PTR).unwrap_or(0) as i32;
+        data.cabi_xfer_cap = meta.label(LABEL_XFER_CAP).unwrap_or(0) as i32;
+        Ok(true)
+    }
+
+    /// Fresh boot: wasi ctors, then the boot task with the app's env. The
+    /// boot task's operations run here, one after another.
+    fn boot(
+        &mut self,
+        durable_dir: &Path,
+        app_id: &str,
+        limits: &EffectiveLimits,
+        env: &HashMap<String, String>,
+        ops: &OpEnv,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(limits.boot_timeout_ms);
+        let result = self.run_boot(durable_dir, app_id, limits, env, ops, deadline);
+        self.drain_logs(durable_dir, app_id);
+        if let Err(e) = &result {
+            let _ = app_logs::append(durable_dir, "error", "host", &format!("boot failed: {e:#}"));
+        }
+        result?;
+        tracing::info!(
+            "{app_id}: booted in {:.1}ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(())
+    }
+
+    fn run_boot(
+        &mut self,
+        durable_dir: &Path,
+        app_id: &str,
+        limits: &EffectiveLimits,
+        env: &HashMap<String, String>,
+        ops: &OpEnv,
+        deadline: Instant,
+    ) -> Result<()> {
+        if let Ok(f) = self
+            .instance
+            .get_typed_func::<(), ()>(&mut self.store, "_initialize")
+        {
+            f.call(&mut self.store, ()).context("_initialize trapped")?;
+        }
+        let left = || {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .max(1) as u64
+        };
+        let input = serde_json::to_vec(env).context("encode env")?;
+        let start = self.start.clone();
+        let mut turn = self.enter(
+            durable_dir,
+            app_id,
+            left(),
+            1024 * 1024,
+            &input,
+            |s, ptr, len| start.call(s, (0, abi::TASK_INIT, ptr, len)),
+        )?;
+        let mut queue: VecDeque<Submitted> = VecDeque::new();
+        loop {
+            if let Some(done) = turn.finished.iter().find(|f| f.task == 0) {
+                return done
+                    .result
+                    .clone()
+                    .map(|_| ())
+                    .map_err(|e| anyhow!("init failed: {e}"));
+            }
+            queue.extend(turn.submitted.drain(..));
+            queue.retain(|s| !turn.abandoned.contains(&s.op));
+            let Some(next) = queue.pop_front() else {
+                bail!("init stopped without finishing; it waits on nothing");
+            };
+            if Instant::now() >= deadline {
+                bail!("init did not finish within {}ms", limits.boot_timeout_ms);
+            }
+            let (status, payload) = ops::run(ops, next.kind, &next.payload);
+            let wake = self.wake.clone();
+            turn = self.enter(
+                durable_dir,
+                app_id,
+                left(),
+                1024 * 1024,
+                &payload,
+                |s, ptr, len| wake.call(s, (next.op as i32, status, ptr, len)),
+            )?;
+        }
+    }
+
+    /// Copy `input` into the guest, run `f(ptr, len)`, and collect what the
+    /// guest asked for. Logs are drained after every call.
+    fn enter(
+        &mut self,
+        durable_dir: &Path,
+        app_id: &str,
+        timeout_ms: u64,
+        max_output: u64,
+        input: &[u8],
+        f: impl FnOnce(&mut Store<HostState>, i32, i32) -> Result<()>,
+    ) -> Result<Turn> {
+        self.store.set_fuel(CALL_FUEL)?;
+        self.store.set_epoch_deadline(ticks(timeout_ms));
+        self.store.data_mut().max_output = max_output;
+        let len: i32 = input.len().try_into().context("input too large")?;
+        let ptr = if len == 0 {
+            0
+        } else {
+            let ptr = cabi_xfer::ensure_store(&self.realloc, &mut self.store, len)?;
+            self.memory
+                .write(&mut self.store, ptr as usize, input)
+                .context("write input into guest memory")?;
+            ptr
+        };
+        let rc = f(&mut self.store, ptr, len);
+        let used = CALL_FUEL.saturating_sub(self.store.get_fuel().unwrap_or(0));
+        let mut turn = std::mem::take(&mut self.store.data_mut().turn);
+        turn.fuel_used = used;
+        self.drain_logs(durable_dir, app_id);
+        rc.map(|_| turn)
+    }
+
+    fn drain_logs(&self, durable_dir: &Path, app_id: &str) {
+        let text = self.logs.take();
+        if text.is_empty() {
+            return;
+        }
+        if let Err(e) = app_logs::append_text(durable_dir, "console", &text) {
+            tracing::warn!("{app_id}: log write failed: {e:#}");
+        }
+    }
+}
+
+/// Positive i32 ids, wrapping. Task 0 is the boot task.
+fn next_id(n: &mut u32) -> u32 {
+    *n = if *n >= i32::MAX as u32 { 1 } else { *n + 1 };
+    *n
+}
+
+fn ticks(timeout_ms: u64) -> u64 {
+    timeout_ms.div_ceil(EPOCH_TICK_MS).max(1) + 1
+}
+
+/// Shared cache key for `fetch_ctx.last_used_ms`.
+pub(crate) fn new_last_used(now: u64) -> Arc<AtomicU64> {
+    Arc::new(AtomicU64::new(now))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticks_round_up_and_add_one() {
+        assert_eq!(ticks(0), 2);
+        assert_eq!(ticks(10), 2);
+        assert_eq!(ticks(11), 3);
+        assert_eq!(ticks(30_000), 3001);
+    }
+
+    #[test]
+    fn interrupt_is_a_timeout_and_traps_poison() {
+        let epoch = anyhow::Error::from(Trap::Interrupt);
+        assert!(matches!(
+            GuestFailure::classify(epoch),
+            GuestFailure::Timeout
+        ));
+        let other = anyhow::anyhow!("unreachable");
+        assert!(GuestFailure::classify(other).poisons_instance());
+        assert!(!GuestFailure::BadReply(anyhow!("x")).poisons_instance());
+    }
+}

@@ -1,0 +1,65 @@
+# Rust / Cargo
+**/target/
+**/*.rs.bk
+**/*.profraw
+**/*.profdata
+
+# Built guest artifacts (rebuilt via docs/BUILD.md)
+**/dist/
+host/dist/
+control/dist/
+edge/dist/
+
+# JS build deps
+runtime/js/node_modules/
+runtime/js/**/node_modules/
+apps/dashboard/node_modules/
+dashboard/node_modules/
+apps/dashboard/.nuxt/
+apps/dashboard/.output/
+apps/dashboard/data/
+runtime/js/test/.cache/
+runtime/js/test/node-compat/vendor/node/
+runtime/js/test/node-compat/vendor/meta.json
+runtime/js/test/node-compat/vendor/last-report.json
+runtime/js/test/node-compat/vendor/ref-cache.json
+runtime/js/test/node-compat/.javy-work/
+**/.build/
+**/.nuxt/
+**/.output/
+**/.next/
+runtime/js/test/fixtures/**/out/
+
+# Local toolchain downloads (re-fetch with BUILD.md steps)
+.toolchain/
+
+# Local e2e / control-api scratch state
+.e2e-control-api/
+
+# Runtime state (created by lacho-host during dev/bench)
+data/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+
+# Editors / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# test scratch state
+test/.work/
+test/.cache/
+test/node_modules/
+*.log
+/tmp/

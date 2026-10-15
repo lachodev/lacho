@@ -1,0 +1,460 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use lacho_runtime::{AppLimits, Runtime, UsageLimits};
+use serde_json::Value;
+use sqlx::SqlitePool;
+use tokio::sync::Mutex;
+
+use crate::builder::{Builder, PrebuiltBuilder};
+use crate::certs::{build_cert_issuer, CertIssuer};
+use crate::config::Config;
+use crate::db::{self, AppKind};
+use crate::dns::{DnsChecker, HickoryDnsChecker};
+use crate::dns01::{spawn_acme_dns, Dns01Publisher, MemoryDns01Publisher};
+use crate::edge_state::{EdgeState, Route, Site};
+use crate::events::Events;
+use crate::extensions::Extensions;
+use crate::limits::{self, Scope};
+
+/// Org that owns the apps declared in `lacho.toml`.
+pub const SYSTEM_ORG_ID: &str = "system";
+
+/// Everything the control plane owns. Cheap to clone.
+#[derive(Clone)]
+pub struct Core {
+    pub db: SqlitePool,
+    pub config: Arc<Config>,
+    pub runtime: Runtime,
+    pub edge: EdgeState,
+    pub dns: Arc<dyn DnsChecker>,
+    pub certs: Arc<dyn CertIssuer>,
+    pub builder: Arc<dyn Builder>,
+    pub events: Events,
+    pub extensions: Extensions,
+    /// One build at a time; one open deploy per app is enforced by the schema.
+    pub(crate) build_lock: Arc<Mutex<()>>,
+}
+
+impl Core {
+    /// Open the state DB (it must be migrated), wire TLS issuance to the edge
+    /// state, and bring the runtime in line with the DB.
+    pub async fn open(config: Config, runtime: Runtime) -> anyhow::Result<Self> {
+        let db = db::connect_db(&config.database_url()).await?;
+        let edge = EdgeState::new();
+        let dns01: Option<Arc<dyn Dns01Publisher>> = match config.acme_dns_listen {
+            Some(addr) => {
+                let store = Arc::new(MemoryDns01Publisher::new());
+                spawn_acme_dns(store.clone(), addr, &config.public_base);
+                Some(store)
+            }
+            None => None,
+        };
+        let certs = build_cert_issuer(
+            &config.tls_mode,
+            config.acme.clone(),
+            Arc::new(edge.clone()),
+            dns01,
+        )?;
+        let core = Core {
+            dns: Arc::new(HickoryDnsChecker::new(&config.dns_nameservers)),
+            db,
+            config: Arc::new(config),
+            runtime,
+            edge,
+            certs,
+            builder: Arc::new(PrebuiltBuilder),
+            events: Events::new(),
+            extensions: Extensions::new(),
+            build_lock: Arc::new(Mutex::new(())),
+        };
+        let n = db::fail_interrupted_deploys(&core.db).await?;
+        if n > 0 {
+            tracing::info!("marked {n} interrupted deploy(s) as failed");
+        }
+        let n = db::fail_interrupted_runs(&core.db).await?;
+        if n > 0 {
+            tracing::info!("marked {n} interrupted run(s) as failed");
+        }
+        core.ensure_system_apps().await?;
+        core.reconcile_runtime().await?;
+        core.reconcile_routes().await?;
+        crate::tls::load_stored_certs(&core).await?;
+        core.attach_api_origin();
+        Ok(core)
+    }
+
+    pub fn with_builder(mut self, builder: Arc<dyn Builder>) -> Self {
+        self.builder = builder;
+        self.attach_api_origin();
+        self
+    }
+
+    pub fn with_extensions(mut self, extensions: Extensions) -> Self {
+        self.extensions = extensions;
+        self
+    }
+
+    /// Start TLS issuance and renewal loops.
+    pub fn spawn_background(&self) {
+        crate::tls::spawn_loops(self.clone());
+    }
+
+    /// Run a blocking runtime call off the async workers.
+    pub async fn rt<R, F>(&self, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&Runtime) -> anyhow::Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let rt = self.runtime.clone();
+        tokio::task::spawn_blocking(move || f(&rt))
+            .await
+            .context("runtime task panicked")?
+    }
+
+    pub fn work_dir(&self, org_id: &str, app_id: &str) -> PathBuf {
+        self.config.data_dir.join("work").join(org_id).join(app_id)
+    }
+
+    // ------------------------------------------------------------------
+    // Startup reconciliation
+    // ------------------------------------------------------------------
+
+    async fn ensure_system_apps(&self) -> anyhow::Result<()> {
+        if self.config.system_apps.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("INSERT INTO orgs (id, name) VALUES (?, 'Lacho') ON CONFLICT(id) DO NOTHING")
+            .bind(SYSTEM_ORG_ID)
+            .execute(&self.db)
+            .await?;
+        for app in &self.config.system_apps {
+            if db::org_id_for_app(&self.db, &app.app_id).await?.is_some() {
+                sqlx::query("UPDATE apps SET kind = 'system', name = ? WHERE app_id = ?")
+                    .bind(&app.name)
+                    .bind(&app.app_id)
+                    .execute(&self.db)
+                    .await?;
+                continue;
+            }
+            let created = db::create_app(
+                &self.db,
+                SYSTEM_ORG_ID,
+                &app.app_id,
+                &app.name,
+                &crate::state::merge_policy(None),
+                &self.config.public_host_for_app(&app.app_id),
+                &self.config.public_url_for_app(&app.app_id),
+                AppKind::System,
+            )
+            .await?;
+            tracing::info!(app_id = %created.app_id, "system app created");
+        }
+        Ok(())
+    }
+
+    /// Deploy each system app from its configured source when it has no release yet.
+    pub async fn deploy_system_apps(&self) -> anyhow::Result<()> {
+        for app in &self.config.system_apps {
+            let Some(source) = &app.source else {
+                continue;
+            };
+            if !source.is_dir() {
+                tracing::warn!(
+                    app_id = %app.app_id,
+                    path = %source.display(),
+                    "system app source is missing; skip first deploy"
+                );
+                continue;
+            }
+            let stored = db::get_app(&self.db, SYSTEM_ORG_ID, &app.app_id, &self.config).await?;
+            if stored.current_deploy_id.is_some() {
+                continue;
+            }
+            let deploy_id = uuid::Uuid::new_v4().to_string();
+            let label = format!("filesystem:{}", source.display());
+            let job = crate::jobs::DeployJob {
+                deploy_id: deploy_id.clone(),
+                org_id: stored.org_id.clone(),
+                app_id: stored.app_id.clone(),
+                source: crate::jobs::SourceSpec {
+                    source: Some("filesystem".into()),
+                    path: Some(source.display().to_string()),
+                    ..Default::default()
+                },
+                prepared: Some(source.clone()),
+                keep_prepared: true,
+                env: None,
+            };
+            match db::insert_deploy(&self.db, &deploy_id, &stored.app_id, &label).await? {
+                db::InsertDeploy::AlreadyOpen(open) => {
+                    tracing::info!(app_id = %stored.app_id, deploy_id = %open.id, "system app deploy already running");
+                    self.wait_deploy(&open.id).await?;
+                }
+                db::InsertDeploy::Created => {
+                    self.events.status(
+                        crate::events::JobKind::Deploy,
+                        &deploy_id,
+                        &stored.app_id,
+                        "queued",
+                    );
+                    tracing::info!(app_id = %stored.app_id, deploy_id = %deploy_id, path = %source.display(), "system app first deploy");
+                    crate::jobs::spawn_deploy(self.clone(), job);
+                    self.wait_deploy(&deploy_id).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn wait_deploy(&self, deploy_id: &str) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        loop {
+            let d = db::get_deploy(&self.db, deploy_id).await?;
+            if d.status == "live" {
+                return Ok(());
+            }
+            if crate::events::is_terminal(&d.status) {
+                anyhow::bail!(
+                    "system app deploy {deploy_id} {}: {}",
+                    d.status,
+                    d.error_message.as_deref().unwrap_or("no error")
+                );
+            }
+            if std::time::Instant::now() > deadline {
+                anyhow::bail!("system app deploy {deploy_id} timed out");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Bind every app to its org, install env keys, apply policies and limits.
+    async fn reconcile_runtime(&self) -> anyhow::Result<()> {
+        let rows: Vec<(String, String, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT app_id, org_id, limits_json, env_key FROM apps")
+                .fetch_all(&self.db)
+                .await?;
+        let org_limits = limits::list(&self.db, Scope::Org).await?;
+        let app_limits = limits::list(&self.db, Scope::App).await?;
+        self.rt(move |rt| {
+            for (org_id, l) in org_limits {
+                rt.set_org_limits(&org_id, l.limits)?;
+            }
+            for (app_id, org_id, policy, env_key) in rows {
+                rt.bind_app(&app_id, &org_id)?;
+                if let Some(key) = env_key.filter(|k| !k.is_empty()) {
+                    rt.install_env_key(&app_id, &key)?;
+                }
+                let policy: Value = policy
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or(Value::Null);
+                rt.set_policy(&app_id, &runtime_policy(&policy)?)?;
+            }
+            for (app_id, l) in app_limits {
+                rt.set_app_limits(&app_id, l.limits)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn reconcile_routes(&self) -> anyhow::Result<()> {
+        let mut rows = db::list_routing_snapshot(&self.db).await?;
+        for app in &self.config.system_apps {
+            let static_routes = db::app_static_routes(&self.db, &app.app_id).await?;
+            for host in &app.hosts {
+                rows.push(db::RouteRow {
+                    host: host.clone(),
+                    app_id: app.app_id.clone(),
+                    static_routes: static_routes.clone(),
+                });
+            }
+        }
+        let mut sites: HashMap<String, Arc<Site>> = HashMap::new();
+        let mut routes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let site = match sites.get(&row.app_id) {
+                Some(s) => s.clone(),
+                None => {
+                    let s = Arc::new(self.site(&row.app_id, row.static_routes));
+                    sites.insert(row.app_id.clone(), s.clone());
+                    s
+                }
+            };
+            routes.push((
+                row.host,
+                Route {
+                    app_id: row.app_id,
+                    site,
+                },
+            ));
+        }
+        self.edge.reconcile(routes);
+        Ok(())
+    }
+
+    fn site(&self, app_id: &str, files: Vec<String>) -> Site {
+        let Some(manifest) = self.runtime.manifest(app_id).ok().flatten() else {
+            return Site::default();
+        };
+        let static_dir = self
+            .runtime
+            .current_release(app_id)
+            .map(|r| r.join("static"))
+            .filter(|_| manifest.static_dir);
+        Site {
+            static_dir,
+            files: files.into_iter().collect(),
+            guest: manifest.guest.is_some(),
+            spa: manifest.spa,
+            static_prefixes: manifest.static_prefixes,
+            guest_prefixes: manifest.guest_prefixes,
+            not_found: manifest
+                .not_found
+                .map(|p| format!("/{}", p.trim_start_matches('/'))),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // App lifecycle
+    // ------------------------------------------------------------------
+
+    /// Make a freshly created app runnable: org binding, env key, policy, route.
+    pub async fn activate_app(
+        &self,
+        org_id: &str,
+        app_id: &str,
+        policy: &Value,
+    ) -> anyhow::Result<()> {
+        let env_key = db::app_env_key(&self.db, app_id).await?;
+        let over = runtime_policy(policy)?;
+        let (org, app) = (org_id.to_string(), app_id.to_string());
+        self.rt(move |rt| {
+            rt.bind_app(&app, &org)?;
+            rt.install_env_key(&app, &env_key)?;
+            rt.set_policy(&app, &over)
+        })
+        .await?;
+        self.reconcile_routes().await
+    }
+
+    /// Validate and apply a stored policy blob. Addon changes restart the slot.
+    pub async fn apply_policy(&self, app_id: &str, policy: &Value) -> anyhow::Result<()> {
+        let over = runtime_policy(policy)?;
+        let app = app_id.to_string();
+        self.rt(move |rt| rt.set_policy(&app, &over)).await
+    }
+
+    pub async fn restart_app(&self, app_id: &str) -> anyhow::Result<()> {
+        let app = app_id.to_string();
+        self.rt(move |rt| {
+            rt.reload(&app);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remove addon data, runtime state, routes and certs. The DB row is the caller's.
+    pub async fn remove_app_runtime(
+        &self,
+        app_id: &str,
+        addon_kinds: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let cert_hosts = db::list_app_cert_hostnames(&self.db, app_id).await?;
+        let app = app_id.to_string();
+        self.rt(move |rt| {
+            for kind in &addon_kinds {
+                rt.remove_addon_data(&app, kind)?;
+            }
+            rt.delete_app(&app)
+        })
+        .await?;
+        for host in cert_hosts {
+            self.edge.delete_cert(&host);
+        }
+        Ok(())
+    }
+
+    pub async fn remove_addon(&self, app_id: &str, kind: &str) -> anyhow::Result<()> {
+        let (app, kind) = (app_id.to_string(), kind.to_string());
+        self.rt(move |rt| rt.remove_addon_data(&app, &kind)).await
+    }
+
+    // ------------------------------------------------------------------
+    // Env
+    // ------------------------------------------------------------------
+
+    pub async fn set_env(&self, app_id: &str, env: HashMap<String, String>) -> anyhow::Result<()> {
+        let app = app_id.to_string();
+        self.rt(move |rt| rt.set_env(&app, env).map(|_| ())).await
+    }
+
+    pub async fn delete_env(&self, app_id: &str, keys: Option<Vec<String>>) -> anyhow::Result<()> {
+        let app = app_id.to_string();
+        self.rt(move |rt| {
+            let keys = match keys {
+                Some(k) => k,
+                None => rt.env_meta(&app)?.keys,
+            };
+            rt.delete_env(&app, &keys).map(|_| ())
+        })
+        .await
+    }
+
+    pub async fn env_meta(&self, app_id: &str) -> anyhow::Result<lacho_runtime::EnvMeta> {
+        let app = app_id.to_string();
+        self.rt(move |rt| rt.env_meta(&app)).await
+    }
+
+    pub async fn env_values(&self, app_id: &str) -> anyhow::Result<HashMap<String, String>> {
+        let app = app_id.to_string();
+        self.rt(move |rt| rt.env_values(&app)).await
+    }
+
+    // ------------------------------------------------------------------
+    // Limits
+    // ------------------------------------------------------------------
+
+    pub async fn set_limits(
+        &self,
+        scope: Scope,
+        id: &str,
+        value: UsageLimits,
+        locked: Option<bool>,
+    ) -> anyhow::Result<limits::StoredLimits> {
+        if scope == Scope::App {
+            if let Some(org_id) = db::org_id_for_app(&self.db, id).await? {
+                let org = limits::get(&self.db, Scope::Org, &org_id).await?;
+                let over = value.exceeds(&org.limits);
+                if !over.is_empty() {
+                    anyhow::bail!("app limit exceeds org limit: {}", over.join(", "));
+                }
+            }
+        }
+        let stored = limits::put(&self.db, scope, id, &value, locked).await?;
+        let id = id.to_string();
+        let l = stored.limits.clone();
+        self.rt(move |rt| match scope {
+            Scope::Org => rt.set_org_limits(&id, l),
+            Scope::App => rt.set_app_limits(&id, l),
+        })
+        .await?;
+        Ok(stored)
+    }
+}
+
+/// The stored policy blob is the runtime's `AppLimits` JSON.
+pub fn runtime_policy(policy: &Value) -> anyhow::Result<AppLimits> {
+    if policy.is_null() {
+        return Ok(AppLimits::default());
+    }
+    let mut policy = policy.clone();
+    if let Some(obj) = policy.as_object_mut() {
+        obj.remove("state");
+    }
+    serde_json::from_value(policy).context("invalid limits")
+}

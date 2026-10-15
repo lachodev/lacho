@@ -1,0 +1,395 @@
+//! Lacho's execution layer: warm Wasmtime guests with addons, idle snapshots,
+//! and usage metering.
+//!
+//! Every method on [`Runtime`] blocks until its own result is ready; other
+//! requests to the same app run meanwhile. Async callers run them on
+//! `spawn_blocking`; dropping a guest store on a Tokio worker panics.
+
+mod addons;
+mod app_id;
+mod app_logs;
+mod artifacts;
+mod cabi_xfer;
+mod egress;
+mod env_crypto;
+mod guest;
+pub mod limits;
+mod memory_budget;
+mod ops;
+pub mod orgs;
+mod policy;
+mod pool;
+mod secrets;
+mod serve;
+mod snapshot;
+mod sqlite_job;
+mod vfs;
+mod workers;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, Linker, PoolingAllocationConfig};
+
+pub use app_id::{validate_app_id, validate_app_id_reason, MAX_APP_ID_LEN};
+pub use app_logs::LogLine;
+pub use artifacts::{valid_deploy_id, DeployOptions, GuestManifest, Manifest};
+pub use egress::{EgressBlocklistConfig, EgressConfig, LocalOrigin};
+pub use env_crypto::generate_key as generate_env_key;
+pub use guest::{GuestFailure, MemoryPart};
+pub use limits::{AddonSpec, AppLimits, EffectiveLimits, OnLimit, ResolvedLimits, UsageLimits};
+pub use orgs::{AppUsage, Denied, LimitHit};
+pub use pool::{AppUsageReport, OrgUsageReport, RuntimeStats};
+pub use secrets::{valid_env_name, EnvMeta, MAX_ENV_KEYS};
+pub use serve::{Reply, Request, ServeError, ServeMeta};
+
+pub(crate) use guest::HostState;
+
+/// Epoch deadline for addon stores: effectively none. Addon calls are bounded
+/// by the guest request that made them.
+pub(crate) const ADDON_EPOCH_DEADLINE: u64 = 1 << 40;
+
+/// wasm32 maximum for one linear memory. Pooling needs a number; usage limits are the quota.
+const WASM32_MAX_LINEAR_MEMORY: u64 = 4 * 1024 * 1024 * 1024;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Clone)]
+pub struct RuntimeConfig {
+    /// `{data_root}/{org}/{app}/` holds each app's releases, env, logs and addon data.
+    pub data_root: PathBuf,
+    /// Pooling slots (guest and addon instances together).
+    pub max_instances: u32,
+    /// Warm slots kept before idle LRU eviction.
+    pub warm_max: usize,
+    /// Total linear memory across every org. `None` = no host cap.
+    pub host_memory_bytes: Option<u64>,
+    pub defaults: EffectiveLimits,
+    pub egress: EgressConfig,
+    /// Addon kind → wasm file. A kind that is not listed does not exist.
+    pub addon_wasm: HashMap<String, PathBuf>,
+    /// Compiled addon modules, keyed by wasm hash and engine. `None` =
+    /// `{data_root}/.cache/modules`.
+    pub module_cache: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+pub struct Runtime {
+    pub(crate) inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
+    pub cfg: RuntimeConfig,
+    pub engine: Engine,
+    pub linker: Linker<HostState>,
+    pub addon_modules: addons::AddonModules,
+    pub egress: Arc<egress::EgressGate>,
+    pub orgs: Arc<orgs::OrgTable>,
+    pub warm: Mutex<HashMap<String, pool::Slot>>,
+    /// One per app: held while its slot is created or torn down, so two
+    /// instances never open the same addon data at once.
+    pub gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub guests: Mutex<HashMap<String, Arc<guest::LoadedGuest>>>,
+    pub metrics: pool::Metrics,
+    pub workers: workers::Workers,
+}
+
+pub fn build_engine(max_instances: u32) -> Result<Engine> {
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    config.epoch_interruption(true);
+    config.memory_init_cow(true);
+    config.max_wasm_stack(8 * 1024 * 1024);
+    config.static_memory_maximum_size(WASM32_MAX_LINEAR_MEMORY);
+    config.memory_guard_size(64 * 1024);
+
+    let mut pool = PoolingAllocationConfig::default();
+    pool.total_core_instances(max_instances);
+    pool.total_memories(max_instances);
+    pool.total_tables(max_instances);
+    pool.total_gc_heaps(max_instances);
+    pool.max_memory_size(WASM32_MAX_LINEAR_MEMORY as usize);
+    pool.max_unused_warm_slots(max_instances);
+    config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    Engine::new(&config).context("build Wasmtime engine")
+}
+
+impl Runtime {
+    pub fn new(cfg: RuntimeConfig) -> Result<Self> {
+        let engine = build_engine(cfg.max_instances)?;
+        let linker = guest::build_linker(&engine)?;
+        let cache = cfg
+            .module_cache
+            .clone()
+            .unwrap_or_else(|| cfg.data_root.join(".cache").join("modules"));
+        let addon_modules = addons::AddonModules::load(&engine, &cfg.addon_wasm, Some(&cache))?;
+        let egress = Arc::new(egress::EgressGate::new(&cfg.egress)?);
+        std::fs::create_dir_all(&cfg.data_root)
+            .with_context(|| format!("create {}", cfg.data_root.display()))?;
+        let orgs = Arc::new(orgs::OrgTable::new(
+            cfg.data_root.clone(),
+            cfg.host_memory_bytes,
+        ));
+        let rt = Runtime {
+            inner: Arc::new(Inner {
+                cfg,
+                engine,
+                linker,
+                addon_modules,
+                egress,
+                orgs,
+                warm: Mutex::new(HashMap::new()),
+                gates: Mutex::new(HashMap::new()),
+                guests: Mutex::new(HashMap::new()),
+                metrics: pool::Metrics::default(),
+                workers: workers::Workers::new(),
+            }),
+        };
+        rt.spawn_epoch_ticker();
+        rt.spawn_sweeper();
+        Ok(rt)
+    }
+
+    fn spawn_epoch_ticker(&self) {
+        let engine = self.inner.engine.clone();
+        let weak = Arc::downgrade(&self.inner);
+        thread::Builder::new()
+            .name("lacho-epoch".into())
+            .spawn(move || {
+                while weak.strong_count() > 0 {
+                    thread::sleep(Duration::from_millis(guest::EPOCH_TICK_MS));
+                    engine.increment_epoch();
+                }
+            })
+            .expect("spawn epoch ticker");
+    }
+
+    pub fn orgs(&self) -> &orgs::OrgTable {
+        &self.inner.orgs
+    }
+
+    pub fn defaults(&self) -> &EffectiveLimits {
+        &self.inner.cfg.defaults
+    }
+
+    pub fn addon_kinds(&self) -> Vec<String> {
+        let mut kinds: Vec<String> = self.inner.cfg.addon_wasm.keys().cloned().collect();
+        kinds.sort();
+        kinds
+    }
+
+    pub(crate) fn app_dir(&self, app_id: &str) -> Result<PathBuf> {
+        if !validate_app_id(app_id) {
+            anyhow::bail!("invalid app id `{app_id}`");
+        }
+        self.inner
+            .orgs
+            .app_dir_for_id(app_id)
+            .ok_or_else(|| anyhow::anyhow!("app `{app_id}` is not bound to an org"))
+    }
+
+    /// Directory of the live release, for static serving.
+    pub fn current_release(&self, app_id: &str) -> Option<PathBuf> {
+        let dir = self.app_dir(app_id).ok()?;
+        let current = artifacts::current_dir(&dir);
+        current.exists().then_some(current)
+    }
+
+    // ------------------------------------------------------------------
+    // Apps and limits
+    // ------------------------------------------------------------------
+
+    pub fn bind_app(&self, app_id: &str, org_id: &str) -> Result<()> {
+        if !validate_app_id(app_id) {
+            anyhow::bail!("invalid app id `{app_id}`");
+        }
+        if self.inner.orgs.org_id_for(app_id).as_deref() != Some(org_id) {
+            self.evict(app_id);
+        }
+        self.inner.orgs.bind_app(app_id, org_id)
+    }
+
+    pub fn set_org_limits(&self, org_id: &str, limits: UsageLimits) -> Result<()> {
+        self.inner.orgs.set_org_limits(org_id, limits)
+    }
+
+    pub fn set_app_limits(&self, app_id: &str, limits: UsageLimits) -> Result<()> {
+        self.inner.orgs.set_app_limits(app_id, limits)
+    }
+
+    pub fn policy(&self, app_id: &str) -> Result<EffectiveLimits> {
+        let dir = self.app_dir(app_id)?;
+        policy::effective(&dir, self.inner.cfg.defaults.clone())
+    }
+
+    pub fn policy_override(&self, app_id: &str) -> Result<AppLimits> {
+        policy::read_override(&self.app_dir(app_id)?)
+    }
+
+    /// Replace the app's policy override. The slot restarts with it.
+    pub fn set_policy(&self, app_id: &str, over: &AppLimits) -> Result<()> {
+        EffectiveLimits::merge(self.inner.cfg.defaults.clone(), over)?;
+        for spec in over.addons.iter().flatten() {
+            if self.inner.addon_modules.get(&spec.kind).is_none() {
+                anyhow::bail!("addon `{}` is not installed on this host", spec.kind);
+            }
+        }
+        policy::write_override(&self.app_dir(app_id)?, over)?;
+        self.restart(app_id);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Deploys
+    // ------------------------------------------------------------------
+
+    /// Install a staged build as the live release. See [`artifacts`] for the layout.
+    pub fn deploy(
+        &self,
+        app_id: &str,
+        deploy_id: &str,
+        stage: &Path,
+        opts: &DeployOptions,
+    ) -> Result<Manifest> {
+        let dir = self.app_dir(app_id)?;
+        let manifest = artifacts::install(
+            &self.inner.engine,
+            &self.inner.linker,
+            &dir,
+            deploy_id,
+            stage,
+            opts,
+        )?;
+        self.inner
+            .guests
+            .lock()
+            .expect("guests poisoned")
+            .remove(app_id);
+        self.evict(app_id);
+        let _ = app_logs::append(&dir, "info", "host", &format!("deployed {deploy_id}"));
+        Ok(manifest)
+    }
+
+    pub fn manifest(&self, app_id: &str) -> Result<Option<Manifest>> {
+        artifacts::read_manifest(&self.app_dir(app_id)?)
+    }
+
+    /// Boot the guest fresh on the next request.
+    pub fn reload(&self, app_id: &str) {
+        self.restart(app_id);
+    }
+
+    /// Remove everything the app owns. Addon data must be removed first
+    /// with [`Runtime::remove_addon_data`].
+    pub fn delete_app(&self, app_id: &str) -> Result<()> {
+        let dir = self.app_dir(app_id)?;
+        self.evict(app_id);
+        self.inner
+            .guests
+            .lock()
+            .expect("guests poisoned")
+            .remove(app_id);
+        self.inner.orgs.unbind_app(app_id);
+        artifacts::wipe_app_owned(&dir)
+    }
+
+    /// Delete one addon's data directory and image.
+    pub fn remove_addon_data(&self, app_id: &str, kind: &str) -> Result<()> {
+        let dir = self.app_dir(app_id)?;
+        self.evict(app_id);
+        addons::wipe_durable(&dir, kind)
+    }
+
+    // ------------------------------------------------------------------
+    // Env
+    // ------------------------------------------------------------------
+
+    pub fn install_env_key(&self, app_id: &str, key: &str) -> Result<()> {
+        secrets::install_key(&self.app_dir(app_id)?, key)
+    }
+
+    pub fn set_env(&self, app_id: &str, env: HashMap<String, String>) -> Result<usize> {
+        let dir = self.app_dir(app_id)?;
+        if !secrets::has_key(&dir) {
+            anyhow::bail!("app has no env key");
+        }
+        let n = secrets::merge(&dir, app_id, env)?;
+        self.restart(app_id);
+        Ok(n)
+    }
+
+    pub fn delete_env(&self, app_id: &str, keys: &[String]) -> Result<usize> {
+        let dir = self.app_dir(app_id)?;
+        let n = secrets::remove(&dir, app_id, keys)?;
+        self.restart(app_id);
+        Ok(n)
+    }
+
+    pub fn env_meta(&self, app_id: &str) -> Result<EnvMeta> {
+        secrets::meta(&self.app_dir(app_id)?)
+    }
+
+    pub fn env_values(&self, app_id: &str) -> Result<HashMap<String, String>> {
+        let dir = self.app_dir(app_id)?;
+        if !secrets::has_key(&dir) {
+            return Ok(HashMap::new());
+        }
+        secrets::load(&dir, app_id)
+    }
+
+    // ------------------------------------------------------------------
+    // Logs
+    // ------------------------------------------------------------------
+
+    pub fn logs(&self, app_id: &str, limit: usize) -> Result<Vec<LogLine>> {
+        app_logs::read_logs(&self.app_dir(app_id)?, limit.clamp(1, 1000))
+    }
+
+    pub fn log(&self, app_id: &str, level: &str, source: &str, msg: &str) {
+        if let Ok(dir) = self.app_dir(app_id) {
+            let _ = app_logs::append(&dir, level, source, msg);
+        }
+    }
+
+    /// Add build duration to this period's usage. No-op until the app is bound to an org.
+    pub fn record_build(&self, app_id: &str, ms: u64) {
+        self.inner.orgs.record_build(app_id, ms);
+    }
+
+    // ------------------------------------------------------------------
+    // In-process origins
+    // ------------------------------------------------------------------
+
+    /// Answer guest fetches for these hostnames in-process (the control-plane API).
+    pub fn register_origin(
+        &self,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+        handler: LocalOrigin,
+    ) {
+        self.inner.egress.register_origin(hosts, handler);
+    }
+
+    // ------------------------------------------------------------------
+    // Shutdown
+    // ------------------------------------------------------------------
+
+    /// Snapshot every warm slot and flush usage. Call before exit.
+    pub fn shutdown(&self) {
+        self.snapshot_all();
+        self.inner.orgs.flush();
+    }
+}
+
+pub(crate) fn new_last_used() -> Arc<AtomicU64> {
+    guest::new_last_used(now_ms())
+}

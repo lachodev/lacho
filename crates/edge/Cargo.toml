@@ -1,0 +1,30 @@
+[package]
+name = "lacho-edge"
+description = "Lacho edge: Pingora TLS with SNI, ACME HTTP-01, routing to apps, static files and the API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+http.workspace = true
+lacho-core.workspace = true
+lacho-runtime.workspace = true
+openssl = { version = "0.10", features = ["vendored"] }
+pingora = { version = "0.8", default-features = false, features = ["openssl"] }
+tokio.workspace = true
+tracing.workspace = true
+http-body-util = "0.1"
+tower.workspace = true
+
+[dev-dependencies]
+lacho-guest-io.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls"] }
+serde_json.workspace = true
+toml.workspace = true
+uuid.workspace = true
+wat = "1"

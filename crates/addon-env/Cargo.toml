@@ -1,0 +1,9 @@
+[package]
+name = "lacho-addon-env"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Build/runtime env injection for Lacho WASM addons"
+
+[dependencies]

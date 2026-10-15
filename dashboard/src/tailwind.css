@@ -1,0 +1,119 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 4px);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+}
+
+:root {
+  --radius: 0.5rem;
+  --background: oklch(0.99 0.002 285);
+  --foreground: oklch(0.205 0.006 285);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.205 0.006 285);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.205 0.006 285);
+  --primary: oklch(0.42 0.13 293);
+  --primary-foreground: oklch(0.99 0.005 293);
+  --secondary: oklch(0.965 0.003 285);
+  --secondary-foreground: oklch(0.28 0.008 285);
+  --muted: oklch(0.968 0.003 285);
+  --muted-foreground: oklch(0.515 0.008 285);
+  --accent: oklch(0.955 0.012 293);
+  --accent-foreground: oklch(0.35 0.11 293);
+  --destructive: oklch(0.55 0.19 25);
+  --border: oklch(0.918 0.004 285);
+  --input: oklch(0.918 0.004 285);
+  --ring: oklch(0.52 0.14 293);
+  --sidebar: oklch(0.978 0.003 285);
+  --sidebar-foreground: oklch(0.245 0.007 285);
+  --sidebar-accent: oklch(0.945 0.015 293);
+  --sidebar-accent-foreground: oklch(0.33 0.11 293);
+  --sidebar-border: oklch(0.915 0.004 285);
+  color-scheme: light;
+  --sidebar-primary: oklch(0.42 0.13 293);
+  --sidebar-primary-foreground: oklch(0.99 0.005 293);
+  --sidebar-ring: oklch(0.52 0.14 293);
+}
+
+.dark {
+  --background: oklch(0.165 0.005 285);
+  --foreground: oklch(0.945 0.003 285);
+  --card: oklch(0.205 0.006 285);
+  --card-foreground: oklch(0.945 0.003 285);
+  --popover: oklch(0.205 0.006 285);
+  --popover-foreground: oklch(0.945 0.003 285);
+  --primary: oklch(0.52 0.17 295);
+  --primary-foreground: oklch(0.98 0.008 295);
+  --secondary: oklch(0.262 0.006 285);
+  --secondary-foreground: oklch(0.945 0.003 285);
+  --muted: oklch(0.262 0.006 285);
+  --muted-foreground: oklch(0.705 0.007 285);
+  --accent: oklch(0.285 0.03 295);
+  --accent-foreground: oklch(0.88 0.04 297);
+  --destructive: oklch(0.65 0.18 25);
+  --border: oklch(0.3 0.006 285);
+  --input: oklch(0.3 0.006 285);
+  --ring: oklch(0.63 0.135 297);
+  --sidebar: oklch(0.135 0.006 285);
+  --sidebar-foreground: oklch(0.945 0.003 285);
+  --sidebar-accent: oklch(0.27 0.03 295);
+  --sidebar-accent-foreground: oklch(0.88 0.04 297);
+  --sidebar-border: oklch(0.265 0.006 285);
+  color-scheme: dark;
+  --sidebar-primary: oklch(0.52 0.17 295);
+  --sidebar-primary-foreground: oklch(0.98 0.008 295);
+  --sidebar-ring: oklch(0.63 0.135 297);
+}
+
+@layer base {
+  *,
+  ::after,
+  ::before {
+    border-color: var(--border);
+  }
+}
+
+html {
+  font-size: 18px;
+}
+
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}

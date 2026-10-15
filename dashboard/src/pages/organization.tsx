@@ -1,0 +1,246 @@
+import { Bot, Loader2, Settings, Trash2, Users } from "lucide-react";
+import { FormEvent, useEffect, useState } from "react";
+import { NavLink, useOutletContext } from "react-router-dom";
+import type { ShellContext } from "@/components/layout/shell";
+import {
+  AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { v1 } from "@/lib/api";
+import { cn, message } from "@/lib/utils";
+
+function Manage({ children }: { children: React.ReactNode }) {
+  const item = ({ isActive }: { isActive: boolean }) =>
+    cn("flex items-center gap-2 whitespace-nowrap rounded-md px-2 py-2 text-sm hover:bg-accent", isActive && "bg-accent font-medium");
+  return (
+    <Card className="w-full gap-0 py-0 text-sm">
+      <CardContent className="p-0">
+        <div className="flex gap-2 overflow-x-auto border-b p-4 md:hidden">
+          <NavLink to="/organization/settings" className={item}><Settings className="size-4" /> Settings</NavLink>
+          <NavLink to="/organization/users" className={item}><Users className="size-4" /> Users</NavLink>
+          <NavLink to="/organization/agent" className={item}><Bot className="size-4" /> Agent</NavLink>
+        </div>
+        <div className="flex flex-col md:flex-row">
+          <div className="hidden shrink-0 border-r p-4 md:block md:w-44">
+            <div className="flex flex-col gap-3">
+              <NavLink to="/organization/settings" className={item}><Settings className="size-4" /> Settings</NavLink>
+              <NavLink to="/organization/users" className={item}><Users className="size-4" /> Users</NavLink>
+              <NavLink to="/organization/agent" className={item}><Bot className="size-4" /> Agent</NavLink>
+            </div>
+          </div>
+          <div className="min-w-0 flex-1 p-6">{children}</div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function OrgSettings() {
+  const { session, orgId } = useOutletContext<ShellContext>();
+  const org = session.me?.orgs?.find((o) => o.id === orgId);
+  const [name, setName] = useState(org?.name ?? "");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [confirm, setConfirm] = useState("");
+  const [deleteError, setDeleteError] = useState("");
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => { if (org?.name) setName(org.name); }, [org?.name]);
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    setPending(true);
+    setError("");
+    try {
+      await v1.send("PATCH", `/v1/orgs/${orgId}`, { name: name.trim() });
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function remove() {
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      await v1.send("DELETE", `/v1/orgs/${orgId}`);
+      setOpen(false);
+      location.reload();
+    } catch (err) {
+      setDeleteError(message(err));
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  return (
+    <Manage>
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-semibold">Settings</h2>
+          <p className="mt-1 text-sm text-muted-foreground">Rename or delete this organization.</p>
+        </div>
+        <form className="space-y-4" onSubmit={save}>
+          <div className="space-y-2">
+            <Label htmlFor="organizationName">Organization name</Label>
+            <Input id="organizationName" value={name} onChange={(e) => setName(e.target.value)} disabled={pending} />
+            {error && <p className="text-sm text-destructive">{error}</p>}
+          </div>
+          <div className="flex justify-end">
+            <Button type="submit" size="sm" disabled={pending}>{pending && <Loader2 className="size-4 animate-spin" />} Update</Button>
+          </div>
+        </form>
+        <Card className="border-destructive/40">
+          <CardHeader>
+            <CardTitle>Danger zone</CardTitle>
+            <CardDescription>Permanently delete this organization and its apps.</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Button variant="destructive" onClick={() => setOpen(true)}><Trash2 className="size-4" /> Delete organization</Button>
+            <AlertDialog open={open} onOpenChange={setOpen}>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Delete organization</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    This permanently deletes <span className="font-medium text-foreground">{org?.name}</span> and its apps. This cannot be undone. Type the organization name to confirm.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <div className="space-y-2">
+                  <Label htmlFor="delete-org-confirm">Organization name</Label>
+                  <Input id="delete-org-confirm" placeholder={org?.name} value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+                  {deleteError && <p className="text-sm text-destructive">{deleteError}</p>}
+                </div>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Cancel</AlertDialogCancel>
+                  <Button variant="destructive" disabled={confirm !== (org?.name || "") || deleting} onClick={remove}>{deleting && <Loader2 className="size-4 animate-spin" />} Delete organization</Button>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </CardContent>
+        </Card>
+      </div>
+    </Manage>
+  );
+}
+
+export function OrgAgent() {
+  const { orgId } = useOutletContext<ShellContext>();
+  const [name, setName] = useState("Agent");
+  const [token, setToken] = useState("");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const origin = window.location.origin;
+
+  async function create(e: FormEvent) {
+    e.preventDefault();
+    setPending(true);
+    setError("");
+    setToken("");
+    try {
+      const created = await v1.send<{ token?: string }>("POST", `/v1/orgs/${orgId}/keys`, { name: name.trim() });
+      setToken(created.token ?? "");
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const config = token
+    ? JSON.stringify({ mcpServers: { lacho: { url: `${origin}/v1/mcp`, headers: { Authorization: `Bearer ${token}` } } } }, null, 2)
+    : "";
+
+  return (
+    <Manage>
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-semibold">Agent</h2>
+          <p className="mt-1 text-sm text-muted-foreground">Create a key for an agent in this organization. The token is shown once.</p>
+        </div>
+        <form className="space-y-4" onSubmit={create}>
+          <div className="space-y-2">
+            <Label htmlFor="agent-key-name">Key name</Label>
+            <Input id="agent-key-name" value={name} onChange={(e) => setName(e.target.value)} disabled={pending} required />
+            {error && <p className="text-sm text-destructive">{error}</p>}
+          </div>
+          <div className="flex justify-end">
+            <Button type="submit" size="sm" disabled={pending || !name.trim()}>{pending && <Loader2 className="size-4 animate-spin" />} Create key</Button>
+          </div>
+        </form>
+        {token && (
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">Copy this token now. It is shown once.</p>
+            <pre className="overflow-x-auto rounded-md border bg-muted p-3 font-mono text-xs">{token}</pre>
+            <p className="text-sm text-muted-foreground">Point the agent at this organization.</p>
+            <pre className="overflow-x-auto rounded-md border bg-muted p-3 font-mono text-xs">{config}</pre>
+            <pre className="overflow-x-auto rounded-md border bg-muted p-3 font-mono text-xs">{`LACHO_URL=${origin}\nLACHO_TOKEN=${token} lacho mcp`}</pre>
+          </div>
+        )}
+      </div>
+    </Manage>
+  );
+}
+
+export function OrgUsers() {
+  const { orgId } = useOutletContext<ShellContext>();
+  const [items, setItems] = useState<{ user?: { name?: string; email?: string }; role?: string }[]>([]);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(true);
+
+  useEffect(() => {
+    if (!orgId) return;
+    v1.get<{ items: typeof items }>(`/v1/orgs/${orgId}/members`)
+      .then((r) => setItems(r.items))
+      .catch((e) => setError(message(e)))
+      .finally(() => setPending(false));
+  }, [orgId]);
+
+  return (
+    <Manage>
+      <div className="space-y-4">
+        <div>
+          <h2 className="text-xl font-semibold">Users</h2>
+          <p className="mt-1 text-sm text-muted-foreground">People in this organization. Invites are not available yet.</p>
+        </div>
+        {error && <p className="text-sm text-destructive">{error}</p>}
+        <div className="overflow-hidden rounded-lg border">
+          <table className="w-full text-sm">
+            <thead className="bg-muted/50 text-left text-muted-foreground">
+              <tr>
+                <th className="px-4 py-2 font-medium">User</th>
+                <th className="px-4 py-2 font-medium">Role</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pending && !items.length && <tr><td colSpan={2} className="px-4 py-8 text-center text-muted-foreground">Loading…</td></tr>}
+              {!pending && !items.length && <tr><td colSpan={2} className="px-4 py-8 text-center text-muted-foreground">No users found.</td></tr>}
+              {items.map((member, i) => {
+                const label = member.user?.name || member.user?.email || "U";
+                const role = member.role ? member.role.charAt(0).toUpperCase() + member.role.slice(1) : "Member";
+                return (
+                  <tr key={i} className="border-t">
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-3">
+                        <div className="flex size-8 items-center justify-center rounded-full bg-muted text-sm font-medium">{label.charAt(0).toUpperCase()}</div>
+                        <div>
+                          <div className="font-medium">{member.user?.name || member.user?.email}</div>
+                          <div className="text-muted-foreground">{member.user?.email}</div>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="px-4 py-3"><span className="rounded-md bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">{role}</span></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </Manage>
+  );
+}

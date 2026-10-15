@@ -1,0 +1,10 @@
+[package]
+name = "lacho-guest-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Binary host↔guest request/response wire format (host-owned contract)"
+
+[dependencies]
+anyhow.workspace = true

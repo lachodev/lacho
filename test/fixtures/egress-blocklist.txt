@@ -1,0 +1,3 @@
+# Test fixture for test egress blocklist integration (not a real blocklist source).
+0.0.0.0 blocked-miner.test
+||evil-feed.test^

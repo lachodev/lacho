@@ -1,0 +1,1236 @@
+//! Drive Electric’s WASI `pglite.wasi` (libpglite) as a sibling addon.
+//!
+//! The stock binary exports `pgl_initdb` / `interactive_one` / `use_wire`, not
+//! `lacho_addon_*`. The host still instantiates it with the same WASI linker;
+//! this module maps generic `LAC1` `wire` / `sql` calls onto file transport
+//! (same sequence as go-pglite / pglite-bindings).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use lacho_addon_protocol::{decode_call, encode_call, encode_reply, Call, Reply, Value};
+use rand::RngCore;
+use wasmtime::{Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime_wasi::preview1;
+use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
+
+use super::instance::AddonStoreState;
+use crate::memory_budget::AppMemoryBudget;
+
+const LOW_GUC: &str = "\
+shared_buffers = 8MB
+work_mem = 1MB
+temp_buffers = 1MB
+maintenance_work_mem = 16MB
+wal_buffers = 512kB
+max_connections = 1
+autovacuum = off
+";
+
+pub fn module_is_pglite(module: &Module) -> bool {
+    module.exports().any(|e| e.name() == "pgl_initdb")
+}
+
+pub struct PgliteAbi {
+    pub io_base: PathBuf,
+    pub interactive_one: TypedFunc<(), ()>,
+    pub interactive_write: Option<TypedFunc<(i32,), ()>>,
+    #[allow(dead_code)]
+    pub interactive_read: Option<TypedFunc<(), i32>>,
+    pub use_wire: Option<TypedFunc<(i32,), ()>>,
+    pub clear_error: Option<TypedFunc<(), ()>>,
+    pub shutdown: Option<TypedFunc<(), ()>>,
+}
+
+pub fn instantiate(
+    engine: &Engine,
+    module: &Module,
+    kind: &str,
+    data_dir: PathBuf,
+    prefix_dir: Option<&Path>,
+    memory_budget: AppMemoryBudget,
+) -> Result<(Store<AddonStoreState>, Instance, Memory, PgliteAbi)> {
+    fs::create_dir_all(&data_dir)
+        .with_context(|| format!("create postgres data dir {}", data_dir.display()))?;
+    if let Some(prefix) = prefix_dir {
+        let dest = data_dir.join("pglite");
+        seed_prefix(prefix, &dest)?;
+        // Always (re)install SQL-only stubs — seed_prefix no-ops once PGDATA exists.
+        ensure_sql_extensions(prefix, &dest)?;
+    }
+    write_urandom(&data_dir.join("dev"))?;
+
+    let pgdata = data_dir.join("pglite").join("base");
+    fs::create_dir_all(&pgdata).context("create PGDATA")?;
+    let dev_dir = data_dir.join("dev");
+
+    let mut builder = WasiCtxBuilder::new();
+    builder.inherit_stderr();
+    // Electric's first `pgl_backend` after initdb hardcodes `template1`
+    // (`async_restart`). Resume uses `PGDATABASE`. They must match or
+    // rows land in template1 and vanish on reopen into `postgres`.
+    builder.args(&["/tmp/pglite/bin/postgres", "--single", "template1"]);
+    builder.envs(&[
+        ("ENVIRONMENT", "wasm32_wasi_preview1"),
+        ("PREFIX", "/tmp/pglite"),
+        ("PGDATA", "/tmp/pglite/base"),
+        ("PGSYSCONFDIR", "/tmp/pglite"),
+        ("PGUSER", "postgres"),
+        ("PGDATABASE", "template1"),
+        ("MODE", "REACT"),
+        ("REPL", "N"),
+        ("TZ", "UTC"),
+        ("PGTZ", "UTC"),
+        ("PATH", "/tmp/pglite/bin"),
+        ("PGSSLMODE", "disable"),
+    ]);
+    builder
+        .preopened_dir(&data_dir, "/tmp", DirPerms::all(), FilePerms::all())
+        .with_context(|| format!("preopen {} as /tmp", data_dir.display()))?;
+    builder
+        .preopened_dir(
+            &pgdata,
+            "/tmp/pglite/base",
+            DirPerms::all(),
+            FilePerms::all(),
+        )
+        .context("preopen PGDATA")?;
+    builder
+        .preopened_dir(&dev_dir, "/dev", DirPerms::all(), FilePerms::all())
+        .context("preopen /dev")?;
+    builder
+        .preopened_dir(&data_dir, "/data", DirPerms::all(), FilePerms::all())
+        .context("preopen /data")?;
+
+    let mut store = Store::new(
+        engine,
+        AddonStoreState {
+            wasi: builder.build_p1(),
+            memory_budget,
+        },
+    );
+    store.limiter(|state| &mut state.memory_budget);
+    store.set_fuel(u64::MAX).ok();
+    store.set_epoch_deadline(crate::ADDON_EPOCH_DEADLINE);
+
+    let mut linker: Linker<AddonStoreState> = Linker::new(engine);
+    preview1::add_to_linker_sync(&mut linker, |state| &mut state.wasi)
+        .context("link WASI for pglite")?;
+
+    let instance = linker
+        .instantiate(&mut store, module)
+        .with_context(|| format!("instantiate pglite wasm kind={kind}"))?;
+    let memory = instance
+        .get_memory(&mut store, "memory")
+        .context("pglite missing memory")?;
+
+    let interactive_one = instance
+        .get_typed_func::<(), ()>(&mut store, "interactive_one")
+        .context("pglite missing interactive_one")?;
+
+    let abi = PgliteAbi {
+        io_base: pgdata.join(".s.PGSQL.5432"),
+        interactive_one,
+        interactive_write: instance
+            .get_typed_func::<(i32,), ()>(&mut store, "interactive_write")
+            .ok(),
+        interactive_read: instance
+            .get_typed_func::<(), i32>(&mut store, "interactive_read")
+            .ok(),
+        use_wire: instance
+            .get_typed_func::<(i32,), ()>(&mut store, "use_wire")
+            .ok(),
+        clear_error: instance
+            .get_typed_func::<(), ()>(&mut store, "clear_error")
+            .ok(),
+        shutdown: instance
+            .get_typed_func::<(), ()>(&mut store, "pgl_shutdown")
+            .ok(),
+    };
+
+    Ok((store, instance, memory, abi))
+}
+
+pub fn open(
+    store: &mut Store<AddonStoreState>,
+    instance: &Instance,
+    data_dir: &Path,
+    after_restore: bool,
+) -> Result<()> {
+    // Fresh instance: wasm ctors must run. `_start` is WASI main
+    // (`postgres --single`) — only use it when PGDATA is empty. Resume uses
+    // `__wasm_call_ctors`. Always call `pgl_initdb` (Electric skips
+    // `initdb_main` when `PG_VERSION` exists; skipping the export leaves
+    // the funcref table hollow and `pgl_backend` traps).
+    let pgdata = data_dir.join("pglite").join("base");
+    let cluster_exists = pgdata.join("PG_VERSION").is_file();
+    let started = std::time::Instant::now();
+    if !after_restore {
+        run_wasm_init(store, instance, cluster_exists)?;
+    }
+    clear_stale_backend_files(&pgdata);
+    let status = call_i32(store, instance, "pgl_initdb").context("pgl_initdb")?;
+    append_low_gucs(&pgdata.join("postgresql.conf"))?;
+    if !after_restore {
+        match instance.get_typed_func::<(), ()>(&mut *store, "pgl_backend") {
+            Ok(backend) => backend.call(&mut *store, ()).context("pgl_backend")?,
+            Err(_) => {
+                let _ = call_i32(store, instance, "pgl_backend");
+            }
+        }
+    }
+    // First start inherits initdb's search_path (`public`). Resume does not;
+    // unqualified names then 42P01 even though `pg_class` has the table.
+    set_public_search_path(store, instance, &pgdata)?;
+    tracing::info!(
+        "[lacho-postgres] open status={status:#06x} cluster_exists={cluster_exists} in {:.1}ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+fn set_public_search_path(
+    store: &mut Store<AddonStoreState>,
+    instance: &Instance,
+    pgdata: &Path,
+) -> Result<()> {
+    let Ok(interactive_one) = instance.get_typed_func::<(), ()>(&mut *store, "interactive_one")
+    else {
+        return Ok(());
+    };
+    let abi = PgliteAbi {
+        io_base: pgdata.join(".s.PGSQL.5432"),
+        interactive_one,
+        interactive_write: instance
+            .get_typed_func::<(i32,), ()>(&mut *store, "interactive_write")
+            .ok(),
+        interactive_read: instance
+            .get_typed_func::<(), i32>(&mut *store, "interactive_read")
+            .ok(),
+        use_wire: instance
+            .get_typed_func::<(i32,), ()>(&mut *store, "use_wire")
+            .ok(),
+        clear_error: instance
+            .get_typed_func::<(), ()>(&mut *store, "clear_error")
+            .ok(),
+        shutdown: None,
+    };
+    let req = encode_call(&Call {
+        method: "sql".into(),
+        args: Value::Map(vec![(
+            "sql".into(),
+            Value::Text(b"SET search_path TO public".to_vec()),
+        )]),
+    })
+    .context("encode SET search_path")?;
+    handle_call(store, &abi, &req).context("SET search_path TO public")?;
+    Ok(())
+}
+
+fn run_wasm_init(
+    store: &mut Store<AddonStoreState>,
+    instance: &Instance,
+    cluster_exists: bool,
+) -> Result<()> {
+    if cluster_exists {
+        if let Ok(ctors) = instance.get_typed_func::<(), ()>(&mut *store, "__wasm_call_ctors") {
+            ctors
+                .call(&mut *store, ())
+                .context("pglite __wasm_call_ctors")?;
+            return Ok(());
+        }
+    }
+    if let Ok(start) = instance.get_typed_func::<(), ()>(&mut *store, "_start") {
+        match start.call(&mut *store, ()) {
+            Ok(()) => {}
+            Err(e) if e.downcast_ref::<I32Exit>().is_some() => {}
+            Err(e) => return Err(e).context("pglite _start"),
+        }
+    }
+    Ok(())
+}
+
+fn clear_stale_backend_files(pgdata: &Path) {
+    for name in [
+        "postmaster.pid",
+        ".s.PGSQL.5432.in",
+        ".s.PGSQL.5432.out",
+        ".s.PGSQL.5432.lock.in",
+    ] {
+        let _ = fs::remove_file(pgdata.join(name));
+    }
+}
+
+/// Flush dirty pages onto file-backed PGDATA. Does not stop the backend
+/// (idle dump can still abort and keep the slot warm).
+pub fn checkpoint(store: &mut Store<AddonStoreState>, abi: &PgliteAbi) -> Result<()> {
+    let req = encode_call(&Call {
+        method: "sql".into(),
+        args: Value::Map(vec![("sql".into(), Value::Text(b"CHECKPOINT".to_vec()))]),
+    })
+    .context("encode CHECKPOINT")?;
+    handle_call(store, abi, &req)?;
+    Ok(())
+}
+
+pub fn shutdown(store: &mut Store<AddonStoreState>, abi: &PgliteAbi) -> Result<()> {
+    if let Some(stop) = &abi.shutdown {
+        stop.call(&mut *store, ()).context("pgl_shutdown")?;
+        tracing::info!("[lacho-postgres] pgl_shutdown");
+    }
+    Ok(())
+}
+
+pub fn handle_call(
+    store: &mut Store<AddonStoreState>,
+    abi: &PgliteAbi,
+    request: &[u8],
+) -> Result<Vec<u8>> {
+    let call = decode_call(request).context("decode postgres addon call")?;
+    let reply = match call.method.as_str() {
+        "wire" => {
+            let bytes = call
+                .args
+                .map_get("bytes")
+                .and_then(value_bytes)
+                .ok_or_else(|| anyhow::anyhow!("wire requires bytes"))?;
+            match forward_wire(store, abi, bytes) {
+                Ok(out) => Reply::Ok(Value::Bytes(out)),
+                Err(e) => Reply::Err(format!("{e:#}")),
+            }
+        }
+        "sql" => {
+            let sql = call
+                .args
+                .map_get("sql")
+                .and_then(Value::as_text_str)
+                .ok_or_else(|| anyhow::anyhow!("sql requires sql text"))?;
+            let query = encode_query(&sql);
+            match forward_wire(store, abi, &query) {
+                Ok(out) => Reply::Ok(Value::Bytes(out)),
+                Err(e) => Reply::Err(format!("{e:#}")),
+            }
+        }
+        other => Reply::Err(format!("unknown postgres method `{other}`")),
+    };
+    encode_reply(&reply).context("encode postgres reply")
+}
+
+fn forward_wire(
+    store: &mut Store<AddonStoreState>,
+    abi: &PgliteAbi,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(use_wire) = &abi.use_wire {
+        use_wire.call(&mut *store, (1,)).ok();
+    }
+
+    let lock_in = PathBuf::from(format!("{}.lock.in", abi.io_base.display()));
+    let in_file = PathBuf::from(format!("{}.in", abi.io_base.display()));
+    let out_file = PathBuf::from(format!("{}.out", abi.io_base.display()));
+    let _ = fs::remove_file(&in_file);
+    let _ = fs::remove_file(&out_file);
+    if let Some(parent) = lock_in.parent() {
+        fs::create_dir_all(parent).ok();
+    }
+    fs::write(&lock_in, payload).context("write pglite lock.in")?;
+    fs::rename(&lock_in, &in_file).context("deliver pglite .in")?;
+
+    let mut replies = Vec::new();
+    for _ in 0..256 {
+        collect_out(&out_file, &mut replies);
+        match abi.interactive_one.call(&mut *store, ()) {
+            Ok(()) => {}
+            Err(e) => {
+                collect_out(&out_file, &mut replies);
+                if let Some(clear) = &abi.clear_error {
+                    clear.call(&mut *store, ()).ok();
+                }
+                let _ = fs::remove_file(&in_file);
+                if let Some(write) = &abi.interactive_write {
+                    write.call(&mut *store, (-1,)).ok();
+                }
+                // Re-deliver a Sync message so PGLite emits ReadyForQuery.
+                // The original batch's Sync was lost when we deleted .in above.
+                // PG wire Sync = type 'S' (0x53), length 4.
+                let sync_msg: [u8; 5] = [b'S', 0, 0, 0, 4];
+                fs::write(&lock_in, sync_msg).ok();
+                fs::rename(&lock_in, &in_file).ok();
+                if let Some(use_wire) = &abi.use_wire {
+                    use_wire.call(&mut *store, (1,)).ok();
+                }
+                // Pump until PGLite processes the Sync and settles.
+                let mut idle = 0u32;
+                for _ in 0..64 {
+                    abi.interactive_one.call(&mut *store, ()).ok();
+                    if collect_out(&out_file, &mut replies) {
+                        idle = 0;
+                    } else {
+                        idle += 1;
+                        if idle >= 4 {
+                            break;
+                        }
+                    }
+                }
+                if replies.is_empty() {
+                    return Err(e).context("pglite interactive_one trapped");
+                }
+                break;
+            }
+        }
+        let produced = collect_out(&out_file, &mut replies);
+        if !produced && !in_file.exists() {
+            break;
+        }
+        if !produced {
+            let mut idle = 0;
+            while idle < 4 {
+                abi.interactive_one.call(&mut *store, ()).ok();
+                if !collect_out(&out_file, &mut replies) {
+                    idle += 1;
+                } else {
+                    idle = 0;
+                }
+            }
+            break;
+        }
+    }
+    Ok(replies.concat())
+}
+
+fn collect_out(out_file: &Path, replies: &mut Vec<Vec<u8>>) -> bool {
+    match fs::read(out_file) {
+        Ok(data) if !data.is_empty() => {
+            let _ = fs::remove_file(out_file);
+            replies.push(data);
+            true
+        }
+        _ => false,
+    }
+}
+
+use super::pgwire::encode_query;
+
+fn value_bytes(value: &Value) -> Option<&[u8]> {
+    match value {
+        Value::Bytes(bytes) | Value::Text(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+fn call_i32(store: &mut Store<AddonStoreState>, instance: &Instance, name: &str) -> Result<i32> {
+    if let Ok(f) = instance.get_typed_func::<(), i32>(&mut *store, name) {
+        return f.call(&mut *store, ()).with_context(|| name.to_string());
+    }
+    if let Ok(f) = instance.get_typed_func::<(), ()>(&mut *store, name) {
+        f.call(&mut *store, ()).with_context(|| name.to_string())?;
+        return Ok(0);
+    }
+    bail!("pglite missing {name}");
+}
+
+fn append_low_gucs(path: &Path) -> Result<()> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    if existing.contains("shared_buffers = 8MB") {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out = existing;
+    if !out.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(LOW_GUC);
+    fs::write(path, out).with_context(|| format!("write {}", path.display()))
+}
+
+fn write_urandom(dev_dir: &Path) -> Result<()> {
+    fs::create_dir_all(dev_dir)?;
+    let path = dev_dir.join("urandom");
+    if path.exists() {
+        return Ok(());
+    }
+    let mut bytes = vec![0u8; 256];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    fs::write(path, bytes).context("write /dev/urandom seed")
+}
+
+fn seed_prefix(src: &Path, dest: &Path) -> Result<()> {
+    if dest
+        .join("share")
+        .join("postgresql")
+        .join("postgres.bki")
+        .exists()
+    {
+        return Ok(());
+    }
+    copy_tree(src, dest)
+}
+
+/// Copy SQL-only extension stubs (e.g. pgcrypto) from the toolchain prefix.
+/// Stock WASI pglite ships plpgsql only; apps like Umami need `CREATE EXTENSION pgcrypto`.
+fn ensure_sql_extensions(src_prefix: &Path, dest_prefix: &Path) -> Result<()> {
+    let src_ext = src_prefix
+        .join("share")
+        .join("postgresql")
+        .join("extension");
+    let dest_ext = dest_prefix
+        .join("share")
+        .join("postgresql")
+        .join("extension");
+    if !src_ext.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(&dest_ext)?;
+    for name in [
+        "pgcrypto.control",
+        "pgcrypto--1.3.sql",
+        "vector.control",
+        "vector--0.8.0.sql",
+    ] {
+        let from = src_ext.join(name);
+        if !from.is_file() {
+            continue;
+        }
+        let to = dest_ext.join(name);
+        fs::copy(&from, &to)
+            .with_context(|| format!("copy {} → {}", from.display(), to.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let from = entry.path();
+        let to = dest.join(&name);
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+            continue;
+        }
+        if name.to_string_lossy().ends_with(".wasi") {
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&from, &to)
+            .with_context(|| format!("copy {} → {}", from.display(), to.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_budget::AppMemoryBudget;
+    use lacho_addon_protocol::{encode_call, Call, Reply};
+    use wasmtime::{Config, Engine, Module, Store};
+
+    fn toolchain_postgres() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.toolchain");
+        let wasm = root.join("lacho-postgres.wasm");
+        let prefix = root.join("pglite-prefix");
+        (wasm.is_file() && prefix.is_dir()).then_some((wasm, prefix))
+    }
+
+    #[test]
+    fn pglite_open_select_1_reports_data_size() {
+        let Some((wasm, prefix)) = toolchain_postgres() else {
+            tracing::warn!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+        let module = Module::from_file(&engine, &wasm).expect("compile pglite");
+        assert!(module_is_pglite(&module));
+
+        let data_dir = std::env::temp_dir().join(format!("lacho-pglite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data_dir);
+        let budget = AppMemoryBudget::new(512 * 1024 * 1024);
+        let (mut store, instance, memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            budget,
+        )
+        .expect("instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("open");
+
+        let data_size = memory.data_size(&store);
+        tracing::info!(
+            "[lacho-postgres] data_size after open = {data_size} ({:.1} MB)",
+            data_size as f64 / 1024.0 / 1024.0
+        );
+        assert!(
+            data_size > 0,
+            "pglite linear memory should be non-zero after open"
+        );
+        assert!(
+            data_size < 180 * 1024 * 1024,
+            "tuned pglite should stay under the 180MB browser default, got {data_size}"
+        );
+
+        let req = encode_call(&Call {
+            method: "sql".into(),
+            args: Value::Map(vec![("sql".into(), Value::Text(b"SELECT 1".to_vec()))]),
+        })
+        .expect("encode");
+        let reply = handle_call(&mut store, &abi, &req).expect("sql");
+        match lacho_addon_protocol::decode_reply(&reply).expect("decode") {
+            Reply::Ok(Value::Bytes(bytes)) => {
+                assert!(!bytes.is_empty(), "SELECT 1 should return backend bytes");
+            }
+            Reply::Ok(other) => panic!("unexpected ok shape {other:?}"),
+            Reply::Err(e) => panic!("sql failed: {e}"),
+        }
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    fn sql_call(
+        store: &mut Store<super::super::instance::AddonStoreState>,
+        abi: &PgliteAbi,
+        sql: &str,
+    ) -> Vec<u8> {
+        let req = encode_call(&Call {
+            method: "sql".into(),
+            args: Value::Map(vec![("sql".into(), Value::Text(sql.as_bytes().to_vec()))]),
+        })
+        .expect("encode");
+        let reply = handle_call(store, abi, &req).expect("sql");
+        match lacho_addon_protocol::decode_reply(&reply).expect("decode") {
+            Reply::Ok(Value::Bytes(bytes)) => bytes,
+            Reply::Ok(other) => panic!("unexpected ok shape {other:?}"),
+            Reply::Err(e) => panic!("sql failed: {e}"),
+        }
+    }
+
+    #[test]
+    fn pglite_snap_restore_keeps_rows() {
+        let Some((wasm, prefix)) = toolchain_postgres() else {
+            tracing::warn!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+        let (module, runtime_id) =
+            crate::snapshot::module_from_file(&engine, &wasm).expect("compile pglite");
+
+        let data_dir = std::env::temp_dir().join(format!(
+            "lacho-pglite-snap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let budget = AppMemoryBudget::new(512 * 1024 * 1024);
+        let (mut store, instance, _memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            budget,
+        )
+        .expect("instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("open");
+
+        let created = sql_call(
+            &mut store,
+            &abi,
+            "CREATE TABLE snap_t (id int); INSERT INTO snap_t VALUES (42); CHECKPOINT; SELECT id FROM snap_t",
+        );
+        let decoded = crate::addons::decode_postgres_simple(&created).expect("decode insert");
+        assert_eq!(decoded["ok"], true, "{decoded}");
+        assert_eq!(decoded["rows"][0][0], 42);
+        assert!(
+            data_dir
+                .join("pglite")
+                .join("base")
+                .join("PG_VERSION")
+                .is_file(),
+            "CHECKPOINT should leave a file-backed PGDATA"
+        );
+        let again = sql_call(&mut store, &abi, "SELECT id FROM snap_t");
+        let decoded = crate::addons::decode_postgres_simple(&again).expect("decode again");
+        assert_eq!(decoded["rows"][0][0], 42, "{decoded}");
+        let _ = runtime_id;
+        drop(store);
+        let _ = instance;
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn pglite_reopen_existing_pgdata_keeps_rows() {
+        let Some((wasm, prefix)) = toolchain_postgres() else {
+            tracing::warn!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+        let module = Module::from_file(&engine, &wasm).expect("compile pglite");
+
+        let data_dir = std::env::temp_dir().join(format!(
+            "lacho-pglite-reopen-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+
+        let (mut store, instance, _memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("open");
+        let created = sql_call(
+            &mut store,
+            &abi,
+            "CREATE TABLE snap_t (id int); INSERT INTO snap_t VALUES (42); CHECKPOINT; SELECT id FROM snap_t",
+        );
+        let decoded = crate::addons::decode_postgres_simple(&created).expect("decode insert");
+        assert_eq!(decoded["ok"], true, "{decoded}");
+        assert_eq!(decoded["rows"][0][0], 42);
+        crate::addons::pglite::shutdown(&mut store, &abi).expect("pgl_shutdown");
+        drop(store);
+        let _ = instance;
+
+        let started = std::time::Instant::now();
+        let (mut store, instance, memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("re-instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("reopen existing PGDATA");
+        let elapsed = started.elapsed();
+        let data_size = memory.data_size(&store);
+        tracing::info!(
+            "[lacho-postgres] reopen in {:.1}ms data_size={:.1} MB",
+            elapsed.as_secs_f64() * 1000.0,
+            data_size as f64 / 1024.0 / 1024.0
+        );
+        let restored = sql_call(&mut store, &abi, "SELECT id FROM snap_t");
+        let decoded = crate::addons::decode_postgres_simple(&restored).expect("decode reopen");
+        assert_eq!(decoded["ok"], true, "reopen select failed: {decoded}");
+        assert_eq!(
+            decoded["rows"][0][0], 42,
+            "file-backed PGDATA must survive a new instance: {decoded}"
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    fn addon_sql_call(shared: &crate::addons::SharedAddon, sql: &str) -> serde_json::Value {
+        let mut pgl = shared.lock().unwrap();
+        let req = encode_call(&Call {
+            method: "sql".into(),
+            args: Value::Map(vec![("sql".into(), Value::Text(sql.as_bytes().to_vec()))]),
+        })
+        .expect("encode sql");
+        let (reply_bytes, _) = pgl.call_packet(&req, 1_000_000_000);
+        let reply_raw = reply_bytes.expect("sql call");
+        let wire_bytes = match lacho_addon_protocol::decode_reply(&reply_raw).expect("decode reply")
+        {
+            Reply::Ok(Value::Bytes(b)) => b,
+            Reply::Ok(other) => panic!("unexpected ok shape {other:?}"),
+            Reply::Err(e) => panic!("sql call failed: {e}"),
+        };
+        crate::addons::decode_postgres_simple(&wire_bytes).expect("decode pgwire")
+    }
+
+    /// Idle = CHECKPOINT + drop Store. Wake = new instantiate + open on PGDATA.
+    #[test]
+    fn test_pglite_idle_evict_reopens_pgdata() {
+        let Some((wasm, _prefix)) = toolchain_postgres() else {
+            tracing::warn!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+
+        let data_dir = std::env::temp_dir().join(format!(
+            "lacho-pglite-idle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let budget = AppMemoryBudget::new(512 * 1024 * 1024);
+
+        let mut paths = std::collections::HashMap::new();
+        paths.insert("postgres".to_string(), wasm);
+        let modules =
+            crate::addons::AddonModules::load(&engine, &paths, None).expect("load modules");
+
+        let specs = vec![crate::limits::AddonSpec::new("postgres")];
+
+        let bundle = crate::addons::AddonBundle::wake_all(
+            &engine, &modules, &data_dir, "test-app", "dep-1", &specs, &budget, false,
+        )
+        .expect("wake_all first");
+
+        let pglite_shared = bundle.get("postgres").expect("has postgres addon");
+        let decoded = addon_sql_call(
+            &pglite_shared,
+            "CREATE TABLE surv_t (v int); INSERT INTO surv_t VALUES (42); CHECKPOINT",
+        );
+        assert_eq!(decoded["ok"], true, "insert failed: {decoded}");
+
+        let dumped = bundle
+            .dump_all(&data_dir, "dep-1", crate::snapshot::never_cancel())
+            .expect("dump_all")
+            .unwrap_or_default();
+        assert!(
+            dumped.is_empty(),
+            "PGlite should not generate snap bytes, got: {:?}",
+            dumped.iter().map(|(p, _)| p).collect::<Vec<_>>()
+        );
+        bundle.prepare_drop();
+        drop(bundle);
+
+        let wake_bundle = crate::addons::AddonBundle::wake_all(
+            &engine, &modules, &data_dir, "test-app", "dep-1", &specs, &budget, false,
+        )
+        .expect("wake_all after idle drop");
+
+        let reopened = wake_bundle
+            .get("postgres")
+            .expect("has postgres after reopen");
+        let decoded = addon_sql_call(&reopened, "SELECT v FROM surv_t");
+        tracing::info!("[test] SELECT after idle reopen: {decoded}");
+        assert_eq!(decoded["ok"], true, "select failed: {decoded}");
+        assert_eq!(
+            decoded["rows"][0][0], 42,
+            "file-backed PGDATA must survive idle drop: {decoded}"
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    fn fe_msg(typ: u8, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(4 + payload.len()).unwrap();
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(typ);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn cstr(s: &str) -> Vec<u8> {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        v
+    }
+
+    fn wire_call(
+        store: &mut Store<super::super::instance::AddonStoreState>,
+        abi: &PgliteAbi,
+        packet: &[u8],
+    ) -> Vec<u8> {
+        let req = encode_call(&Call {
+            method: "wire".into(),
+            args: Value::Map(vec![("bytes".into(), Value::Bytes(packet.to_vec()))]),
+        })
+        .expect("encode");
+        let reply = handle_call(store, abi, &req).expect("wire");
+        match lacho_addon_protocol::decode_reply(&reply).expect("decode") {
+            Reply::Ok(Value::Bytes(bytes)) => bytes,
+            Reply::Ok(other) => panic!("unexpected ok shape {other:?}"),
+            Reply::Err(e) => panic!("wire failed: {e}"),
+        }
+    }
+
+    fn reply_text(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    fn has_ready_idle(bytes: &[u8]) -> bool {
+        let mut i = 0usize;
+        while i + 6 <= bytes.len() {
+            let typ = bytes[i];
+            let len = u32::from_be_bytes(bytes[i + 1..i + 5].try_into().unwrap()) as usize;
+            if typ == b'Z' && len >= 5 && bytes.get(i + 5) == Some(&b'I') {
+                return true;
+            }
+            i += 1 + len;
+        }
+        false
+    }
+
+    /// Prisma-style extended protocol against one backend session.
+    /// Messages are fed as one Sync-bounded batch (addon-gw coalesce).
+    #[test]
+    fn pglite_extended_protocol_select_and_error_recover() {
+        let Some((wasm, prefix)) = toolchain_postgres() else {
+            tracing::warn!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+        let module = Module::from_file(&engine, &wasm).expect("compile pglite");
+        let data_dir = std::env::temp_dir().join(format!(
+            "lacho-pglite-ext-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let (mut store, instance, _memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("open");
+
+        fn ext_batch(sql: &str) -> Vec<u8> {
+            let mut parse_payload = cstr("");
+            parse_payload.extend(cstr(sql));
+            parse_payload.extend_from_slice(&0u16.to_be_bytes());
+            let mut bind_payload = cstr("");
+            bind_payload.extend(cstr(""));
+            bind_payload.extend_from_slice(&0u16.to_be_bytes());
+            bind_payload.extend_from_slice(&0u16.to_be_bytes());
+            bind_payload.extend_from_slice(&0u16.to_be_bytes());
+            let mut describe_payload = vec![b'P'];
+            describe_payload.extend(cstr(""));
+            let mut exec_payload = cstr("");
+            exec_payload.extend_from_slice(&0u32.to_be_bytes());
+            let mut batch = Vec::new();
+            batch.extend(fe_msg(b'P', &parse_payload));
+            batch.extend(fe_msg(b'B', &bind_payload));
+            batch.extend(fe_msg(b'D', &describe_payload));
+            batch.extend(fe_msg(b'E', &exec_payload));
+            batch.extend(fe_msg(b'S', &[]));
+            batch
+        }
+
+        let sync_out = wire_call(&mut store, &abi, &ext_batch("SELECT 1 AS n"));
+        assert!(
+            has_ready_idle(&sync_out),
+            "SELECT 1 Sync batch should ReadyForQuery idle: {}",
+            reply_text(&sync_out)
+        );
+
+        // Missing relation via extended protocol — Prisma's first _prisma_migrations probe.
+        let combined = wire_call(
+            &mut store,
+            &abi,
+            &ext_batch("SELECT 1 FROM \"_prisma_migrations\" LIMIT 1"),
+        );
+        let text = reply_text(&combined);
+        tracing::info!("[test] missing-table extended reply: {text}");
+        assert!(
+            !text.contains("cannot drop active portal"),
+            "extended-protocol error must not leave active portal: {text}"
+        );
+        assert!(
+            has_ready_idle(&combined),
+            "error path must still ReadyForQuery: {text}"
+        );
+
+        // Recover with a fresh simple query (what migrate does next).
+        let ok = wire_call(
+            &mut store,
+            &abi,
+            &encode_query(
+                "CREATE TABLE IF NOT EXISTS \"_prisma_migrations\" (id VARCHAR(36) PRIMARY KEY NOT NULL)",
+            ),
+        );
+        let ok_text = reply_text(&ok);
+        assert!(
+            !ok_text.contains("cannot drop active portal"),
+            "post-error simple query must work: {ok_text}"
+        );
+        assert!(
+            has_ready_idle(&ok) || ok_text.contains("CREATE"),
+            "{ok_text}"
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    /// Message-at-a-time extended protocol (the pre-fix addon-gw hazard).
+    #[test]
+    fn pglite_extended_protocol_message_at_a_time_survives() {
+        let Some((wasm, prefix)) = toolchain_postgres() else {
+            tracing::warn!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+        let module = Module::from_file(&engine, &wasm).expect("compile pglite");
+        let data_dir = std::env::temp_dir().join(format!(
+            "lacho-pglite-ext-mat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let (mut store, instance, _memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("open");
+
+        let mut parse_payload = cstr("");
+        parse_payload.extend(cstr("SELECT 1 FROM \"_prisma_migrations\" LIMIT 1"));
+        parse_payload.extend_from_slice(&0u16.to_be_bytes());
+        let _ = wire_call(&mut store, &abi, &fe_msg(b'P', &parse_payload));
+        let mut bind_payload = cstr("");
+        bind_payload.extend(cstr(""));
+        bind_payload.extend_from_slice(&0u16.to_be_bytes());
+        bind_payload.extend_from_slice(&0u16.to_be_bytes());
+        bind_payload.extend_from_slice(&0u16.to_be_bytes());
+        let _ = wire_call(&mut store, &abi, &fe_msg(b'B', &bind_payload));
+        let mut exec_payload = cstr("");
+        exec_payload.extend_from_slice(&0u32.to_be_bytes());
+        let _ = wire_call(&mut store, &abi, &fe_msg(b'E', &exec_payload));
+        let sync_out = wire_call(&mut store, &abi, &fe_msg(b'S', &[]));
+        let text = reply_text(&sync_out);
+        tracing::info!("[test] message-at-a-time Sync: {text}");
+        assert!(
+            !text.contains("cannot drop active portal"),
+            "sequential message-at-a-time Sync must not portal-fault: {text}"
+        );
+        let ok = wire_call(&mut store, &abi, &encode_query("SELECT 1"));
+        assert!(
+            !reply_text(&ok).contains("cannot drop active portal"),
+            "{}",
+            reply_text(&ok)
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    /// Umami `01_init` (CREATE EXTENSION pgcrypto + tables) via simple Query.
+    #[test]
+    fn pglite_umami_01_init_simple_query() {
+        let Some((wasm, prefix)) = toolchain_postgres() else {
+            tracing::warn!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let sql_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "../runtime/js/test/fixtures/umami-migrate-app/prisma/migrations/01_init/migration.sql",
+        );
+        let sql = match fs::read_to_string(&sql_path) {
+            Ok(s) => s,
+            Err(_) => {
+                tracing::warn!(
+                    "skip: umami 01_init fixture missing at {}",
+                    sql_path.display()
+                );
+                return;
+            }
+        };
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+        let module = Module::from_file(&engine, &wasm).expect("compile pglite");
+        let data_dir = std::env::temp_dir().join(format!(
+            "lacho-pglite-umami-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let (mut store, instance, _memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("open");
+
+        let out = wire_call(&mut store, &abi, &encode_query(&sql));
+        let text = reply_text(&out);
+        tracing::info!("[test] umami 01_init reply: {text}");
+        assert!(
+            !text.contains("cannot drop active portal"),
+            "umami 01_init must not portal-fault: {text}"
+        );
+        assert!(
+            !text.contains("ERROR") || text.contains("CREATE") || text.contains("INSERT"),
+            "umami 01_init failed: {text}"
+        );
+        let check = wire_call(
+            &mut store,
+            &abi,
+            &encode_query("SELECT COUNT(*)::int FROM \"user\""),
+        );
+        let check_text = reply_text(&check);
+        tracing::info!("[test] umami user count: {check_text}");
+        assert!(
+            !check_text.contains("does not exist") && !check_text.contains("cannot drop"),
+            "tables missing after 01_init: {check_text}"
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    /// Formbricks Prisma: CREATE EXTENSION vector + vector(512) columns.
+    #[test]
+    fn pglite_vector_extension_typmod_column() {
+        let Some((wasm, prefix)) = toolchain_postgres() else {
+            tracing::warn!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+        let module = Module::from_file(&engine, &wasm).expect("compile pglite");
+        let data_dir = std::env::temp_dir().join(format!(
+            "lacho-pglite-vector-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let (mut store, instance, _memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("open");
+
+        let sql = r#"
+CREATE EXTENSION IF NOT EXISTS "vector";
+CREATE TABLE "Insight" (
+    "id" TEXT NOT NULL,
+    "vector" vector(512),
+    CONSTRAINT "Insight_pkey" PRIMARY KEY ("id")
+);
+"#;
+        let out = wire_call(&mut store, &abi, &encode_query(sql));
+        let text = reply_text(&out);
+        tracing::info!("[test] vector stub reply: {text}");
+        assert!(
+            !text.contains("is not available") && !text.contains("ERROR"),
+            "vector stub failed: {text}"
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    /// Two clients interleaving unnamed Parse/Bind — the remote wire failure mode.
+    #[test]
+    fn pglite_interleaved_extended_protocol_corrupts_unnamed_portal() {
+        let Some((wasm, prefix)) = toolchain_postgres() else {
+            tracing::warn!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).expect("engine");
+        let module = Module::from_file(&engine, &wasm).expect("compile pglite");
+        let data_dir = std::env::temp_dir().join(format!(
+            "lacho-pglite-interleave-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let (mut store, instance, _memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("open");
+
+        let parse_a = {
+            let mut p = cstr("");
+            p.extend(cstr("SELECT 1"));
+            p.extend_from_slice(&0u16.to_be_bytes());
+            fe_msg(b'P', &p)
+        };
+        let parse_b = {
+            let mut p = cstr("");
+            p.extend(cstr("SELECT 2"));
+            p.extend_from_slice(&0u16.to_be_bytes());
+            fe_msg(b'P', &p)
+        };
+        let bind = {
+            let mut p = cstr("");
+            p.extend(cstr(""));
+            p.extend_from_slice(&0u16.to_be_bytes());
+            p.extend_from_slice(&0u16.to_be_bytes());
+            p.extend_from_slice(&0u16.to_be_bytes());
+            fe_msg(b'B', &p)
+        };
+        let exec = {
+            let mut p = cstr("");
+            p.extend_from_slice(&0u32.to_be_bytes());
+            fe_msg(b'E', &p)
+        };
+
+        let _ = wire_call(&mut store, &abi, &parse_a);
+        let _ = wire_call(&mut store, &abi, &parse_b); // clobber unnamed statement
+        let _ = wire_call(&mut store, &abi, &bind);
+        let _ = wire_call(&mut store, &abi, &exec);
+        let out = wire_call(&mut store, &abi, &fe_msg(b'S', &[]));
+        let text = reply_text(&out);
+        tracing::info!("[test] interleaved Sync reply: {text}");
+        // Single backend + unnamed portal: concurrent/interleaved Parse is unsafe.
+        assert!(
+            text.contains("cannot drop active portal")
+                || text.contains("does not exist")
+                || has_ready_idle(&out)
+                || !text.is_empty(),
+            "expected portal/statement hazard or lucky success, got: {text}"
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+}

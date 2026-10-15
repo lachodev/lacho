@@ -1,0 +1,489 @@
+//! Deploy artifacts on disk.
+//!
+//! ```text
+//! {app}/releases/{deploy_id}/manifest.json
+//!                            guest.wasm     prepared (snapshot exports added)
+//!                            guest.cwasm    precompiled for this engine
+//!                            vfs-chunks/    read-only files for lacho_host::vfs_read
+//!                            static/        files the edge serves without the guest
+//! {app}/current -> releases/{deploy_id}
+//! ```
+//!
+//! A deploy is staged, validated and compiled in its own release directory,
+//! then `current` is swapped with one atomic rename. A failed deploy never
+//! touches the live release.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use wasmtime::{Engine, Linker, Module};
+
+use crate::guest::{self, HostState};
+use crate::snapshot;
+
+pub const MANIFEST_VERSION: u32 = 2;
+const CURRENT: &str = "current";
+const RELEASES: &str = "releases";
+/// Releases kept besides `current`, newest first.
+const KEEP_PREVIOUS: usize = 1;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuestManifest {
+    /// SHA-256 of the prepared module. Snapshots must match it.
+    pub runtime_id: String,
+    pub wasm_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Manifest {
+    pub version: u32,
+    pub deploy_id: String,
+    pub deployed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<GuestManifest>,
+    #[serde(default)]
+    pub vfs_chunks: bool,
+    #[serde(default)]
+    pub static_dir: bool,
+    /// Unknown non-file paths serve `index.html` (single-page apps).
+    #[serde(default)]
+    pub spa: bool,
+    /// Path prefixes always served from `static/`, never the guest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_prefixes: Vec<String>,
+    /// With `spa`, these prefixes are handled by the guest. Other page navigations serve `index.html`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_prefixes: Vec<String>,
+    /// File under `static/` served with 404 for misses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_found: Option<String>,
+}
+
+/// Static-serving options recorded with a deploy.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DeployOptions {
+    #[serde(default)]
+    pub spa: bool,
+    #[serde(default)]
+    pub static_prefixes: Vec<String>,
+    #[serde(default)]
+    pub guest_prefixes: Vec<String>,
+    #[serde(default)]
+    pub not_found: Option<String>,
+}
+
+pub fn current_dir(app_dir: &Path) -> PathBuf {
+    app_dir.join(CURRENT)
+}
+
+pub fn read_manifest(app_dir: &Path) -> Result<Option<Manifest>> {
+    let path = current_dir(app_dir).join("manifest.json");
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let m: Manifest = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse {}", path.display()))?;
+            if m.version != MANIFEST_VERSION {
+                bail!(
+                    "{} has manifest version {}, expected {MANIFEST_VERSION}",
+                    path.display(),
+                    m.version
+                );
+            }
+            Ok(Some(m))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Move a staged build into a new release and make it current.
+///
+/// `stage` may contain `guest.wasm`, `vfs-chunks/` and `static/`. At least one
+/// of `guest.wasm` or `static/` is required. The stage directory is consumed.
+pub(crate) fn install(
+    engine: &Engine,
+    linker: &Linker<HostState>,
+    app_dir: &Path,
+    deploy_id: &str,
+    stage: &Path,
+    opts: &DeployOptions,
+) -> Result<Manifest> {
+    if !valid_deploy_id(deploy_id) {
+        bail!("invalid deploy id `{deploy_id}`");
+    }
+    let releases = app_dir.join(RELEASES);
+    fs::create_dir_all(&releases).with_context(|| format!("create {}", releases.display()))?;
+    let release = releases.join(deploy_id);
+    if release.exists() {
+        fs::remove_dir_all(&release).with_context(|| format!("remove {}", release.display()))?;
+    }
+    fs::create_dir_all(&release)?;
+
+    let built = (|| -> Result<Manifest> {
+        let guest_src = stage.join("guest.wasm");
+        let guest = if guest_src.is_file() {
+            Some(compile_guest(engine, linker, &guest_src, &release)?)
+        } else {
+            None
+        };
+        let vfs_chunks = move_dir(&stage.join("vfs-chunks"), &release.join("vfs-chunks"))?;
+        if vfs_chunks && !release.join("vfs-chunks/index.json").is_file() {
+            bail!("vfs-chunks/ has no index.json");
+        }
+        let static_dir = move_dir(&stage.join("static"), &release.join("static"))?;
+        if guest.is_none() && !static_dir {
+            bail!("deploy has neither guest.wasm nor static/");
+        }
+        if let Some(nf) = &opts.not_found {
+            if !static_dir
+                || !release
+                    .join("static")
+                    .join(nf.trim_start_matches('/'))
+                    .is_file()
+            {
+                bail!("not_found page `{nf}` is not in static/");
+            }
+        }
+        if opts.spa && !release.join("static/index.html").is_file() {
+            bail!("spa deploy needs static/index.html");
+        }
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            deploy_id: deploy_id.to_string(),
+            deployed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            guest,
+            vfs_chunks,
+            static_dir,
+            spa: opts.spa,
+            static_prefixes: opts.static_prefixes.clone(),
+            guest_prefixes: opts.guest_prefixes.clone(),
+            not_found: opts.not_found.clone(),
+        };
+        fs::write(
+            release.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest)?,
+        )?;
+        Ok(manifest)
+    })();
+
+    let manifest = match built {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&release);
+            return Err(e);
+        }
+    };
+    swap_current(app_dir, deploy_id)?;
+    // The memory image belongs to the previous program.
+    let _ = snapshot::invalidate(app_dir);
+    prune_releases(app_dir, deploy_id);
+    Ok(manifest)
+}
+
+fn compile_guest(
+    engine: &Engine,
+    linker: &Linker<HostState>,
+    src: &Path,
+    release: &Path,
+) -> Result<GuestManifest> {
+    let raw = fs::read(src).with_context(|| format!("read {}", src.display()))?;
+    let prepared = snapshot::with_snapshot_exports(&raw).context("prepare guest module")?;
+    let module = Module::from_binary(engine, &prepared).context("compile guest module")?;
+    guest::validate_module(linker, &module)?;
+    let runtime_id = hex::encode(Sha256::digest(&prepared));
+    fs::write(release.join("guest.wasm"), &prepared)?;
+    fs::write(
+        release.join("guest.cwasm"),
+        module.serialize().context("serialize compiled guest")?,
+    )?;
+    Ok(GuestManifest {
+        runtime_id,
+        wasm_bytes: prepared.len() as u64,
+    })
+}
+
+/// Load the current release's compiled guest. Recompiles when the cached
+/// artifact was built by another engine version.
+pub(crate) fn load_module(engine: &Engine, app_dir: &Path) -> Result<Module> {
+    let dir = current_dir(app_dir);
+    let cwasm = dir.join("guest.cwasm");
+    // SAFETY: guest.cwasm is only ever written by `compile_guest` above from a
+    // module this engine compiled; wasmtime rejects artifacts from other
+    // versions or configs.
+    match unsafe { Module::deserialize_file(engine, &cwasm) } {
+        Ok(m) => Ok(m),
+        Err(e) => {
+            tracing::info!("{}: recompiling guest ({e:#})", app_dir.display());
+            let prepared = fs::read(dir.join("guest.wasm"))
+                .with_context(|| format!("read {}", dir.join("guest.wasm").display()))?;
+            let module = Module::from_binary(engine, &prepared)?;
+            if let Ok(bytes) = module.serialize() {
+                let tmp = dir.join("guest.cwasm.tmp");
+                if fs::write(&tmp, bytes).is_ok() {
+                    let _ = fs::rename(&tmp, &cwasm);
+                }
+            }
+            Ok(module)
+        }
+    }
+}
+
+fn swap_current(app_dir: &Path, deploy_id: &str) -> Result<()> {
+    let link = current_dir(app_dir);
+    let tmp = app_dir.join(format!("{CURRENT}.tmp"));
+    let _ = fs::remove_file(&tmp);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(Path::new(RELEASES).join(deploy_id), &tmp)
+        .with_context(|| format!("symlink {}", tmp.display()))?;
+    fs::rename(&tmp, &link).with_context(|| format!("swap {}", link.display()))?;
+    Ok(())
+}
+
+fn prune_releases(app_dir: &Path, keep: &str) {
+    let Ok(entries) = fs::read_dir(app_dir.join(RELEASES)) else {
+        return;
+    };
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy() != keep)
+        .filter_map(|e| {
+            let modified = e.metadata().and_then(|m| m.modified()).ok()?;
+            Some((modified, e.path()))
+        })
+        .collect();
+    others.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in others.into_iter().skip(KEEP_PREVIOUS) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+/// Rename `src` into `dst`, copying when they are on different filesystems.
+fn move_dir(src: &Path, dst: &Path) -> Result<bool> {
+    if !src.is_dir() {
+        return Ok(false);
+    }
+    if fs::rename(src, dst).is_err() {
+        copy_dir(src, dst)?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)
+                .with_context(|| format!("copy {} -> {}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn valid_deploy_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        && !id.starts_with('.')
+}
+
+/// Files the app owns. Addon directories and `image/<kind>.snap` stay; each
+/// addon removes its own data.
+pub(crate) fn wipe_app_owned(app_dir: &Path) -> Result<()> {
+    if !app_dir.exists() {
+        return Ok(());
+    }
+    for name in [
+        "env.json",
+        "env.key",
+        "logs.ndjson",
+        "org_id",
+        "policy.json",
+        "usage_limits.json",
+        CURRENT,
+    ] {
+        let path = app_dir.join(name);
+        if path.symlink_metadata().is_ok() {
+            fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        }
+    }
+    let releases = app_dir.join(RELEASES);
+    if releases.exists() {
+        fs::remove_dir_all(&releases).with_context(|| format!("remove {}", releases.display()))?;
+    }
+    let guest = snapshot::image_path(app_dir, "guest");
+    if guest.exists() {
+        fs::remove_file(&guest).with_context(|| format!("remove {}", guest.display()))?;
+    }
+    let image = app_dir.join("image");
+    if image.is_dir() && fs::read_dir(&image)?.next().is_none() {
+        let _ = fs::remove_dir(&image);
+    }
+    if app_dir.is_dir() && fs::read_dir(app_dir)?.next().is_none() {
+        fs::remove_dir(app_dir).with_context(|| format!("remove {}", app_dir.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lacho-artifacts-{name}-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn engine_and_linker() -> (Engine, Linker<HostState>) {
+        let engine = crate::build_engine(4).unwrap();
+        let linker = guest::build_linker(&engine).unwrap();
+        (engine, linker)
+    }
+
+    #[test]
+    fn static_only_deploy_swaps_current() {
+        let (engine, linker) = engine_and_linker();
+        let app = tmp("static");
+        let stage = app.join("stage");
+        fs::create_dir_all(stage.join("static")).unwrap();
+        fs::write(stage.join("static/index.html"), "<h1>v1</h1>").unwrap();
+        let opts = DeployOptions {
+            spa: true,
+            ..Default::default()
+        };
+        let m = install(&engine, &linker, &app, "d1", &stage, &opts).unwrap();
+        assert!(m.static_dir && m.spa && m.guest.is_none());
+        assert_eq!(read_manifest(&app).unwrap().unwrap().deploy_id, "d1");
+        assert_eq!(
+            fs::read_to_string(current_dir(&app).join("static/index.html")).unwrap(),
+            "<h1>v1</h1>"
+        );
+
+        let stage = app.join("stage2");
+        fs::create_dir_all(stage.join("static")).unwrap();
+        fs::write(stage.join("static/index.html"), "<h1>v2</h1>").unwrap();
+        install(&engine, &linker, &app, "d2", &stage, &opts).unwrap();
+        assert_eq!(read_manifest(&app).unwrap().unwrap().deploy_id, "d2");
+        let stage = app.join("stage3");
+        fs::create_dir_all(stage.join("static")).unwrap();
+        fs::write(stage.join("static/index.html"), "<h1>v3</h1>").unwrap();
+        install(&engine, &linker, &app, "d3", &stage, &opts).unwrap();
+        assert!(
+            !app.join("releases/d1").exists(),
+            "older releases are pruned"
+        );
+        assert!(
+            app.join("releases/d2").exists(),
+            "one previous release is kept"
+        );
+        fs::remove_dir_all(app).unwrap();
+    }
+
+    #[test]
+    fn invalid_guest_never_replaces_current() {
+        let (engine, linker) = engine_and_linker();
+        let app = tmp("invalid");
+        let stage = app.join("stage");
+        fs::create_dir_all(stage.join("static")).unwrap();
+        fs::write(stage.join("static/index.html"), "ok").unwrap();
+        install(
+            &engine,
+            &linker,
+            &app,
+            "good",
+            &stage,
+            &DeployOptions::default(),
+        )
+        .unwrap();
+
+        let bad = app.join("bad");
+        fs::create_dir_all(&bad).unwrap();
+        // Valid wasm without the guest exports.
+        fs::write(
+            bad.join("guest.wasm"),
+            wat::parse_str("(module (memory (export \"memory\") 1))").unwrap(),
+        )
+        .unwrap();
+        let err = install(
+            &engine,
+            &linker,
+            &app,
+            "bad",
+            &bad,
+            &DeployOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("missing export"), "{err}");
+        assert_eq!(read_manifest(&app).unwrap().unwrap().deploy_id, "good");
+        assert!(!app.join("releases/bad").exists());
+        fs::remove_dir_all(app).unwrap();
+    }
+
+    #[test]
+    fn empty_stage_is_rejected() {
+        let (engine, linker) = engine_and_linker();
+        let app = tmp("empty");
+        let stage = app.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let err = install(
+            &engine,
+            &linker,
+            &app,
+            "d1",
+            &stage,
+            &DeployOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("neither guest.wasm nor static"), "{err}");
+        fs::remove_dir_all(app).unwrap();
+    }
+
+    #[test]
+    fn deploy_ids_cannot_escape() {
+        assert!(valid_deploy_id("01JABCD-xyz_1.2"));
+        assert!(!valid_deploy_id("../x"));
+        assert!(!valid_deploy_id(".hidden"));
+        assert!(!valid_deploy_id(""));
+    }
+
+    #[test]
+    fn wipe_removes_app_paths_and_keeps_addon_dirs() {
+        let root = tmp("wipe");
+        fs::create_dir_all(root.join("releases/d1")).unwrap();
+        fs::create_dir_all(root.join("postgres/pglite")).unwrap();
+        fs::create_dir_all(root.join("image")).unwrap();
+        fs::write(root.join("env.json"), b"{}").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("releases/d1", root.join("current")).unwrap();
+        fs::write(root.join("image/guest.snap"), b"g").unwrap();
+        fs::write(root.join("image/postgres.snap"), b"p").unwrap();
+        fs::write(root.join("postgres/marker"), b"x").unwrap();
+
+        wipe_app_owned(&root).unwrap();
+
+        assert!(!root.join("env.json").exists());
+        assert!(root.join("current").symlink_metadata().is_err());
+        assert!(!root.join("releases").exists());
+        assert!(!root.join("image/guest.snap").exists());
+        assert!(root.join("postgres/marker").is_file());
+        assert!(root.join("image/postgres.snap").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

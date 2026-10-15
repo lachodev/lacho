@@ -1,0 +1,71 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/addon-abi",
+    "crates/addon-env",
+    "crates/builder",
+    "crates/config",
+    "crates/core",
+    "crates/edge",
+    "crates/guest-io",
+    "crates/runtime",
+    "sdk",
+    "bin",
+]
+exclude = ["addons", "bench", "dashboard", "test/fixtures"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/lachodev/lacho"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.7", features = ["multipart", "json"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "json", "gzip", "deflate", "multipart", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "io-util", "process", "sync", "time"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+wasmparser = "0.236"
+wasmtime = "27"
+wasmtime-wasi = "27"
+
+lacho-addon-env = { path = "crates/addon-env" }
+lacho-addon-protocol = { path = "crates/addon-abi" }
+lacho-builder = { path = "crates/builder" }
+lacho-config = { path = "crates/config" }
+lacho-core = { path = "crates/core" }
+lacho-edge = { path = "crates/edge" }
+lacho-guest-io = { path = "crates/guest-io" }
+lacho-runtime = { path = "crates/runtime" }
+lacho-sdk = { path = "sdk" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+# Host proc-macros (sqlx-macros) on macOS 26+/ld-270: a release dylib fails
+# dyld with `mis-aligned LINKEDIT string pool` after `strip = debuginfo`.
+[profile.release.build-override]
+opt-level = 0
+strip = "none"

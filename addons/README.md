@@ -1,0 +1,109 @@
+# addons
+
+In-guest WASM addons as **standalone WASI modules**. Not Javy plugins. Not linked into `javy.wasm`.
+
+Each addon is its own `*.wasm`. The host loads it **beside** the app guest (same
+hot/cold slot). No network between guest and addons. Calls use one generic
+`addon_call` ABI (`method` + typed `value`); the host copies opaque packets and
+does not interpret addon-specific schemas.
+
+## Addons
+
+| crate | artifact | role |
+|---|---|---|
+| `abi/` | Rust lib (`lacho-addon-protocol`) | Shared generic `method + value` codec |
+| `sqlite/` | `lacho-sqlite.wasm` | File-backed SQLite at `/data/db.sqlite` |
+| `postgres/` | `lacho-postgres.wasm` (Electric WASI pglite) | File-backed Postgres at `{durable}/postgres/` |
+| `valkey/` | `lacho-valkey.wasm` | Valkey-compatible RESP at `{durable}/valkey/` |
+
+Postgres uses the same sibling slot and `addon_call` routing. The vendored
+`pglite.wasi` speaks libpglite (`pgl_initdb`); the host maps `wire` / `sql`.
+
+## Resource accounting
+
+- Guest and addon execution are charged to the same per-request fuel budget.
+  The addon Store receives the guest's remaining fuel; consumed addon fuel is
+  debited from the guest before execution resumes.
+- Guest and addon Stores share one aggregate `runtime.memory` limiter. Every
+  initial allocation/grow is charged to the app package; adding addons does
+  not multiply the plan's memory allowance. Idle instances return their share.
+- Fixed sibling overhead is measured by
+  [`bench/addon-overhead.mjs`](../bench/addon-overhead.mjs), using
+  the same guest artifact with and without the addon.
+
+## Build
+
+```bash
+./build.sh
+# → .toolchain/lacho-sqlite.wasm
+# → .toolchain/lacho-postgres.wasm (+ pglite-prefix)
+# → .toolchain/lacho-valkey.wasm
+```
+
+Requires the same WASI sysroot and clang as `runtime/js` (see `docs/BUILD.md`).
+
+## Injected Environment Variables
+
+When an addon is attached and the user has **not** set the corresponding env var, the platform injects connection settings automatically. User-set `DATABASE_URL` or `REDIS_URL` means bring-your-own (external) — no platform override.
+
+**Primary SQL:** the first `sqlite` or `postgres` entry in the app `addons` list owns auto-injected `DATABASE_URL`.
+
+| Phase | Postgres | SQLite | Valkey |
+|---|---|---|---|
+| **Build / run job** | Wire URL + ephemeral deploy key via private addon-gw (`postgres://app:key@host:port/postgres`) | Libsql HTTP URL via private addon-gw + deploy key | `REDIS_URL=redis://127.0.0.1:6379` (env check; guest Valkey is loopback at run) |
+| **Run** | Loopback `DATABASE_URL` + `PG*` + `LACHO_POSTGRES=1` | Loopback `DATABASE_URL=http://127.0.0.1/lacho/sqlite` + `LACHO_SQLITE=1` | `REDIS_URL` + `LACHO_VALKEY=1` |
+
+Deploy keys are minted for the build subprocess only and revoked when the build finishes (success or fail).
+
+**Runtime client paths:**
+
+- **Postgres:** `pg` / Prisma → loopback `127.0.0.1:5432` via the `node:net` shim → `addon_call`.
+- **SQLite (ORM/libsql):** `@libsql/client` / Prisma libsql → loopback `/lacho/sqlite` via the `fetch` shim → `handleLibsql`.
+- **SQLite (native):** `better-sqlite3` / `sqlite3` shims talk to the plugin directly (ignore path and `DATABASE_URL`).
+
+Build and migrate traffic uses the **private addon gateway** on control (`[addon_gw].listen_postgres` wire + `[addon_gw].listen_http` libsql). Prefer loopback binds; Docker builds reach them via `host.docker.internal`. Sleeping addons are woken on first access during build. lacho-api is **not** a database door.
+
+The runtime's `node:net` shim transparently routes loopback connections (`127.0.0.1:5432` for Postgres, `127.0.0.1:6379` for Valkey) in-process via `lacho_host::addon_call`. No actual TCP socket or network stack is used inside the guest.
+
+## Lifecycle & Durability Strategy
+
+Addons differ in their idle and wake strategy based on their storage architecture:
+
+| Addon | Idle / Drop Strategy | Wake Strategy | Typical Wake Latency |
+|---|---|---|---|
+| **SQLite** | Saves WASM memory heap snapshot (`image/sqlite.snap`) | Restores heap snapshot, rebinds `/data/db.sqlite` fd | < 1 ms |
+| **Valkey** | Saves heap snapshot (`image/valkey.snap`) + writes `/data/dump.rdb` | Restores heap snapshot (or loads `dump.rdb` on cold boot) | ~1.4 ms |
+| **Postgres (PGlite)** | `CHECKPOINT` dirty buffers + `pgl_shutdown` | Cold instantiate + `open` against file-backed PGDATA | ~50–60 ms |
+
+### Parallel Wake (`max(guest, addon)`)
+
+On cold wake, the host initializes the guest instance and all attached addons in parallel on sibling threads. Total wake time is bounded by the slowest component (`max(guest, addon)`), rather than their sum. If the guest restore fails, pending addon threads join and execute their cleanup (`prepare_drop`) safely.
+
+## Lifecycle
+
+```
+hot:   guest instance  +  addon instance(s)   in RAM
+idle:  save image/guest.snap + image/<addon>.snap  →  drop instances
+cold:  instantiate → restore snaps → (sqlite: rebind WASI fds to same files) → serve
+```
+
+See [`docs/STATE_MODEL.md`](../docs/STATE_MODEL.md) for the &lt;100ms goal, copy vs mmap,
+and why file-backed sqlite rebinds handles after a memory restore.
+
+## Shape
+
+```
+guest adapter                 host                         addon.wasm
+─────────────                 ────                         ──────────
+encode Call{method,args}
+addon_call(target) ─────────► copy bytes + meter
+                              invoke lacho_addon_call ───► decode + run method
+                              copy reply ◄──────────────── encode Reply
+decode Reply
+```
+
+Attach/detach is control-plane config (`/v1/.../addons`). **Detach** asks the
+host to wipe that addon's durable data only (`{durable}/{kind}/`,
+`image/{kind}.snap`). **App delete** detaches every attached addon first (each
+addon owns its wipe), then removes app-owned paths (env, logs, artifact,
+`guest.snap`, …) — it does **not** `rm -rf` addon directories.

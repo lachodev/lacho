@@ -1,0 +1,230 @@
+//! Standalone WASI Valkey-compatible RESP addon.
+//!
+//! Built as its own `lacho-valkey.wasm`. The host instantiates it beside the
+//! app guest and preopens the app's valkey directory at `/data`.
+//!
+//! Generic addon ABI (all `extern "C"`, little-endian lengths):
+//!
+//! - `lacho_addon_open() -> i32`
+//! - `lacho_addon_call(in_ptr, in_len, out_ptr, out_cap) -> i32`
+//! - `lacho_addon_close() / lacho_addon_abandon() / alloc / free`
+//!
+//! Methods (decoded from the generic call packet):
+//! - `wire` args: `{ bytes: bytes }` — RESP in, RESP out (fake client)
+//! - `save` — `rdbSave` to `/data/dump.rdb`, then close the fd
+
+use std::path::Path;
+use std::slice;
+use std::sync::Mutex;
+
+use anyhow::{anyhow, bail, Result};
+use lacho_addon_protocol::{decode_call, encode_reply, Call, Reply, Value};
+
+mod cmd;
+mod rdb;
+mod resp;
+mod store;
+
+use store::Store;
+
+const RDB_PATH: &str = "/data/dump.rdb";
+
+struct Engine {
+    booted: bool,
+    store: Store,
+}
+
+impl Engine {
+    fn new() -> Self {
+        Self {
+            booted: false,
+            store: Store::default(),
+        }
+    }
+}
+
+static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+
+fn with_engine<T>(f: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
+    let mut guard = ENGINE.lock().map_err(|_| anyhow!("engine lock poisoned"))?;
+    let engine = guard.as_mut().ok_or_else(|| anyhow!("not open"))?;
+    f(engine)
+}
+
+fn open_engine() -> Result<()> {
+    let mut guard = ENGINE.lock().map_err(|_| anyhow!("engine lock poisoned"))?;
+    if guard.is_none() {
+        *guard = Some(Engine::new());
+    }
+    let engine = guard.as_mut().expect("engine just inserted");
+    if engine.booted {
+        // Post-snap restore: heap already has the dataset. Do not rdbLoad.
+        return Ok(());
+    }
+    let path = Path::new(RDB_PATH);
+    if path.is_file() {
+        rdb::load(path, &mut engine.store)?;
+        eprintln!("[lacho-valkey] rdbLoad {RDB_PATH}");
+    }
+    engine.booted = true;
+    eprintln!("[lacho-valkey] open");
+    Ok(())
+}
+
+fn close_engine() -> Result<()> {
+    let mut guard = ENGINE.lock().map_err(|_| anyhow!("engine lock poisoned"))?;
+    *guard = None;
+    Ok(())
+}
+
+fn abandon_engine() -> Result<()> {
+    // No RDB fd is kept open except during save/load. Dataset stays in the heap.
+    let mut guard = ENGINE.lock().map_err(|_| anyhow!("engine lock poisoned"))?;
+    if let Some(engine) = guard.as_mut() {
+        engine.booted = true;
+    }
+    Ok(())
+}
+
+fn save_rdb() -> Result<()> {
+    with_engine(|engine| {
+        rdb::save(Path::new(RDB_PATH), &mut engine.store)?;
+        eprintln!("[lacho-valkey] rdbSave {RDB_PATH}");
+        Ok(())
+    })
+}
+
+fn wire_bytes(input: &[u8]) -> Result<Vec<u8>> {
+    with_engine(|engine| {
+        let (frames, consumed) = resp::parse_all(input).map_err(|e| anyhow!("{e}"))?;
+        if consumed != input.len() && frames.is_empty() {
+            bail!("incomplete RESP");
+        }
+        let mut out = Vec::new();
+        for frame in frames {
+            let args = frame
+                .into_cmd_args()
+                .ok_or_else(|| anyhow!("command must be a RESP array"))?;
+            let reply = cmd::dispatch(&mut engine.store, &args);
+            out.extend_from_slice(&resp::encode(&reply));
+        }
+        Ok(out)
+    })
+}
+
+fn value_bytes(value: &Value) -> Option<&[u8]> {
+    match value {
+        Value::Bytes(b) | Value::Text(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn handle_call(call: &Call) -> Result<Value> {
+    match call.method.as_str() {
+        "wire" => {
+            let bytes = call
+                .args
+                .map_get("bytes")
+                .and_then(value_bytes)
+                .ok_or_else(|| anyhow!("wire requires bytes"))?;
+            let reply = wire_bytes(bytes)?;
+            Ok(Value::Bytes(reply))
+        }
+        "save" => {
+            save_rdb()?;
+            Ok(Value::Null)
+        }
+        other => bail!("unknown valkey method `{other}`"),
+    }
+}
+
+fn write_out(out_ptr: *mut u8, out_cap: u32, bytes: &[u8]) -> i32 {
+    if out_ptr.is_null() || bytes.len() > out_cap as usize {
+        return -4;
+    }
+    unsafe {
+        slice::from_raw_parts_mut(out_ptr, bytes.len()).copy_from_slice(bytes);
+    }
+    bytes.len() as i32
+}
+
+fn encode_error(message: impl Into<String>) -> Vec<u8> {
+    encode_reply(&Reply::Err(message.into())).unwrap_or_default()
+}
+
+#[no_mangle]
+pub extern "C" fn lacho_addon_open() -> i32 {
+    match open_engine() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("[lacho-valkey] open failed: {e:#}");
+            -3
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lacho_addon_close() -> i32 {
+    match close_engine() {
+        Ok(()) => 0,
+        Err(_) => -3,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lacho_addon_abandon() -> i32 {
+    match abandon_engine() {
+        Ok(()) => 0,
+        Err(_) => -3,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lacho_addon_call(
+    in_ptr: *const u8,
+    in_len: u32,
+    out_ptr: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    if in_ptr.is_null() || in_len == 0 {
+        return write_out(out_ptr, out_cap, &encode_error("empty request"));
+    }
+    if ENGINE.lock().ok().and_then(|g| g.as_ref().map(|_| ())).is_none() {
+        return -2;
+    }
+
+    let input = unsafe { slice::from_raw_parts(in_ptr, in_len as usize) };
+    let call = match decode_call(input) {
+        Ok(call) => call,
+        Err(e) => return write_out(out_ptr, out_cap, &encode_error(format!("bad packet: {e}"))),
+    };
+
+    let reply = match handle_call(&call) {
+        Ok(value) => Reply::Ok(value),
+        Err(e) => Reply::Err(format!("{e:#}")),
+    };
+    match encode_reply(&reply) {
+        Ok(bytes) => write_out(out_ptr, out_cap, &bytes),
+        Err(e) => write_out(
+            out_ptr,
+            out_cap,
+            &encode_error(format!("encode reply: {e}")),
+        ),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lacho_addon_alloc(size: u32) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(size as usize);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lacho_addon_free(ptr: *mut u8, size: u32) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = Vec::from_raw_parts(ptr, 0, size as usize);
+}
