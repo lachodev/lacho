@@ -1,0 +1,9 @@
+[package]
+name = "lacho-shims"
+description = "Shims under a normal Rust program. Sockets and files stay the program's own calls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

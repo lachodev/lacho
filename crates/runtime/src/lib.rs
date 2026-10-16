@@ -22,6 +22,7 @@ mod pool;
 mod secrets;
 mod serve;
 mod snapshot;
+mod sock;
 mod sqlite_job;
 mod vfs;
 mod workers;

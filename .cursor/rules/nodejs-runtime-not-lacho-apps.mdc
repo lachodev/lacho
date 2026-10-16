@@ -1,0 +1,32 @@
+---
+description: NEVER patch guest apps for runtime/edge/host bugs
+alwaysApply: true
+---
+
+# NEVER change an app when the bug is the runtime
+
+Lacho is a **Node.js runtime**. Guests stay ordinary Node. If a valid Node
+program fails, fix **edge, host, or `runtime/js`**. Never the app.
+
+## NEVER
+
+- Edit `apps/api`, `apps/dashboard`, or any tenant app to paper over a
+  platform bug (cookies, `Host`, path rewrite, `Buffer`, `Set-Cookie`,
+  sqlite routing, Better Auth state, `fetch` credentials).
+- Add Lacho-only wrappers, `skipStateCookieCheck`, “use the key not the
+  path”, `Buffer.from(subarray)` unpack, or extra `allowedHosts` because
+  edge sent the wrong host.
+- Ask the user to change app code, layout, or `package.json` so esbuild,
+  Javy, CJS, or WASM will accept it.
+
+## ALWAYS
+
+- Fix `runtime/js` (shims) and add a regression test.
+- Fix edge if it rewrites path/`Host` so the guest no longer sees the
+  public URL.
+- Valid Node ESM (`main` / `module` / `scripts.start` / `engines.node`)
+  is the contract. Hosters (Heroku / Railway / Vercel) are the bar.
+
+First-party `apps/api` and `apps/dashboard` are guests too. Same rule.
+If asked for an app workaround **and** a runtime fix: runtime only.
+Refuse the app patch in one sentence.

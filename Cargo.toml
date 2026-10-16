@@ -3,7 +3,8 @@ resolver = "2"
 members = [
     "crates/addon-abi",
     "crates/addon-env",
-    "crates/builder",
+    "runtime/rust",
+    "runtime/rust/shims",
     "crates/config",
     "crates/core",
     "crates/edge",
@@ -51,7 +52,8 @@ wasmtime-wasi = "27"
 
 lacho-addon-env = { path = "crates/addon-env" }
 lacho-addon-protocol = { path = "crates/addon-abi" }
-lacho-builder = { path = "crates/builder" }
+lacho-builder = { path = "runtime/rust" }
+lacho-shims = { path = "runtime/rust/shims" }
 lacho-config = { path = "crates/config" }
 lacho-core = { path = "crates/core" }
 lacho-edge = { path = "crates/edge" }

@@ -25,7 +25,11 @@ fn counter_guest() -> Vec<u8> {
         "",
     );
     let data: String = resp.iter().map(|b| format!("\\{b:02x}")).collect();
-    let sleep: String = 200u64.to_le_bytes().iter().map(|b| format!("\\{b:02x}")).collect();
+    let sleep: String = 200u64
+        .to_le_bytes()
+        .iter()
+        .map(|b| format!("\\{b:02x}"))
+        .collect();
     let last = RESP_AT + resp.len() - 1;
     let len = resp.len();
     wat::parse_str(format!(
@@ -139,10 +143,18 @@ async fn runtime_can_be_created_and_dropped_inside_async_code() {
 fn serves_keeps_warm_state_and_restores_it_after_sleep() {
     let (rt, root) = runtime("warm", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    assert!(matches!(get(&rt, "app1", b""), Err(ServeError::NotDeployed)));
+    assert!(matches!(
+        get(&rt, "app1", b""),
+        Err(ServeError::NotDeployed)
+    ));
 
     let manifest = rt
-        .deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
+        .deploy(
+            "app1",
+            "d1",
+            &stage(&root, "d1", &counter_guest()),
+            &DeployOptions::default(),
+        )
         .unwrap();
     assert_eq!(manifest.deploy_id, "d1");
     assert!(manifest.guest.is_some());
@@ -163,7 +175,10 @@ fn serves_keeps_warm_state_and_restores_it_after_sleep() {
     assert!(!rt.is_warm("app1"));
     let restored = get(&rt, "app1", b"").unwrap();
     assert!(restored.meta.cold);
-    assert_eq!(restored.body, b"count=3", "heap and globals come back from the image");
+    assert_eq!(
+        restored.body, b"count=3",
+        "heap and globals come back from the image"
+    );
 
     rt.shutdown();
     drop(rt);
@@ -176,12 +191,16 @@ fn serves_keeps_warm_state_and_restores_it_after_sleep() {
             defaults: EffectiveLimits::builtin_defaults(),
             egress: EgressConfig::default(),
             addon_wasm: HashMap::new(),
-        module_cache: None,
+            module_cache: None,
         })
         .unwrap(),
         (),
     );
-    assert_eq!(body(&rt2, "app1"), "count=4", "a restarted host resumes from the image");
+    assert_eq!(
+        body(&rt2, "app1"),
+        "count=4",
+        "a restarted host resumes from the image"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -189,18 +208,29 @@ fn serves_keeps_warm_state_and_restores_it_after_sleep() {
 fn reload_and_env_changes_boot_fresh() {
     let (rt, root) = runtime("reload", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     assert_eq!(body(&rt, "app1"), "count=1");
     rt.sleep("app1");
     assert_eq!(body(&rt, "app1"), "count=2");
 
     rt.reload("app1");
-    assert_eq!(body(&rt, "app1"), "count=1", "reload discards the guest image");
+    assert_eq!(
+        body(&rt, "app1"),
+        "count=1",
+        "reload discards the guest image"
+    );
 
     rt.sleep("app1");
-    rt.install_env_key("app1", &lacho_runtime::generate_env_key()).unwrap();
-    rt.set_env("app1", HashMap::from([("GREETING".into(), "hi".into())])).unwrap();
+    rt.install_env_key("app1", &lacho_runtime::generate_env_key())
+        .unwrap();
+    rt.set_env("app1", HashMap::from([("GREETING".into(), "hi".into())]))
+        .unwrap();
     assert_eq!(body(&rt, "app1"), "count=1", "new env needs a fresh boot");
     assert_eq!(rt.env_meta("app1").unwrap().keys, vec!["GREETING"]);
     let _ = std::fs::remove_dir_all(root);
@@ -210,19 +240,34 @@ fn reload_and_env_changes_boot_fresh() {
 fn trap_evicts_and_discards_the_image() {
     let (rt, root) = runtime("trap", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     assert_eq!(body(&rt, "app1"), "count=1");
     rt.sleep("app1");
 
     let err = get(&rt, "app1", b"!").unwrap_err();
-    assert!(matches!(err, ServeError::Guest(GuestFailure::Trap(_))), "{err}");
+    assert!(
+        matches!(err, ServeError::Guest(GuestFailure::Trap(_))),
+        "{err}"
+    );
     assert_eq!(err.status(), 500);
     assert!(!rt.is_warm("app1"));
-    assert_eq!(body(&rt, "app1"), "count=1", "fresh boot, not the pre-trap image");
+    assert_eq!(
+        body(&rt, "app1"),
+        "count=1",
+        "fresh boot, not the pre-trap image"
+    );
 
     let logs = rt.logs("app1", 50).unwrap();
-    assert!(logs.iter().any(|l| l.level == "error"), "trap is logged for the app");
+    assert!(
+        logs.iter().any(|l| l.level == "error"),
+        "trap is logged for the app"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -232,11 +277,19 @@ fn wall_clock_timeout_stops_a_spinning_guest() {
     defaults.request_timeout_ms = 150;
     let (rt, root) = runtime("timeout", defaults);
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     let started = std::time::Instant::now();
     let err = get(&rt, "app1", b"~").unwrap_err();
-    assert!(matches!(err, ServeError::Guest(GuestFailure::Timeout)), "{err}");
+    assert!(
+        matches!(err, ServeError::Guest(GuestFailure::Timeout)),
+        "{err}"
+    );
     assert_eq!(err.status(), 504);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
     assert_eq!(body(&rt, "app1"), "count=1");
@@ -247,13 +300,23 @@ fn wall_clock_timeout_stops_a_spinning_guest() {
 fn invalid_deploy_keeps_the_live_release() {
     let (rt, root) = runtime("invalid", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     assert_eq!(body(&rt, "app1"), "count=1");
 
     let missing_handle = wat::parse_str(r#"(module (memory (export "memory") 1))"#).unwrap();
     let err = rt
-        .deploy("app1", "d2", &stage(&root, "d2", &missing_handle), &DeployOptions::default())
+        .deploy(
+            "app1",
+            "d2",
+            &stage(&root, "d2", &missing_handle),
+            &DeployOptions::default(),
+        )
         .unwrap_err();
     assert!(format!("{err:#}").contains("missing export"), "{err:#}");
 
@@ -266,7 +329,12 @@ fn invalid_deploy_keeps_the_live_release() {
     )
     .unwrap();
     assert!(rt
-        .deploy("app1", "d3", &stage(&root, "d3", &bad_import), &DeployOptions::default())
+        .deploy(
+            "app1",
+            "d3",
+            &stage(&root, "d3", &bad_import),
+            &DeployOptions::default()
+        )
         .is_err());
 
     assert_eq!(rt.manifest("app1").unwrap().unwrap().deploy_id, "d1");
@@ -278,14 +346,24 @@ fn invalid_deploy_keeps_the_live_release() {
 fn redeploy_boots_fresh_and_ignores_the_old_image() {
     let (rt, root) = runtime("redeploy", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     assert_eq!(body(&rt, "app1"), "count=1");
     assert_eq!(body(&rt, "app1"), "count=2");
     rt.sleep("app1");
 
-    rt.deploy("app1", "d2", &stage(&root, "d2", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d2",
+        &stage(&root, "d2", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     assert_eq!(rt.manifest("app1").unwrap().unwrap().deploy_id, "d2");
     assert_eq!(body(&rt, "app1"), "count=1");
 
@@ -296,7 +374,10 @@ fn redeploy_boots_fresh_and_ignores_the_old_image() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert!(releases.contains(&"d2".to_string()));
-    assert!(releases.len() <= 2, "one previous release is kept: {releases:?}");
+    assert!(
+        releases.len() <= 2,
+        "one previous release is kept: {releases:?}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -304,8 +385,13 @@ fn redeploy_boots_fresh_and_ignores_the_old_image() {
 fn rate_limit_refuses_with_429() {
     let (rt, root) = runtime("rate", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     rt.set_app_limits(
         "app1",
         UsageLimits {
@@ -331,8 +417,13 @@ fn rate_limit_refuses_with_429() {
 fn command_runs_in_the_guest() {
     let (rt, root) = runtime("command", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     let out = rt.run_command("app1", b"migrate", 5_000).unwrap();
     let (status, _, body, _) = lacho_guest_io::parse_response(&out).unwrap();
     assert_eq!(status, 200);
@@ -344,8 +435,13 @@ fn command_runs_in_the_guest() {
 fn requests_waiting_on_host_operations_run_together() {
     let (rt, root) = runtime("concurrent", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     assert_eq!(body(&rt, "app1"), "count=1");
 
     let started = std::time::Instant::now();
@@ -363,7 +459,11 @@ fn requests_waiting_on_host_operations_run_together() {
         elapsed < std::time::Duration::from_millis(1500),
         "16 requests sleeping 200ms each took {elapsed:?}; they must overlap in one instance"
     );
-    assert_eq!(body(&rt, "app1"), "count=8", "1 + 16 + 1 requests, one instance");
+    assert_eq!(
+        body(&rt, "app1"),
+        "count=8",
+        "1 + 16 + 1 requests, one instance"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -373,14 +473,29 @@ fn a_request_past_its_timeout_leaves_the_instance_running() {
     defaults.request_timeout_ms = 80;
     let (rt, root) = runtime("waiting-timeout", defaults);
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     assert_eq!(body(&rt, "app1"), "count=1");
     let err = get(&rt, "app1", b"s").unwrap_err();
-    assert!(matches!(err, ServeError::Guest(GuestFailure::Timeout)), "{err}");
-    assert!(rt.is_warm("app1"), "a waiting request does not poison the instance");
+    assert!(
+        matches!(err, ServeError::Guest(GuestFailure::Timeout)),
+        "{err}"
+    );
+    assert!(
+        rt.is_warm("app1"),
+        "a waiting request does not poison the instance"
+    );
     std::thread::sleep(std::time::Duration::from_millis(300));
-    assert_eq!(body(&rt, "app1"), "count=3", "the late timer still ran in the same instance");
+    assert_eq!(
+        body(&rt, "app1"),
+        "count=3",
+        "the late timer still ran in the same instance"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -388,8 +503,13 @@ fn a_request_past_its_timeout_leaves_the_instance_running() {
 fn sleep_waits_for_in_flight_work_then_snapshots() {
     let (rt, root) = runtime("sleep-busy", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     assert_eq!(body(&rt, "app1"), "count=1");
     let waiting = {
         let rt = rt.clone();
@@ -399,7 +519,11 @@ fn sleep_waits_for_in_flight_work_then_snapshots() {
     rt.sleep("app1");
     assert_eq!(waiting.join().unwrap().unwrap(), b"count=2");
     assert!(!rt.is_warm("app1"));
-    assert_eq!(body(&rt, "app1"), "count=3", "the image was taken after the request finished");
+    assert_eq!(
+        body(&rt, "app1"),
+        "count=3",
+        "the image was taken after the request finished"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -407,15 +531,24 @@ fn sleep_waits_for_in_flight_work_then_snapshots() {
 fn concurrent_cold_requests_share_one_wake() {
     let (rt, root) = runtime("cold-race", EffectiveLimits::builtin_defaults());
     rt.bind_app("app1", "org1").unwrap();
-    rt.deploy("app1", "d1", &stage(&root, "d1", &counter_guest()), &DeployOptions::default())
-        .unwrap();
+    rt.deploy(
+        "app1",
+        "d1",
+        &stage(&root, "d1", &counter_guest()),
+        &DeployOptions::default(),
+    )
+    .unwrap();
     let threads: Vec<_> = (0..8)
         .map(|_| {
             let rt = rt.clone();
             std::thread::spawn(move || get(&rt, "app1", b"s").map(|r| r.meta.cold))
         })
         .collect();
-    let cold = threads.into_iter().map(|t| t.join().unwrap().unwrap()).filter(|c| *c).count();
+    let cold = threads
+        .into_iter()
+        .map(|t| t.join().unwrap().unwrap())
+        .filter(|c| *c)
+        .count();
     assert_eq!(cold, 1, "one request woke the app; the others joined it");
     assert_eq!(body(&rt, "app1"), "count=9");
     assert_eq!(rt.stats().cold_wakes, 1);

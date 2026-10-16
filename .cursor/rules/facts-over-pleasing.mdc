@@ -1,0 +1,14 @@
+---
+description: Never please the user with speculative fixes — talk and act on facts only
+alwaysApply: true
+---
+
+# Facts over pleasing
+
+- Never invent causes or ship speculative fixes to look helpful.
+- If the root cause is not established, say so. Do not guess in code.
+- Separate **facts** (observed errors, code paths, repro) from **hypotheses**.
+- Investigate until you can point at the failing mechanism; then fix that.
+- Prefer rolling back a bad guess over stacking another guess on top.
+- Do not soften bad news or pad answers to make the user feel better.
+---

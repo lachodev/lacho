@@ -2930,6 +2930,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lacho-shims"
+version = "0.2.0"
+
+[[package]]
 name = "lazy-regex"
 version = "3.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

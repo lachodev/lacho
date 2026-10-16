@@ -1,4 +1,4 @@
-import { ArrowLeft, ChevronRight, Github, Loader2, Plus, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronRight, FolderUp, Github, Loader2, Plus, Trash2 } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
 import { useNavigate, useOutletContext } from "react-router-dom";
 import type { ShellContext } from "@/components/layout/shell";
@@ -7,8 +7,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ADDON_CATALOG, catalogEntry, catalogLabel, type AddonKind, type CatalogEntry } from "@/lib/addon-catalog";
+import { folderTarGz } from "@/lib/archive";
 import { v1 } from "@/lib/api";
 import { message } from "@/lib/utils";
+
+const UPLOAD_MAX = 64 * 1024 * 1024;
 
 type Repo = { id: number; full_name: string; name: string; private: boolean; default_branch: string };
 type AddonView =
@@ -41,8 +44,12 @@ export function NewApp() {
   const [branches, setBranches] = useState<string[]>([]);
   const [root, setRoot] = useState("");
   const [autodeploy, setAutodeploy] = useState(true);
+  const [source, setSource] = useState<"github" | "folder" | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const [createdId, setCreatedId] = useState("");
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
+  const mode = source ?? (connected ? "github" : "folder");
 
   useEffect(() => {
     if (!orgId) return;
@@ -83,8 +90,12 @@ export function NewApp() {
   async function createApp(e: FormEvent) {
     e.preventDefault();
     setError("");
-    if (!selectedRepo) {
+    if (mode === "github" && !selectedRepo) {
       setError("Select a repository");
+      return;
+    }
+    if (mode === "folder" && !files.length) {
+      setError("Choose a folder");
       return;
     }
     const env: Record<string, string> = {};
@@ -99,17 +110,35 @@ export function NewApp() {
     }
     setPending(true);
     try {
-      const app = await v1.send<{ id: string }>("POST", `/v1/orgs/${orgId}/apps`, {
-        name: name.trim(),
-        id: appId.trim(),
-        addons: addons.map((kind) => ({ kind })),
-        git: { repo: selectedRepo, branch: branch.trim() || "main", root: root.trim() || undefined, autodeploy },
-        deploy: true,
-      });
-      if (Object.keys(env).length) {
-        await v1.send("PATCH", `/v1/apps/${app.id}/env`, { set: env });
+      let id = createdId;
+      if (!id) {
+        const body: Record<string, unknown> = {
+          name: name.trim(),
+          id: appId.trim(),
+          addons: addons.map((kind) => ({ kind })),
+        };
+        if (mode === "github") {
+          body.git = { repo: selectedRepo, branch: branch.trim() || "main", root: root.trim() || undefined, autodeploy };
+          body.deploy = true;
+        }
+        const app = await v1.send<{ id: string }>("POST", `/v1/orgs/${orgId}/apps`, body);
+        id = app.id;
+        setCreatedId(id);
       }
-      navigate(`/apps/${app.id}/deployments`);
+      if (Object.keys(env).length) {
+        await v1.send("PATCH", `/v1/apps/${id}/env`, { set: env });
+      }
+      if (mode === "folder") {
+        const archive = await folderTarGz(files);
+        if (archive.size > UPLOAD_MAX) {
+          setError("That folder is larger than 64 MB. Deploy it with lacho deploy.");
+          return;
+        }
+        const res = await fetch(`/api/apps/${id}/deploys/upload`, { method: "POST", body: archive, credentials: "same-origin" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data?.error?.message || "Upload failed");
+      }
+      navigate(`/apps/${id}/deployments`);
     } catch (err) {
       setError(message(err));
     } finally {
@@ -117,42 +146,11 @@ export function NewApp() {
     }
   }
 
-  if (connected === null) {
-    return <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" /> Loading…</p>;
-  }
-
-  if (!connected) {
-    return (
-      <div className="space-y-6">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">New app</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Name the app, then pick a GitHub repository.</p>
-        </div>
-        <Card className="max-w-lg">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2"><Github className="size-4" /> Install GitHub App</CardTitle>
-            <CardDescription>Install the Lacho GitHub App to list repos and deploy on push.</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <Button type="button" onClick={() => {
-              if (!installUrl) setError("GitHub deploy is not enabled on this workspace yet");
-              else window.location.href = installUrl;
-            }}>
-              <Github className="size-4" />
-              Install GitHub App
-            </Button>
-            {error && <p className="text-sm text-destructive">{error}</p>}
-          </CardContent>
-        </Card>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">New app</h1>
-        <p className="mt-1 text-sm text-muted-foreground">Name the app, then pick a GitHub repository.</p>
+        <p className="mt-1 text-sm text-muted-foreground">Name the app, then choose a GitHub repository or a folder on this computer.</p>
       </div>
       <form className="space-y-4" onSubmit={createApp}>
         {error && <p className="text-sm text-destructive">{error}</p>}
@@ -175,38 +173,64 @@ export function NewApp() {
           </Card>
           <Card>
             <CardHeader>
-              <CardTitle className="flex items-center gap-2"><Github className="size-4" /> Repository</CardTitle>
+              <CardTitle>Source</CardTitle>
+              <CardDescription>GitHub deploys on push. A folder deploys once from this computer.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <Label htmlFor="repo-search">Repository</Label>
+              <div className="flex gap-2">
+                <Button type="button" size="sm" variant={mode === "github" ? "default" : "outline"} onClick={() => setSource("github")}><Github className="size-4" /> GitHub</Button>
+                <Button type="button" size="sm" variant={mode === "folder" ? "default" : "outline"} onClick={() => setSource("folder")}><FolderUp className="size-4" /> Folder</Button>
+              </div>
+              {mode === "folder" && (
+                <div className="space-y-2">
+                  <Label htmlFor="folder">Project folder</Label>
+                  <Input id="folder" type="file" multiple {...{ webkitdirectory: "", directory: "" }} onChange={(e) => setFiles(Array.from(e.target.files ?? []))} />
+                  <p className="text-xs text-muted-foreground">{files.length ? `${files.length} files. node_modules, .git, and target are left out.` : "Up to 64 MB."}</p>
                 </div>
-                <Input id="repo-search" placeholder="Search…" value={repoQuery} onChange={(e) => setRepoQuery(e.target.value)} />
-                <select required value={selectedRepo} onChange={(e) => setSelectedRepo(e.target.value)} className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs">
-                  <option value="" disabled>{reposPending ? "Loading…" : filtered.length ? "Select a repository" : "No repositories found"}</option>
-                  {filtered.map((r) => <option key={r.id} value={r.full_name}>{r.full_name}{r.private ? " · private" : ""}</option>)}
-                </select>
-                <p className="text-xs text-muted-foreground">{reposPending ? "Loading…" : `${repos.length} repo${repos.length === 1 ? "" : "s"}`}</p>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="branch">Branch</Label>
-                <select id="branch" value={branch} onChange={(e) => setBranch(e.target.value)} className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 font-mono text-sm shadow-xs">
-                  {(branches.length ? branches : [branch]).map((b) => <option key={b} value={b}>{b}</option>)}
-                </select>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="root">Source directory <span className="font-normal text-muted-foreground">(optional)</span></Label>
-                <Input id="root" className="font-mono text-xs" placeholder="apps/docs" value={root} onChange={(e) => setRoot(e.target.value)} />
-                <p className="text-xs text-muted-foreground">Empty = repo root. Monorepo: e.g. <code className="text-foreground">apps/docs</code>.</p>
-              </div>
-              <label className="flex items-start gap-2 text-sm">
-                <input type="checkbox" className="mt-0.5 size-4 rounded border" checked={autodeploy} onChange={(e) => setAutodeploy(e.target.checked)} />
-                <span>
-                  Autodeploy on push
-                  <span className="block text-xs text-muted-foreground">Only when files under the source directory change.</span>
-                </span>
-              </label>
+              )}
+              {mode === "github" && connected === false && (
+                <div className="space-y-3">
+                  <p className="text-sm text-muted-foreground">Install the Lacho GitHub App to list repos and deploy on push.</p>
+                  <Button type="button" onClick={() => {
+                    if (!installUrl) setError("GitHub deploy is not enabled on this workspace yet");
+                    else window.location.href = installUrl;
+                  }}>
+                    <Github className="size-4" />
+                    Install GitHub App
+                  </Button>
+                </div>
+              )}
+              {mode === "github" && connected !== false && (
+                <>
+                  <div className="space-y-2">
+                    <Label htmlFor="repo-search">Repository</Label>
+                    <Input id="repo-search" placeholder="Search…" value={repoQuery} onChange={(e) => setRepoQuery(e.target.value)} />
+                    <select value={selectedRepo} onChange={(e) => setSelectedRepo(e.target.value)} className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs">
+                      <option value="" disabled>{connected === null || reposPending ? "Loading…" : filtered.length ? "Select a repository" : "No repositories found"}</option>
+                      {filtered.map((r) => <option key={r.id} value={r.full_name}>{r.full_name}{r.private ? " · private" : ""}</option>)}
+                    </select>
+                    <p className="text-xs text-muted-foreground">{reposPending ? "Loading…" : `${repos.length} repo${repos.length === 1 ? "" : "s"}`}</p>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="branch">Branch</Label>
+                    <select id="branch" value={branch} onChange={(e) => setBranch(e.target.value)} className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 font-mono text-sm shadow-xs">
+                      {(branches.length ? branches : [branch]).map((b) => <option key={b} value={b}>{b}</option>)}
+                    </select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="root">Source directory <span className="font-normal text-muted-foreground">(optional)</span></Label>
+                    <Input id="root" className="font-mono text-xs" placeholder="apps/docs" value={root} onChange={(e) => setRoot(e.target.value)} />
+                    <p className="text-xs text-muted-foreground">Empty = repo root. Monorepo: e.g. <code className="text-foreground">apps/docs</code>.</p>
+                  </div>
+                  <label className="flex items-start gap-2 text-sm">
+                    <input type="checkbox" className="mt-0.5 size-4 rounded border" checked={autodeploy} onChange={(e) => setAutodeploy(e.target.checked)} />
+                    <span>
+                      Autodeploy on push
+                      <span className="block text-xs text-muted-foreground">Only when files under the source directory change.</span>
+                    </span>
+                  </label>
+                </>
+              )}
             </CardContent>
           </Card>
         </div>
@@ -301,7 +325,7 @@ export function NewApp() {
         </Card>
 
         <div className="flex gap-2">
-          <Button type="submit" disabled={pending || !appId || !name || !selectedRepo}>
+          <Button type="submit" disabled={pending || !appId || !name || (mode === "github" ? !selectedRepo : !files.length)}>
             {pending && <Loader2 className="size-4 animate-spin" />}
             Create & deploy
           </Button>

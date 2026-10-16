@@ -17,7 +17,7 @@ use crate::jobs::{self, DeployJob, RunJob, SourceSpec};
 pub fn ops() -> Vec<Op> {
     vec![
         op("deploys.list", Method::GET, "/v1/apps/{app}/deploys", "Deploy history, newest first.", list),
-        op("deploys.create", Method::POST, "/v1/apps/{app}/deploys", "Start a deploy from the linked repo, another repo or ref, or a server path. Returns the deploy, which is also a job.", create),
+        op("deploys.create", Method::POST, "/v1/apps/{app}/deploys", "Start a deploy from the linked repo, another repo or ref, or a server path. The project is a Rust axum guest, static files, or an index.html frontend. Node and other servers do not run. Returns the deploy, which is also a job.", create),
         op("deploys.get", Method::GET, "/v1/deploys/{deploy}", "One deploy with its build log.", get),
         op("runs.list", Method::GET, "/v1/apps/{app}/runs", "Recent commands run in the app.", list_runs),
         op("runs.create", Method::POST, "/v1/apps/{app}/runs", "Run a command in the app's live release (e.g. `migrate`). Returns the run, which is also a job.", create_run),

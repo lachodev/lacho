@@ -115,7 +115,7 @@ impl Builder for PrebuiltBuilder {
 
         if guest.is_none() && static_src.is_none() {
             bail!(
-                "nothing to deploy: no guest.wasm and no static directory ({}) in {}",
+                "nothing to deploy: no guest.wasm and no static directory ({}) in {}. An app is a Rust axum guest, a static site (index.html), or a browser frontend (index.html and package.json). Node.js and other servers do not run",
                 ASSET_DIR_CANDIDATES.join(", "),
                 req.project_root.display()
             );

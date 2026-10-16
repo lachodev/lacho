@@ -99,7 +99,7 @@ pub(crate) fn http_only() -> Vec<Value> {
             "deploys.upload",
             "POST",
             "/v1/apps/{app}/deploys/upload",
-            "Deploy a .tar.gz of a project or prebuilt output (body is the archive).",
+            "Deploy a .tar.gz of a Rust axum guest, a static site, or an index.html frontend (body is the archive). Node and other servers do not run.",
         ),
         entry(
             "mcp",

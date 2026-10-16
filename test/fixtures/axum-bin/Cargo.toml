@@ -1,0 +1,11 @@
+[package]
+name = "axum-bin"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }

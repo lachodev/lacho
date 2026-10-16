@@ -1,0 +1,22 @@
+---
+description: Keep tools in the right crate — bench vs test vs packaging
+alwaysApply: true
+---
+
+# Project ownership boundaries
+
+Do **not** park tools in the wrong package for convenience.
+
+| Concern | Home | Not here |
+|---|---|---|
+| Load gen, density, perf orchestration | `bench/` | `test/` |
+| Integration / e2e correctness tests | `test/` | `bench/` |
+| Deb packages | that plane’s `./build --release` | a root orchestrator, `test/` |
+| Framework fixtures / try-build | `runtime/js/test/fixtures/` | duplicated elsewhere |
+
+## Rules
+
+- **Benchmarks belong in `bench`.** Orchestrators that start host, deploy apps, measure RSS, then call the load binary live next to that binary (`density-real.mjs`, etc.). They may *import* `test/harness` — they must not *live* under `test`.
+- **`test` is for proving correctness** (CI, `npm test`). A smoke that invokes `bench` is fine; a full density/perf suite is not.
+- When adding a script, put it where a human looking for that concern would look. If unsure, ask — do not dump it under test “because the harness is there.”
+- Update docs (`README`, `docs/BENCHMARKS.md`, package READMEs) in the **same change** as moving or adding the tool.

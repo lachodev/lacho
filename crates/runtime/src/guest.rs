@@ -28,7 +28,8 @@ use wasmtime::{
 };
 use wasmtime_wasi::preview1::{self, WasiP1Ctx};
 use wasmtime_wasi::{
-    async_trait, HostOutputStream, StdoutStream, StreamError, Subscribe, WasiCtxBuilder,
+    async_trait, DirPerms, FilePerms, HostOutputStream, StdoutStream, StreamError, Subscribe,
+    WasiCtxBuilder,
 };
 
 use crate::addons::{self, AddonBundle};
@@ -57,6 +58,10 @@ pub struct HostState {
     /// Largest `finish` payload the host accepts.
     max_output: u64,
     turn: Turn,
+    hub: Arc<crate::sock::SockHub>,
+    logs: LogCapture,
+    app_id: String,
+    durable_dir: PathBuf,
 }
 
 /// What the guest asked for during one call.
@@ -192,7 +197,138 @@ pub(crate) fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
             c.data_mut().turn.abandoned.push(op as u32);
         },
     )?;
+    link_sockets(&mut linker)?;
     Ok(linker)
+}
+
+fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
+    linker.func_wrap(
+        "lacho_host",
+        "wait",
+        |mut c: Caller<'_, HostState>| -> Result<i32> {
+            note_guest(&mut c);
+            let hub = c.data().hub.clone();
+            let open = hub.wait();
+            note_guest(&mut c);
+            Ok(if open { 0 } else { 1 })
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "try_accept",
+        |mut c: Caller<'_, HostState>,
+         ptr: i32,
+         cap: i32,
+         id_out: i32,
+         n_out: i32|
+         -> Result<i32> {
+            if cap < 0 {
+                bail!("negative length");
+            }
+            let hub = c.data().hub.clone();
+            let taken = hub.take(cap as usize);
+            match taken {
+                crate::sock::Take::Empty => Ok(0),
+                crate::sock::Take::Closed => Ok(-1),
+                crate::sock::Take::Need(n) => {
+                    write_i32(&mut c, n_out, n as i32)?;
+                    Ok(-2)
+                }
+                crate::sock::Take::Ready { id, bytes } => {
+                    let n = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+                    write_guest(&mut c, ptr, &bytes)?;
+                    write_i32(&mut c, id_out, id as i32)?;
+                    Ok(n)
+                }
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "respond",
+        |mut c: Caller<'_, HostState>, id: i32, ptr: i32, len: i32| -> Result<i32> {
+            let bytes = guest_bytes(&mut c, ptr, len)?;
+            c.data().hub.respond(id as u32, bytes);
+            note_guest(&mut c);
+            Ok(0)
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "dial",
+        |c: Caller<'_, HostState>| -> Result<i32> {
+            match c.data().hub.dial() {
+                Ok(id) => Ok(id as i32),
+                Err(_) => Ok(-1),
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "exchange",
+        |mut c: Caller<'_, HostState>,
+         id: i32,
+         class: i32,
+         ptr: i32,
+         len: i32,
+         out_ptr: i32,
+         out_cap: i32,
+         n_out: i32|
+         -> Result<i32> {
+            if out_cap < 0 {
+                bail!("negative length");
+            }
+            let request = guest_bytes(&mut c, ptr, len)?;
+            let hub = c.data().hub.clone();
+            let bytes = match hub.exchange(id as u32, class, &request) {
+                Ok(bytes) => bytes,
+                Err(_) => return Ok(-1),
+            };
+            if bytes.len() > out_cap as usize {
+                write_i32(&mut c, n_out, bytes.len() as i32)?;
+                return Ok(2);
+            }
+            write_guest(&mut c, out_ptr, &bytes)?;
+            write_i32(&mut c, n_out, bytes.len() as i32)?;
+            Ok(0)
+        },
+    )?;
+    Ok(())
+}
+
+fn note_guest(caller: &mut Caller<'_, HostState>) {
+    let hub = caller.data().hub.clone();
+    let logs = caller.data().logs.clone();
+    let app_id = caller.data().app_id.clone();
+    let durable = caller.data().durable_dir.clone();
+    if let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+        hub.set_memory(memory.data_size(&*caller) as u64);
+    }
+    let text = logs.take();
+    if text.is_empty() {
+        return;
+    }
+    if let Err(e) = app_logs::append_text(&durable, "console", &text) {
+        tracing::warn!("{app_id}: log write failed: {e:#}");
+    }
+}
+
+fn write_i32(caller: &mut Caller<'_, HostState>, ptr: i32, val: i32) -> Result<()> {
+    write_guest(caller, ptr, &val.to_le_bytes())
+}
+
+fn write_guest(caller: &mut Caller<'_, HostState>, ptr: i32, bytes: &[u8]) -> Result<()> {
+    if ptr < 0 {
+        bail!("negative pointer");
+    }
+    let memory = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .context("guest has no memory export")?;
+    memory
+        .write(&mut *caller, ptr as usize, bytes)
+        .context("write guest memory")?;
+    Ok(())
 }
 
 const REQUIRED_EXPORTS: &[&str] = &[
@@ -204,10 +340,20 @@ const REQUIRED_EXPORTS: &[&str] = &[
 ];
 
 /// Reject modules that cannot run as a guest before they replace a live deploy.
+fn is_socket_guest(module: &Module) -> bool {
+    module.get_export("lacho_start").is_none() && module.get_export("_start").is_some()
+}
+
 pub(crate) fn validate_module(linker: &Linker<HostState>, module: &Module) -> Result<()> {
-    for name in REQUIRED_EXPORTS {
-        if module.get_export(name).is_none() {
-            bail!("guest is missing export `{name}` (build it with the Lacho SDK)");
+    if is_socket_guest(module) {
+        if module.get_export("memory").is_none() {
+            bail!("guest is missing export `memory`");
+        }
+    } else {
+        for name in REQUIRED_EXPORTS {
+            if module.get_export(name).is_none() {
+                bail!("guest is missing export `{name}` (build it with the Lacho SDK)");
+            }
         }
     }
     linker
@@ -301,7 +447,7 @@ pub struct MemoryPart {
 
 pub(crate) type TaskResult = Result<Vec<u8>, GuestFailure>;
 
-struct GuestInstance {
+struct SdkGuest {
     store: Store<HostState>,
     instance: Instance,
     memory: Memory,
@@ -309,8 +455,21 @@ struct GuestInstance {
     start: TypedFunc<(i32, i32, i32, i32), ()>,
     wake: TypedFunc<(i32, i32, i32, i32), ()>,
     cancel: TypedFunc<i32, ()>,
+}
+
+struct GuestInstance {
+    sdk: Option<SdkGuest>,
+    socket: Option<Arc<crate::sock::SockHub>>,
     logs: LogCapture,
     runtime_id: String,
+}
+
+impl Drop for GuestInstance {
+    fn drop(&mut self) {
+        if let Some(hub) = &self.socket {
+            hub.shutdown();
+        }
+    }
 }
 
 /// A warm app: the guest (absent for addon-only slots), its addons, and the
@@ -458,15 +617,31 @@ impl Warm {
 
     /// No task in flight and no operation the guest still waits for.
     pub(crate) fn is_quiet(&self) -> bool {
-        self.tasks.is_empty() && self.live_ops.is_empty()
+        let socket_busy = self
+            .guest
+            .as_ref()
+            .and_then(|g| g.socket.as_ref())
+            .is_some_and(|hub| hub.busy());
+        self.tasks.is_empty() && self.live_ops.is_empty() && !socket_busy
+    }
+
+    pub(crate) fn socket_hub(&self) -> Option<Arc<crate::sock::SockHub>> {
+        self.guest.as_ref().and_then(|g| g.socket.clone())
     }
 
     pub(crate) fn memory_parts(&self) -> Vec<MemoryPart> {
         let mut parts = Vec::new();
         if let Some(g) = &self.guest {
+            let memory_bytes = if let Some(sdk) = &g.sdk {
+                sdk.memory.data_size(&sdk.store) as u64
+            } else if let Some(hub) = &g.socket {
+                hub.memory_bytes()
+            } else {
+                0
+            };
             parts.push(MemoryPart {
                 kind: "app".into(),
-                memory_bytes: g.memory.data_size(&g.store) as u64,
+                memory_bytes,
             });
         }
         parts.extend(
@@ -500,9 +675,13 @@ impl Warm {
         let Some(g) = self.guest.as_mut() else {
             return Err(GuestFailure::BadReply(anyhow!("app has no guest")));
         };
+        let Some(start) = g.sdk.as_ref().map(|sdk| sdk.start.clone()) else {
+            return Err(GuestFailure::BadReply(anyhow!(
+                "this guest serves sockets, not tasks"
+            )));
+        };
         let task = next_id(&mut self.next_task);
         self.tasks.insert(task, done);
-        let start = g.start.clone();
         let turn = g.enter(
             &self.durable_dir,
             &self.app_id,
@@ -530,7 +709,9 @@ impl Warm {
         let Some(g) = self.guest.as_mut() else {
             return Ok(Turn::default());
         };
-        let wake = g.wake.clone();
+        let Some(wake) = g.sdk.as_ref().map(|sdk| sdk.wake.clone()) else {
+            return Ok(Turn::default());
+        };
         let turn = g.enter(
             &self.durable_dir,
             &self.app_id,
@@ -552,7 +733,9 @@ impl Warm {
         let Some(g) = self.guest.as_mut() else {
             return Ok(Turn::default());
         };
-        let cancel = g.cancel.clone();
+        let Some(cancel) = g.sdk.as_ref().map(|sdk| sdk.cancel.clone()) else {
+            return Ok(Turn::default());
+        };
         let turn = g.enter(
             &self.durable_dir,
             &self.app_id,
@@ -600,6 +783,9 @@ impl Warm {
     /// Fail every task in flight and refuse new work.
     pub(crate) fn close(&mut self, failure: Option<&GuestFailure>) {
         self.closed = true;
+        if let Some(hub) = self.guest.as_ref().and_then(|g| g.socket.clone()) {
+            hub.shutdown();
+        }
         self.live_ops.clear();
         for (_, done) in self.tasks.drain() {
             let f = failure
@@ -621,17 +807,19 @@ impl Warm {
         }
         let mut files = Vec::new();
         if let Some(g) = self.guest.as_mut() {
-            let mut meta = snapshot::SnapshotMeta {
-                deploy_id: deploy_id.to_string(),
-                runtime_id: g.runtime_id.clone(),
-                labels: Default::default(),
-            };
-            meta.set_label(LABEL_XFER_PTR, g.store.data().cabi_xfer_ptr as i64);
-            meta.set_label(LABEL_XFER_CAP, g.store.data().cabi_xfer_cap as i64);
-            match snapshot::dump(&mut g.store, &g.instance, &meta, cancel)? {
-                snapshot::DumpResult::Cancelled => return Ok(None),
-                snapshot::DumpResult::Bytes(bytes) => {
-                    files.push((snapshot::image_path(&self.durable_dir, "guest"), bytes));
+            if let Some(sdk) = g.sdk.as_mut() {
+                let mut meta = snapshot::SnapshotMeta {
+                    deploy_id: deploy_id.to_string(),
+                    runtime_id: g.runtime_id.clone(),
+                    labels: Default::default(),
+                };
+                meta.set_label(LABEL_XFER_PTR, sdk.store.data().cabi_xfer_ptr as i64);
+                meta.set_label(LABEL_XFER_CAP, sdk.store.data().cabi_xfer_cap as i64);
+                match snapshot::dump(&mut sdk.store, &sdk.instance, &meta, cancel)? {
+                    snapshot::DumpResult::Cancelled => return Ok(None),
+                    snapshot::DumpResult::Bytes(bytes) => {
+                        files.push((snapshot::image_path(&self.durable_dir, "guest"), bytes));
+                    }
                 }
             }
         }
@@ -649,6 +837,22 @@ impl Warm {
     }
 }
 
+/// The app's own files, mounted where a normal program opens them.
+/// SQLite is a file in this directory. The host keeps the directory.
+fn app_wasi(durable_dir: &Path, logs: LogCapture) -> Result<WasiP1Ctx> {
+    let files = durable_dir.join("files");
+    std::fs::create_dir_all(&files).with_context(|| format!("create {}", files.display()))?;
+    let mut builder = WasiCtxBuilder::new();
+    builder.stdout(logs.clone()).stderr(logs);
+    builder
+        .preopened_dir(&files, ".", DirPerms::all(), FilePerms::all())
+        .with_context(|| format!("preopen {} as .", files.display()))?;
+    builder
+        .preopened_dir(&files, "/data", DirPerms::all(), FilePerms::all())
+        .with_context(|| format!("preopen {} as /data", files.display()))?;
+    Ok(builder.build_p1())
+}
+
 impl GuestInstance {
     #[allow(clippy::too_many_arguments)]
     fn wake(
@@ -658,14 +862,14 @@ impl GuestInstance {
         limits: &EffectiveLimits,
         budget: AppMemoryBudget,
         env: HashMap<String, String>,
-        ops: &OpEnv,
+        ops: &Arc<OpEnv>,
         restore_images: bool,
     ) -> Result<Self> {
+        if is_socket_guest(loaded.pre.module()) {
+            return spawn_socket_guest(loaded, app_id, durable_dir, budget, ops);
+        }
         let logs = LogCapture::default();
-        let wasi = WasiCtxBuilder::new()
-            .stdout(logs.clone())
-            .stderr(logs.clone())
-            .build_p1();
+        let wasi = app_wasi(durable_dir, logs.clone())?;
         let mut store = Store::new(
             loaded.pre.module().engine(),
             HostState {
@@ -676,6 +880,10 @@ impl GuestInstance {
                 next_op: 0,
                 max_output: 16 * 1024 * 1024,
                 turn: Turn::default(),
+                hub: crate::sock::SockHub::new(Some(Arc::clone(ops))),
+                logs: logs.clone(),
+                app_id: app_id.to_string(),
+                durable_dir: durable_dir.to_path_buf(),
             },
         );
         store.limiter(|s| &mut s.memory_budget);
@@ -691,13 +899,16 @@ impl GuestInstance {
             .get_memory(&mut store, "memory")
             .context("guest has no memory export")?;
         let mut guest = GuestInstance {
-            realloc: instance.get_typed_func(&mut store, "cabi_realloc")?,
-            start: instance.get_typed_func(&mut store, "lacho_start")?,
-            wake: instance.get_typed_func(&mut store, "lacho_wake")?,
-            cancel: instance.get_typed_func(&mut store, "lacho_cancel")?,
-            store,
-            instance,
-            memory,
+            sdk: Some(SdkGuest {
+                realloc: instance.get_typed_func(&mut store, "cabi_realloc")?,
+                start: instance.get_typed_func(&mut store, "lacho_start")?,
+                wake: instance.get_typed_func(&mut store, "lacho_wake")?,
+                cancel: instance.get_typed_func(&mut store, "lacho_cancel")?,
+                store,
+                instance,
+                memory,
+            }),
+            socket: None,
             logs,
             runtime_id: loaded.runtime_id.clone(),
         };
@@ -727,8 +938,11 @@ impl GuestInstance {
         if meta.deploy_id != deploy_id || meta.runtime_id != self.runtime_id {
             return Ok(false);
         }
-        snapshot::restore(&mut self.store, &self.instance, snap)?;
-        let data = self.store.data_mut();
+        let Some(sdk) = self.sdk.as_mut() else {
+            return Ok(false);
+        };
+        snapshot::restore(&mut sdk.store, &sdk.instance, snap)?;
+        let data = sdk.store.data_mut();
         data.cabi_xfer_ptr = meta.label(LABEL_XFER_PTR).unwrap_or(0) as i32;
         data.cabi_xfer_cap = meta.label(LABEL_XFER_CAP).unwrap_or(0) as i32;
         Ok(true)
@@ -768,11 +982,16 @@ impl GuestInstance {
         ops: &OpEnv,
         deadline: Instant,
     ) -> Result<()> {
-        if let Ok(f) = self
-            .instance
-            .get_typed_func::<(), ()>(&mut self.store, "_initialize")
         {
-            f.call(&mut self.store, ()).context("_initialize trapped")?;
+            let Some(sdk) = self.sdk.as_mut() else {
+                bail!("socket guest has no boot task");
+            };
+            if let Ok(f) = sdk
+                .instance
+                .get_typed_func::<(), ()>(&mut sdk.store, "_initialize")
+            {
+                f.call(&mut sdk.store, ()).context("_initialize trapped")?;
+            }
         }
         let left = || {
             deadline
@@ -781,7 +1000,12 @@ impl GuestInstance {
                 .max(1) as u64
         };
         let input = serde_json::to_vec(env).context("encode env")?;
-        let start = self.start.clone();
+        let start = self
+            .sdk
+            .as_ref()
+            .context("socket guest has no boot task")?
+            .start
+            .clone();
         let mut turn = self.enter(
             durable_dir,
             app_id,
@@ -808,7 +1032,12 @@ impl GuestInstance {
                 bail!("init did not finish within {}ms", limits.boot_timeout_ms);
             }
             let (status, payload) = ops::run(ops, next.kind, &next.payload);
-            let wake = self.wake.clone();
+            let wake = self
+                .sdk
+                .as_ref()
+                .context("socket guest has no boot task")?
+                .wake
+                .clone();
             turn = self.enter(
                 durable_dir,
                 app_id,
@@ -831,22 +1060,25 @@ impl GuestInstance {
         input: &[u8],
         f: impl FnOnce(&mut Store<HostState>, i32, i32) -> Result<()>,
     ) -> Result<Turn> {
-        self.store.set_fuel(CALL_FUEL)?;
-        self.store.set_epoch_deadline(ticks(timeout_ms));
-        self.store.data_mut().max_output = max_output;
+        let Some(sdk) = self.sdk.as_mut() else {
+            bail!("socket guest has no task call");
+        };
+        sdk.store.set_fuel(CALL_FUEL)?;
+        sdk.store.set_epoch_deadline(ticks(timeout_ms));
+        sdk.store.data_mut().max_output = max_output;
         let len: i32 = input.len().try_into().context("input too large")?;
         let ptr = if len == 0 {
             0
         } else {
-            let ptr = cabi_xfer::ensure_store(&self.realloc, &mut self.store, len)?;
-            self.memory
-                .write(&mut self.store, ptr as usize, input)
+            let ptr = cabi_xfer::ensure_store(&sdk.realloc, &mut sdk.store, len)?;
+            sdk.memory
+                .write(&mut sdk.store, ptr as usize, input)
                 .context("write input into guest memory")?;
             ptr
         };
-        let rc = f(&mut self.store, ptr, len);
-        let used = CALL_FUEL.saturating_sub(self.store.get_fuel().unwrap_or(0));
-        let mut turn = std::mem::take(&mut self.store.data_mut().turn);
+        let rc = f(&mut sdk.store, ptr, len);
+        let used = CALL_FUEL.saturating_sub(sdk.store.get_fuel().unwrap_or(0));
+        let mut turn = std::mem::take(&mut sdk.store.data_mut().turn);
         turn.fuel_used = used;
         self.drain_logs(durable_dir, app_id);
         rc.map(|_| turn)
@@ -859,6 +1091,98 @@ impl GuestInstance {
         }
         if let Err(e) = app_logs::append_text(durable_dir, "console", &text) {
             tracing::warn!("{app_id}: log write failed: {e:#}");
+        }
+    }
+}
+
+fn spawn_socket_guest(
+    loaded: &LoadedGuest,
+    app_id: &str,
+    durable_dir: &Path,
+    budget: AppMemoryBudget,
+    ops: &Arc<OpEnv>,
+) -> Result<GuestInstance> {
+    let logs = LogCapture::default();
+    let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)));
+    let pre = loaded.pre.clone();
+    let durable = durable_dir.to_path_buf();
+    let app = app_id.to_string();
+    let hub_thread = Arc::clone(&hub);
+    let logs_thread = logs.clone();
+    let runtime_id = loaded.runtime_id.clone();
+    std::thread::Builder::new()
+        .name("lacho-guest".into())
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let guard = SocketStop(Arc::clone(&hub_thread));
+            if let Err(e) =
+                run_socket_guest(pre, budget, durable.clone(), app, hub_thread, logs_thread)
+            {
+                let _ =
+                    app_logs::append(&durable, "error", "host", &format!("guest stopped: {e:#}"));
+            }
+            drop(guard);
+        })
+        .context("start guest")?;
+    Ok(GuestInstance {
+        sdk: None,
+        socket: Some(hub),
+        logs,
+        runtime_id,
+    })
+}
+
+struct SocketStop(Arc<crate::sock::SockHub>);
+
+impl Drop for SocketStop {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+fn run_socket_guest(
+    pre: InstancePre<HostState>,
+    budget: AppMemoryBudget,
+    durable: PathBuf,
+    app: String,
+    hub: Arc<crate::sock::SockHub>,
+    logs: LogCapture,
+) -> Result<()> {
+    let wasi = app_wasi(&durable, logs.clone())?;
+    let engine = pre.module().engine().clone();
+    let mut store = Store::new(
+        &engine,
+        HostState {
+            wasi,
+            memory_budget: budget,
+            cabi_xfer_ptr: 0,
+            cabi_xfer_cap: 0,
+            next_op: 0,
+            max_output: 16 * 1024 * 1024,
+            turn: Turn::default(),
+            hub,
+            logs,
+            app_id: app,
+            durable_dir: durable,
+        },
+    );
+    store.limiter(|s| &mut s.memory_budget);
+    store.set_fuel(CALL_FUEL)?;
+    store.epoch_deadline_trap();
+    store.set_epoch_deadline(u64::MAX / 4);
+    let instance = pre.instantiate(&mut store).context("instantiate guest")?;
+    let start = instance
+        .get_typed_func::<(), ()>(&mut store, "_start")
+        .context("guest has no _start")?;
+    match start.call(&mut store, ()) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let text = format!("{e:#}").to_ascii_lowercase();
+            if text.contains("exit") {
+                Ok(())
+            } else {
+                Err(e)
+            }
         }
     }
 }

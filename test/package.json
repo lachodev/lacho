@@ -1,0 +1,14 @@
+{
+  "name": "test",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 integration/*.test.mjs",
+    "test:docker": "LACHO_TEST_BUILD_SANDBOX=docker node --test --test-concurrency=1 integration/*.test.mjs",
+    "test:umami": "node --test --test-concurrency=1 integration/control-umami-next.test.mjs",
+    "test:formbricks": "node --test --test-concurrency=1 integration/control-formbricks-next.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.55.0"
+  }
+}

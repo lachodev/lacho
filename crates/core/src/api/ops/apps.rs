@@ -24,7 +24,7 @@ pub fn ops() -> Vec<Op> {
             "apps.create",
             Method::POST,
             "/v1/orgs/{org}/apps",
-            "Create an app; optionally link a repo, attach addons and start the first deploy.",
+            "Create an app. It is a Rust axum guest, a static site, or a browser frontend from index.html. Node and other servers do not run. Optionally link a GitHub repo as owner/name, attach sqlite, valkey, or postgres, and start the first deploy.",
             create,
         ),
         op(

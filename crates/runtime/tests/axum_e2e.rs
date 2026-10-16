@@ -38,11 +38,23 @@ fn fixture_wasm() -> &'static [u8] {
                 c
             }
         };
-        for var in ["RUSTC", "RUSTC_WRAPPER", "RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET"] {
+        for var in [
+            "RUSTC",
+            "RUSTC_WRAPPER",
+            "RUSTFLAGS",
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET",
+        ] {
             cmd.env_remove(var);
         }
         let status = cmd
-            .args(["build", "--release", "--target", "wasm32-wasip1", "--manifest-path"])
+            .args([
+                "build",
+                "--release",
+                "--target",
+                "wasm32-wasip1",
+                "--manifest-path",
+            ])
             .arg(&manifest)
             .arg("--target-dir")
             .arg(&target_dir)
@@ -86,7 +98,12 @@ fn addon_wasm() -> HashMap<String, PathBuf> {
     let toolchain = engine_dir().join(".toolchain");
     ["sqlite", "valkey", "postgres"]
         .into_iter()
-        .map(|kind| (kind.to_string(), toolchain.join(format!("lacho-{kind}.wasm"))))
+        .map(|kind| {
+            (
+                kind.to_string(),
+                toolchain.join(format!("lacho-{kind}.wasm")),
+            )
+        })
         .filter(|(_, p)| p.is_file())
         .collect()
 }
@@ -131,9 +148,13 @@ fn setup(name: &str) -> Env {
     std::fs::write(stage.join("guest.wasm"), fixture_wasm()).unwrap();
     write_vfs(
         &stage.join("vfs-chunks"),
-        &[("/docs/a.txt", b"alpha".as_slice()), ("/docs/b.bin", &[0xff, 0x00, 0x10])],
+        &[
+            ("/docs/a.txt", b"alpha".as_slice()),
+            ("/docs/b.bin", &[0xff, 0x00, 0x10]),
+        ],
     );
-    rt.deploy("app1", "d1", &stage, &DeployOptions::default()).unwrap();
+    rt.deploy("app1", "d1", &stage, &DeployOptions::default())
+        .unwrap();
     Env { rt, root }
 }
 
@@ -142,19 +163,27 @@ fn write_vfs(dir: &Path, files: &[(&str, &[u8])]) {
     let mut blob = Vec::new();
     let mut entries = Vec::new();
     for (path, bytes) in files {
-        entries.push(serde_json::json!({ "path": path, "offset": blob.len(), "size": bytes.len() }));
+        entries
+            .push(serde_json::json!({ "path": path, "offset": blob.len(), "size": bytes.len() }));
         blob.extend_from_slice(bytes);
     }
     std::fs::write(dir.join("blobs.bin"), blob).unwrap();
     std::fs::write(
         dir.join("index.json"),
-        serde_json::to_vec(&serde_json::json!({ "version": 3, "blob": "blobs.bin", "files": entries }))
-            .unwrap(),
+        serde_json::to_vec(
+            &serde_json::json!({ "version": 3, "blob": "blobs.bin", "files": entries }),
+        )
+        .unwrap(),
     )
     .unwrap();
 }
 
-fn call(rt: &Runtime, method: &str, target: &str, body: &[u8]) -> Result<(u16, Vec<u8>), ServeError> {
+fn call(
+    rt: &Runtime,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), ServeError> {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     rt.serve(
         "app1",
@@ -198,12 +227,19 @@ fn state_survives_sleep_and_reload_boots_fresh() {
     assert_eq!(hits(rt), (1, 1));
     assert_eq!(hits(rt), (2, 1));
     rt.sleep("app1");
-    assert_eq!(hits(rt), (3, 1), "restored from the image; init did not run again");
+    assert_eq!(
+        hits(rt),
+        (3, 1),
+        "restored from the image; init did not run again"
+    );
     rt.reload("app1");
     assert_eq!(hits(rt), (1, 1), "fresh boot");
     assert_eq!(get(rt, "/nope").0, 404);
     let (status, body) = call(rt, "POST", "/echo", br#"{"a":1}"#).unwrap();
-    assert_eq!((status, body.as_slice()), (200, br#"{"echo":{"a":1}}"#.as_slice()));
+    assert_eq!(
+        (status, body.as_slice()),
+        (200, br#"{"echo":{"a":1}}"#.as_slice())
+    );
 }
 
 #[test]
@@ -246,7 +282,10 @@ fn slow_requests_share_one_instance() {
         assert_eq!(t.join().unwrap(), (200, r#"{"slept":400}"#.into()));
     }
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_millis(1500), "16 × 400ms took {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "16 × 400ms took {elapsed:?}"
+    );
     assert_eq!(hits(rt), (3, 1));
 }
 
@@ -267,7 +306,10 @@ fn request_timeout_is_an_app_setting_and_does_not_kill_the_instance() {
     .unwrap();
     assert_eq!(hits(rt), (1, 1));
     let err = call(rt, "GET", "/slow?ms=1000", b"").unwrap_err();
-    assert!(matches!(err, ServeError::Guest(GuestFailure::Timeout)), "{err}");
+    assert!(
+        matches!(err, ServeError::Guest(GuestFailure::Timeout)),
+        "{err}"
+    );
     assert_eq!(err.status(), 504);
     assert_eq!(hits(rt), (2, 1), "the instance kept its state");
 }
@@ -276,8 +318,10 @@ fn request_timeout_is_an_app_setting_and_does_not_kill_the_instance() {
 fn env_vfs_and_fetch() {
     let env = setup("env");
     let rt = &env.rt;
-    rt.install_env_key("app1", &lacho_runtime::generate_env_key()).unwrap();
-    rt.set_env("app1", HashMap::from([("GREETING".into(), "hello".into())])).unwrap();
+    rt.install_env_key("app1", &lacho_runtime::generate_env_key())
+        .unwrap();
+    rt.set_env("app1", HashMap::from([("GREETING".into(), "hello".into())]))
+        .unwrap();
     assert_eq!(get(rt, "/env"), (200, "hello".into()));
 
     assert_eq!(get(rt, "/vfs?path=/docs/a.txt"), (200, "alpha".into()));
@@ -289,19 +333,30 @@ fn env_vfs_and_fetch() {
     assert!(body.starts_with("refused: "), "{body}");
 
     let port = upstream();
-    assert_eq!(get(rt, &format!("/fetch?url=http://127.0.0.1:{port}/")), (200, "status 200 ok".into()));
+    assert_eq!(
+        get(rt, &format!("/fetch?url=http://127.0.0.1:{port}/")),
+        (200, "status 200 ok".into())
+    );
     let started = Instant::now();
     assert_eq!(
         get(rt, &format!("/fetch-all?n=6&url=http://127.0.0.1:{port}/")),
         (200, "[200,200,200,200,200,200]".into())
     );
-    assert!(started.elapsed() < Duration::from_millis(1200), "fetches ran one by one: {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "fetches ran one by one: {:?}",
+        started.elapsed()
+    );
 
     rt.register_origin(
         ["api.lacho.test"],
         std::sync::Arc::new(|req| {
             assert!(req.url.contains("/v1/status"), "{}", req.url);
-            Ok((200, r#"{"content-type":"application/json"}"#.into(), br#"{"ok":true}"#.to_vec()))
+            Ok((
+                200,
+                r#"{"content-type":"application/json"}"#.into(),
+                br#"{"ok":true}"#.to_vec(),
+            ))
         }),
     );
     assert_eq!(
@@ -309,11 +364,15 @@ fn env_vfs_and_fetch() {
         (200, "status 200 {\"ok\":true}".into())
     );
 
-    rt.set_env("app1", HashMap::from([("FAIL_INIT".into(), "1".into())])).unwrap();
+    rt.set_env("app1", HashMap::from([("FAIL_INIT".into(), "1".into())]))
+        .unwrap();
     let err = call(rt, "GET", "/hits", b"").unwrap_err();
     assert_eq!(err.status(), 500);
     let logs = rt.logs("app1", 100).unwrap();
-    assert!(logs.iter().any(|l| l.msg.contains("FAIL_INIT is set")), "{logs:?}");
+    assert!(
+        logs.iter().any(|l| l.msg.contains("FAIL_INIT is set")),
+        "{logs:?}"
+    );
 }
 
 #[test]
@@ -338,13 +397,23 @@ fn valkey_data_survives_sleep_and_reload() {
     let env = setup("valkey");
     let rt = &env.rt;
     attach(rt, &["valkey"]);
-    assert_eq!(call(rt, "POST", "/kv/k", b"v1").unwrap(), (200, b"1".to_vec()));
+    assert_eq!(
+        call(rt, "POST", "/kv/k", b"v1").unwrap(),
+        (200, b"1".to_vec())
+    );
     assert_eq!(get(rt, "/kv/k"), (200, "v1".into()));
     rt.sleep("app1");
     assert_eq!(get(rt, "/kv/k"), (200, "v1".into()));
     rt.reload("app1");
-    assert_eq!(get(rt, "/kv/k"), (200, "v1".into()), "reload keeps addon data");
-    assert_eq!(call(rt, "POST", "/kv/k2", b"v2").unwrap(), (200, b"2".to_vec()));
+    assert_eq!(
+        get(rt, "/kv/k"),
+        (200, "v1".into()),
+        "reload keeps addon data"
+    );
+    assert_eq!(
+        call(rt, "POST", "/kv/k2", b"v2").unwrap(),
+        (200, b"2".to_vec())
+    );
     assert_eq!(get(rt, "/kv/missing").0, 404);
 }
 
@@ -353,7 +422,10 @@ fn postgres_rows_are_durable() {
     let env = setup("postgres");
     let rt = &env.rt;
     attach(rt, &["postgres"]);
-    assert_eq!(call(rt, "POST", "/pg/notes", b"first").unwrap(), (200, br#"{"id":1}"#.to_vec()));
+    assert_eq!(
+        call(rt, "POST", "/pg/notes", b"first").unwrap(),
+        (200, br#"{"id":1}"#.to_vec())
+    );
     assert_eq!(call(rt, "POST", "/pg/notes", b"second").unwrap().0, 200);
     assert_eq!(get(rt, "/pg/notes").1, r#"["first","second"]"#);
     rt.sleep("app1");
@@ -373,8 +445,16 @@ fn all_addons_at_once_under_concurrent_requests() {
             std::thread::spawn(move || {
                 let note = format!("n{i}");
                 assert_eq!(call(&rt, "POST", "/notes", note.as_bytes()).unwrap().0, 200);
-                assert_eq!(call(&rt, "POST", "/pg/notes", note.as_bytes()).unwrap().0, 200);
-                assert_eq!(call(&rt, "POST", &format!("/kv/{note}"), note.as_bytes()).unwrap().0, 200);
+                assert_eq!(
+                    call(&rt, "POST", "/pg/notes", note.as_bytes()).unwrap().0,
+                    200
+                );
+                assert_eq!(
+                    call(&rt, "POST", &format!("/kv/{note}"), note.as_bytes())
+                        .unwrap()
+                        .0,
+                    200
+                );
                 assert_eq!(get(&rt, "/slow?ms=100").0, 200);
                 assert_eq!(get(&rt, &format!("/kv/{note}")), (200, note));
             })
@@ -396,7 +476,11 @@ fn commands_run_with_addons() {
     attach(rt, &["sqlite"]);
     let run = |args: &[&str]| {
         let out = rt
-            .run_command("app1", serde_json::to_string(args).unwrap().as_bytes(), 10_000)
+            .run_command(
+                "app1",
+                serde_json::to_string(args).unwrap().as_bytes(),
+                10_000,
+            )
             .unwrap();
         let (status, _, body, _) = lacho_guest_io::parse_response(&out).unwrap();
         (status, String::from_utf8(body).unwrap())

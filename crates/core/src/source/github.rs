@@ -160,14 +160,6 @@ impl Source for GithubSource {
         if !project_root.is_dir() {
             bail!("git_root {:?} not found in {}@{}", root, repo, git_ref);
         }
-        let has_index = project_root.join("index.js").is_file();
-        let has_pkg = project_root.join("package.json").is_file();
-        if !has_index && !has_pkg {
-            bail!(
-                "project must contain package.json or index.js under {}",
-                project_root.display()
-            );
-        }
 
         Ok(Checkout {
             label: if root.is_empty() {

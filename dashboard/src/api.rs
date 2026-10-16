@@ -1,5 +1,5 @@
-use lacho_sdk::fetch::{fetch, FetchError, FetchRequest};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SESSION: &str = "lacho_session";
 const ORG: &str = "lacho_org";
@@ -74,47 +74,160 @@ impl Session {
         self.call("DELETE", path, None).await
     }
 
+    /// Forward a raw body. Used for a project archive; JSON calls stay on `send`.
+    pub async fn post_bytes(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<Value, ApiError> {
+        self.exchange("POST", path, &[("content-type", content_type)], &body)
+            .await
+    }
+
     async fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, ApiError> {
-        let mut req = FetchRequest::new(method, format!("{}{path}", self.origin));
-        if let Some(token) = &self.token {
-            req = req.bearer(token);
+        match body {
+            Some(body) => {
+                let bytes = serde_json::to_vec(&body).map_err(|e| ApiError {
+                    status: 500,
+                    message: e.to_string(),
+                })?;
+                self.exchange(
+                    method,
+                    path,
+                    &[("content-type", "application/json")],
+                    &bytes,
+                )
+                .await
+            }
+            None => self.exchange(method, path, &[], &[]).await,
         }
-        if let Some(body) = &body {
-            req = req.json(body).map_err(|e| ApiError {
-                status: 500,
+    }
+
+    /// One HTTP/1.1 request on a `TcpStream`. The address is unused: the host
+    /// reads the bytes and fetches the absolute URL.
+    async fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<Value, ApiError> {
+        let url = format!("{}{path}", self.origin);
+        let mut extra = Vec::with_capacity(headers.len() + 1);
+        if let Some(token) = &self.token {
+            extra.push(("authorization", format!("Bearer {token}")));
+        }
+        for (k, v) in headers {
+            extra.push((*k, (*v).to_string()));
+        }
+        let pairs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let request = encode_request(method, &url, &pairs, body);
+        let mut stream = tokio::net::TcpStream::connect("0.0.0.0:0")
+            .await
+            .map_err(|e| ApiError {
+                status: 502,
                 message: e.to_string(),
             })?;
-        }
-        let resp = fetch(req).await.map_err(|e| match e {
-            FetchError::Refused(m) => ApiError {
-                status: 502,
-                message: m,
-            },
-            FetchError::Protocol(m) => ApiError {
-                status: 502,
-                message: m,
-            },
+        stream.write_all(&request).await.map_err(io_err)?;
+        stream.flush().await.map_err(io_err)?;
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.map_err(io_err)?;
+        let (status, resp_body) = parse_response(&buf)?;
+        outcome(status, &resp_body)
+    }
+}
+
+fn encode_request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut head = format!("{method} {url} HTTP/1.1\r\n");
+    if let Some(host) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|rest| rest.split('/').next())
+    {
+        head.push_str("host: ");
+        head.push_str(host);
+        head.push_str("\r\n");
+    }
+    for (k, v) in headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str(&format!(
+        "content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    ));
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn parse_response(bytes: &[u8]) -> Result<(u16, Vec<u8>), ApiError> {
+    let end = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| ApiError {
+            status: 502,
+            message: "truncated http response".into(),
         })?;
-        if resp.status == 204 {
-            return Ok(json!({ "ok": true }));
-        }
-        let value = if resp.body.is_empty() {
-            Value::Null
-        } else {
-            resp.json()
-                .unwrap_or_else(|_| json!({ "raw": resp.text() }))
+    let head = std::str::from_utf8(&bytes[..end]).map_err(|_| ApiError {
+        status: 502,
+        message: "http head is not utf-8".into(),
+    })?;
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(502);
+    let mut len = None;
+    for line in lines {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
         };
-        if resp.ok() {
-            Ok(value)
-        } else {
-            Err(ApiError {
-                status: resp.status,
-                message: value
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("request failed")
-                    .to_string(),
-            })
+        if k.eq_ignore_ascii_case("content-length") {
+            len = v.trim().parse().ok();
         }
+    }
+    let rest = &bytes[end + 4..];
+    let body = match len {
+        Some(n) => rest.get(..n).unwrap_or(rest).to_vec(),
+        None => rest.to_vec(),
+    };
+    Ok((status, body))
+}
+
+fn io_err(e: std::io::Error) -> ApiError {
+    ApiError {
+        status: 502,
+        message: e.to_string(),
+    }
+}
+
+fn outcome(status: u16, body: &[u8]) -> Result<Value, ApiError> {
+    if status == 204 {
+        return Ok(json!({ "ok": true }));
+    }
+    let value = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(body)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(body) }))
+    };
+    if (200..300).contains(&status) {
+        Ok(value)
+    } else {
+        Err(ApiError {
+            status,
+            message: value
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("request failed")
+                .to_string(),
+        })
     }
 }

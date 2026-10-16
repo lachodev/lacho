@@ -114,30 +114,117 @@ impl Runtime {
     pub fn serve(&self, app_id: &str, req: Request) -> Result<Reply, ServeError> {
         let started = Instant::now();
         self.admit(app_id)?;
+        let mut retried = false;
+        loop {
+            let lease = self.checkout(app_id, WakeMode::Full)?;
+            if !lease.slot.has_guest {
+                return Err(ServeError::NotDeployed);
+            }
+            if let Some(hub) = lease
+                .slot
+                .warm
+                .lock()
+                .expect("warm slot poisoned")
+                .socket_hub()
+            {
+                return self.serve_socket(app_id, started, &lease, hub, &req);
+            }
+            let headers: Vec<(String, String)> = req
+                .headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case(REQUEST_ID_HEADER))
+                .cloned()
+                .collect();
+            let input = encode_request(&req.method, &req.path, &req.query, &headers, &req.body);
+            let timeout = lease.slot.limits.request_timeout_ms;
+            match self.run_task(app_id, &lease.slot, abi::TASK_REQUEST, &input, timeout) {
+                Err(GuestFailure::Stopped) if !retried => {
+                    retried = true;
+                    self.forget_slot(app_id, &lease.slot);
+                }
+                Err(f) => return Err(ServeError::Guest(f)),
+                Ok(bytes) => {
+                    self.inner.orgs.record_request(app_id, 0);
+                    let (status, headers, body, _) = parse_response(&bytes).map_err(|e| {
+                        ServeError::Guest(GuestFailure::BadReply(
+                            e.context("invalid guest-io response"),
+                        ))
+                    })?;
+                    return Ok(Reply {
+                        status,
+                        headers,
+                        body,
+                        meta: self.meta(started, lease.cold, &lease.slot),
+                    });
+                }
+            }
+        }
+    }
+
+    fn serve_socket(
+        &self,
+        app_id: &str,
+        started: Instant,
+        lease: &crate::pool::Lease,
+        hub: Arc<crate::sock::SockHub>,
+        req: &Request,
+    ) -> Result<Reply, ServeError> {
         let headers: Vec<(String, String)> = req
             .headers
-            .into_iter()
+            .iter()
             .filter(|(k, _)| !k.eq_ignore_ascii_case(REQUEST_ID_HEADER))
+            .cloned()
             .collect();
-        let input = encode_request(&req.method, &req.path, &req.query, &headers, &req.body);
-        let (bytes, cold, slot) = self.run(app_id, abi::TASK_REQUEST, &input, None)?;
-        self.inner.orgs.record_request(app_id, 0);
-        let (status, headers, body, _) = parse_response(&bytes).map_err(|e| {
-            ServeError::Guest(GuestFailure::BadReply(
-                e.context("invalid guest-io response"),
-            ))
+        let bytes = crate::sock::encode_http_request(
+            &req.method,
+            &req.path,
+            &req.query,
+            &headers,
+            &req.body,
+        );
+        let timeout = Duration::from_millis(lease.slot.limits.request_timeout_ms);
+        let rx = hub.push(bytes).map_err(|e| ServeError::Internal(e))?;
+        let raw = match crate::sock::SockHub::recv(&rx, timeout) {
+            Ok(bytes) => bytes,
+            Err(RecvTimeoutError::Timeout) => {
+                self.log(
+                    app_id,
+                    "error",
+                    "host",
+                    &format!("request timed out after {}ms", timeout.as_millis()),
+                );
+                return Err(ServeError::Guest(GuestFailure::Timeout));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(ServeError::Guest(GuestFailure::Stopped));
+            }
+        };
+        let max = lease.slot.limits.http_response.max(16 * 1024 * 1024) as usize;
+        if raw.len() > max {
+            return Err(ServeError::Guest(GuestFailure::BadReply(anyhow::anyhow!(
+                "response too large: {} bytes (max {max})",
+                raw.len()
+            ))));
+        }
+        let (status, headers, body) = crate::sock::parse_http_response(&raw).map_err(|e| {
+            ServeError::Guest(GuestFailure::BadReply(e.context("invalid http response")))
         })?;
+        self.inner.orgs.record_request(app_id, 0);
         Ok(Reply {
             status,
             headers,
             body,
-            meta: ServeMeta {
-                wake_micros: started.elapsed().as_micros() as u64,
-                cold,
-                warm_count: self.inner.warm.lock().expect("warm poisoned").len(),
-                memory_bytes: slot.memory_bytes(),
-            },
+            meta: self.meta(started, lease.cold, &lease.slot),
         })
+    }
+
+    fn meta(&self, started: Instant, cold: bool, slot: &crate::pool::Slot) -> ServeMeta {
+        ServeMeta {
+            wake_micros: started.elapsed().as_micros() as u64,
+            cold,
+            warm_count: self.inner.warm.lock().expect("warm poisoned").len(),
+            memory_bytes: slot.memory_bytes(),
+        }
     }
 
     /// Run the app's command handler with `input` (a one-off run).

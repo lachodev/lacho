@@ -11,9 +11,30 @@ use super::op::{Ctx, Op};
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Lacho hosts apps. Tools mirror the HTTP API one to one. \
-Start with me_get to see your orgs. Deploys and runs return a job: call jobs_get with \
-wait_ms to wait for it. App ids are global, so app tools only need the app id.";
+const INSTRUCTIONS: &str = "\
+Lacho hosts apps. Tools mirror the HTTP API. Start with me_get. A deploy or run returns a job; \
+call jobs_get with wait_ms until it finishes. App ids are global.
+
+An app is one of these:
+- Rust guest. Cargo.toml and src/main.rs, target wasm32-wasip1. A normal axum program: \
+tokio::net::TcpListener::bind and axum::serve. Bind does not open a port; the host is the \
+socket. sqlite is a file the program opens. A Postgres or Valkey client uses an ordinary \
+connection; the host and port are not an address. Outbound HTTP is the host's fetch.
+- Static site. index.html and the files beside it are served as they are.
+- Browser frontend. index.html plus package.json. The server installs the lockfile and bundles \
+the page; module scripts in index.html are the entries. That JavaScript runs in the browser. \
+It does not start a Node process.
+- Both. A Rust guest and a frontend. lacho.json sets \"spa\": true and \"guest_prefixes\" \
+(for example [\"/api\"]) so those paths hit the guest and other pages serve index.html.
+
+Node.js and any other server runtime do not run. Do not create one. A project that is only a \
+server fails the deploy.
+
+Attach addons on apps_create or with addons_add. kind is sqlite, valkey, or postgres. git is \
+optional and is owner/name, not a URL. Shipping the files is not a tool: the same key runs \
+`lacho deploy <app> <directory>` or POSTs a .tar.gz to /v1/apps/<app>/deploys/upload. \
+deploys_create takes a GitHub repo or a directory already on the server.
+";
 
 pub fn tools(ops: &[Op]) -> Vec<Value> {
     ops.iter()
@@ -140,4 +161,18 @@ fn tool_result(body: Value, is_error: bool) -> Value {
         out["structuredContent"] = body;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::INSTRUCTIONS;
+
+    #[test]
+    fn instructions_name_the_app_shapes() {
+        assert!(INSTRUCTIONS.contains("axum"));
+        assert!(INSTRUCTIONS.contains("index.html"));
+        assert!(INSTRUCTIONS.contains("guest_prefixes"));
+        assert!(INSTRUCTIONS.contains("do not run"));
+        assert!(INSTRUCTIONS.contains("lacho deploy"));
+    }
 }

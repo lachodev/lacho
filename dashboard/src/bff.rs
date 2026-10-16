@@ -4,7 +4,7 @@
 //! the bearer on every call, and the browser only ever sees the cookie.
 
 use axum::body::Bytes;
-use axum::extract::Request;
+use axum::extract::{Path, Request};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -124,6 +124,36 @@ pub async fn switch_org(Json(f): Json<OrgForm>) -> Response {
         Json(json!({ "ok": true })),
     )
         .into_response()
+}
+
+/// Project archive for an app that has no repository. The browser posts the
+/// bytes here; this guest adds the session bearer and calls `/v1`.
+pub async fn upload_deploy(Path(app): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    if !app
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || app.is_empty()
+    {
+        return json_error(400, "invalid app id");
+    }
+    if body.is_empty() {
+        return json_error(400, "the body must be a .tar.gz archive");
+    }
+    let s = session_from(&headers);
+    if s.token.is_none() {
+        return json_error(401, "sign in first");
+    }
+    match s
+        .post_bytes(
+            &format!("/v1/apps/{app}/deploys/upload"),
+            "application/gzip",
+            body.to_vec(),
+        )
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => json_error(e.status, &e.message),
+    }
 }
 
 pub async fn proxy(headers: HeaderMap, req: Request) -> Response {
