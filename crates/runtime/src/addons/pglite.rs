@@ -9,11 +9,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+
+use crate::WasmtimeResult;
 use lacho_addon_protocol::{decode_call, encode_call, encode_reply, Call, Reply, Value};
 use rand::RngCore;
 use wasmtime::{Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
-use wasmtime_wasi::preview1;
-use wasmtime_wasi::{DirPerms, FilePerms, I32Exit, WasiCtxBuilder};
+use wasmtime_wasi::p1;
+use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
 
 use super::instance::AddonStoreState;
 use crate::memory_budget::AppMemoryBudget;
@@ -86,22 +88,21 @@ pub fn instantiate(
         ("PGSSLMODE", "disable"),
     ]);
     builder
-        .preopened_dir(&data_dir, "/tmp", DirPerms::all(), FilePerms::all())
-        .with_context(|| format!("preopen {} as /tmp", data_dir.display()))?;
+        .preopened_dir(&data_dir, "/tmp", FsPerms::ReadWrite)
+        .wt().with_context(|| format!("preopen {} as /tmp", data_dir.display()))?;
     builder
         .preopened_dir(
             &pgdata,
             "/tmp/pglite/base",
-            DirPerms::all(),
-            FilePerms::all(),
+            FsPerms::ReadWrite,
         )
-        .context("preopen PGDATA")?;
+        .wt().context("preopen PGDATA")?;
     builder
-        .preopened_dir(&dev_dir, "/dev", DirPerms::all(), FilePerms::all())
-        .context("preopen /dev")?;
+        .preopened_dir(&dev_dir, "/dev", FsPerms::ReadWrite)
+        .wt().context("preopen /dev")?;
     builder
-        .preopened_dir(&data_dir, "/data", DirPerms::all(), FilePerms::all())
-        .context("preopen /data")?;
+        .preopened_dir(&data_dir, "/data", FsPerms::ReadWrite)
+        .wt().context("preopen /data")?;
 
     let mut store = Store::new(
         engine,
@@ -115,19 +116,19 @@ pub fn instantiate(
     store.set_epoch_deadline(crate::ADDON_EPOCH_DEADLINE);
 
     let mut linker: Linker<AddonStoreState> = Linker::new(engine);
-    preview1::add_to_linker_sync(&mut linker, |state| &mut state.wasi)
-        .context("link WASI for pglite")?;
+    p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi)
+        .wt().context("link WASI for pglite")?;
 
     let instance = linker
         .instantiate(&mut store, module)
-        .with_context(|| format!("instantiate pglite wasm kind={kind}"))?;
+        .wt().with_context(|| format!("instantiate pglite wasm kind={kind}"))?;
     let memory = instance
         .get_memory(&mut store, "memory")
         .context("pglite missing memory")?;
 
     let interactive_one = instance
         .get_typed_func::<(), ()>(&mut store, "interactive_one")
-        .context("pglite missing interactive_one")?;
+        .wt().context("pglite missing interactive_one")?;
 
     let abi = PgliteAbi {
         io_base: pgdata.join(".s.PGSQL.5432"),
@@ -174,7 +175,7 @@ pub fn open(
     append_low_gucs(&pgdata.join("postgresql.conf"))?;
     if !after_restore {
         match instance.get_typed_func::<(), ()>(&mut *store, "pgl_backend") {
-            Ok(backend) => backend.call(&mut *store, ()).context("pgl_backend")?,
+            Ok(backend) => backend.call(&mut *store, ()).wt().context("pgl_backend")?,
             Err(_) => {
                 let _ = call_i32(store, instance, "pgl_backend");
             }
@@ -237,7 +238,7 @@ fn run_wasm_init(
         if let Ok(ctors) = instance.get_typed_func::<(), ()>(&mut *store, "__wasm_call_ctors") {
             ctors
                 .call(&mut *store, ())
-                .context("pglite __wasm_call_ctors")?;
+                .wt().context("pglite __wasm_call_ctors")?;
             return Ok(());
         }
     }
@@ -245,7 +246,7 @@ fn run_wasm_init(
         match start.call(&mut *store, ()) {
             Ok(()) => {}
             Err(e) if e.downcast_ref::<I32Exit>().is_some() => {}
-            Err(e) => return Err(e).context("pglite _start"),
+            Err(e) => return Err(e).wt().context("pglite _start"),
         }
     }
     Ok(())
@@ -276,7 +277,7 @@ pub fn checkpoint(store: &mut Store<AddonStoreState>, abi: &PgliteAbi) -> Result
 
 pub fn shutdown(store: &mut Store<AddonStoreState>, abi: &PgliteAbi) -> Result<()> {
     if let Some(stop) = &abi.shutdown {
-        stop.call(&mut *store, ()).context("pgl_shutdown")?;
+        stop.call(&mut *store, ()).wt().context("pgl_shutdown")?;
         tracing::info!("[lacho-postgres] pgl_shutdown");
     }
     Ok(())
@@ -377,7 +378,7 @@ fn forward_wire(
                     }
                 }
                 if replies.is_empty() {
-                    return Err(e).context("pglite interactive_one trapped");
+                    return Err(e).wt().context("pglite interactive_one trapped");
                 }
                 break;
             }
@@ -424,10 +425,10 @@ fn value_bytes(value: &Value) -> Option<&[u8]> {
 
 fn call_i32(store: &mut Store<AddonStoreState>, instance: &Instance, name: &str) -> Result<i32> {
     if let Ok(f) = instance.get_typed_func::<(), i32>(&mut *store, name) {
-        return f.call(&mut *store, ()).with_context(|| name.to_string());
+        return f.call(&mut *store, ()).wt().with_context(|| name.to_string());
     }
     if let Ok(f) = instance.get_typed_func::<(), ()>(&mut *store, name) {
-        f.call(&mut *store, ()).with_context(|| name.to_string())?;
+        f.call(&mut *store, ()).wt().with_context(|| name.to_string())?;
         return Ok(0);
     }
     bail!("pglite missing {name}");

@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
 
+use crate::WasmtimeResult;
+
 /// Copy this many bytes then re-check cancel so a large dump cannot sit on a request.
 const DUMP_CHUNK: usize = 256 * 1024;
 use serde::{Deserialize, Serialize};
@@ -200,7 +202,7 @@ pub fn module_from_file(engine: &Engine, path: &Path) -> Result<(Module, String)
         .with_context(|| format!("inject snapshot exports into {}", path.display()))?;
     let runtime_id = sha256_hex(&prepared);
     let module = Module::from_binary(engine, &prepared)
-        .with_context(|| format!("compile wasm module {}", path.display()))?;
+        .wt().with_context(|| format!("compile wasm module {}", path.display()))?;
     Ok((module, runtime_id))
 }
 
@@ -406,7 +408,7 @@ pub fn restore<T>(store: &mut Store<T>, instance: &Instance, path: &Path) -> Res
         let cur = mem.size(&*store);
         if pages > cur {
             mem.grow(&mut *store, pages - cur)
-                .with_context(|| format!("grow memory `{name}` to {pages} pages"))?;
+                .wt().with_context(|| format!("grow memory `{name}` to {pages} pages"))?;
         }
         let dst = mem.data_mut(&mut *store);
         if bytes.len() > dst.len() {
@@ -436,7 +438,7 @@ pub fn restore<T>(store: &mut Store<T>, instance: &Instance, path: &Path) -> Res
             .get_global(&mut *store, &name)
             .with_context(|| format!("snapshot global `{name}` missing on instance"))?;
         g.set(&mut *store, val)
-            .with_context(|| format!("set global `{name}`"))?;
+            .wt().with_context(|| format!("set global `{name}`"))?;
     }
 
     Ok(meta)

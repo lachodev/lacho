@@ -40,6 +40,9 @@ pub(crate) struct SockHub {
     cv: Condvar,
     memory: AtomicU64,
     ops: Option<Arc<OpEnv>>,
+    /// Last sqlite reply that did not fit in the guest buffer. The retry
+    /// reads it instead of running the statement again.
+    sqlite_hold: Mutex<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>>,
 }
 
 impl SockHub {
@@ -55,7 +58,31 @@ impl SockHub {
             cv: Condvar::new(),
             memory: AtomicU64::new(0),
             ops,
+            sqlite_hold: Mutex::new(None),
         })
+    }
+
+    /// Run one sqlite `exec` and return the reply frame the shim understands.
+    pub(crate) fn sqlite_exec(&self, sql: &[u8], params: &[u8]) -> Result<Vec<u8>> {
+        if let Some((held_sql, held_params, reply)) = self
+            .sqlite_hold
+            .lock()
+            .expect("sqlite hold poisoned")
+            .take()
+        {
+            if held_sql == sql && held_params == params {
+                return Ok(reply);
+            }
+        }
+        let ops = self
+            .ops
+            .as_ref()
+            .ok_or_else(|| anyhow!("this guest has no host calls"))?;
+        crate::sqlite_door::exec(ops, sql, params)
+    }
+
+    pub(crate) fn hold_sqlite(&self, sql: Vec<u8>, params: Vec<u8>, reply: Vec<u8>) {
+        *self.sqlite_hold.lock().expect("sqlite hold poisoned") = Some((sql, params, reply));
     }
 
     pub(crate) fn memory_bytes(&self) -> u64 {

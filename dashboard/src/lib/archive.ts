@@ -5,7 +5,9 @@ export async function folderTarGz(files: File[]): Promise<Blob> {
   const parts: Uint8Array[] = [];
   let kept = 0;
   for (const file of files) {
-    const path = (file.webkitRelativePath || file.name).replaceAll("\\", "/").replace(/^\.?\//, "");
+    const raw = (file.webkitRelativePath || file.name).replaceAll("\\", "/").replace(/^\.?\//, "");
+    const slash = raw.indexOf("/");
+    const path = slash === -1 ? raw : raw.slice(slash + 1);
     if (!path || path.split("/").some((part) => SKIP.has(part))) continue;
     const data = new Uint8Array(await file.arrayBuffer());
     parts.push(tarHeader(path, data.length));

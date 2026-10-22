@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Build dist/lacho_<version>_amd64.deb. Linux x86_64 builds natively.
+# Anywhere else cross-compiles with cargo-zigbuild.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+export PATH="${HOME}/.cargo/bin:${PATH}"
+if command -v brew >/dev/null && rustup_prefix=$(brew --prefix rustup 2>/dev/null); then
+  export PATH="${rustup_prefix}/bin:${PATH}"
+fi
+
+case "${1:-}" in
+  --release) ;;
+  --clean) cargo clean -p lacho; rm -rf dist; exit 0 ;;
+  *) echo "usage: ./packaging/build --release" >&2; exit 2 ;;
+esac
+
+command -v dpkg-deb >/dev/null || {
+  echo "[package] missing dpkg-deb (Mac: brew install dpkg)" >&2
+  exit 1
+}
+
+target=x86_64-unknown-linux-gnu
+if [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]; then
+  cargo build --release -p lacho
+  release_dir=target/release
+else
+  command -v cargo-zigbuild >/dev/null || {
+    echo "[package] missing cargo-zigbuild: cargo install cargo-zigbuild" >&2
+    exit 1
+  }
+  command -v zig >/dev/null || { echo "[package] missing zig" >&2; exit 1; }
+  command -v rustup >/dev/null || { echo "[package] missing rustup" >&2; exit 1; }
+  rustup target list --installed | grep -qx "$target" || {
+    echo "[package] run: rustup target add $target" >&2
+    exit 1
+  }
+  cargo zigbuild --release -p lacho --target "$target"
+  release_dir="target/${target}/release"
+fi
+
+for wasm in lacho-sqlite.wasm lacho-postgres.wasm lacho-valkey.wasm; do
+  if [[ ! -f ".toolchain/$wasm" ]]; then
+    echo "[package] building addons"
+    ./addons/build.sh
+    break
+  fi
+done
+for wasm in lacho-sqlite.wasm lacho-postgres.wasm lacho-valkey.wasm; do
+  [[ -f ".toolchain/$wasm" ]] || { echo "[package] missing .toolchain/$wasm" >&2; exit 1; }
+done
+[[ -d .toolchain/pglite-prefix ]] || { echo "[package] missing .toolchain/pglite-prefix" >&2; exit 1; }
+
+v=$(git describe --always --dirty 2>/dev/null || git rev-parse --short HEAD)
+v=${v//_/-}
+[[ $v =~ ^[0-9] ]] || v="0.2.0+git.${v}"
+
+r=dist/build
+rm -rf "$r"
+mkdir -p "$r/DEBIAN" \
+  "$r/opt/lacho/bin" \
+  "$r/opt/lacho/addons" \
+  "$r/opt/lacho/dashboard" \
+  "$r/etc/lacho" \
+  "$r/lib/systemd/system" \
+  "$r/var/lib/lacho"
+
+install -m755 "$release_dir/lacho" "$r/opt/lacho/bin/lacho"
+install -m755 packaging/backup "$r/opt/lacho/bin/lacho-backup"
+cp .toolchain/lacho-sqlite.wasm \
+   .toolchain/lacho-postgres.wasm \
+   .toolchain/lacho-valkey.wasm \
+   "$r/opt/lacho/addons/"
+rm -rf "$r/opt/lacho/addons/pglite-prefix"
+cp -R .toolchain/pglite-prefix "$r/opt/lacho/addons/pglite-prefix"
+find "$r/opt/lacho/addons/pglite-prefix" -name '*.wasi' -delete
+
+rsync -a \
+  --exclude node_modules \
+  --exclude target \
+  --exclude dist \
+  dashboard/ "$r/opt/lacho/dashboard/"
+
+install -m644 packaging/lacho.toml "$r/etc/lacho/lacho.toml"
+install -m644 packaging/lacho.service "$r/lib/systemd/system/lacho.service"
+
+cat >"$r/DEBIAN/control" <<EOF
+Package: lacho
+Version: ${v}
+Architecture: amd64
+Maintainer: Lacho <ops@lacho.dev>
+Description: Run apps, the edge, the API and the dashboard
+EOF
+echo /etc/lacho/lacho.toml >"$r/DEBIAN/conffiles"
+cat >"$r/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+getent group lacho >/dev/null || groupadd --system lacho
+getent passwd lacho >/dev/null || useradd --system -g lacho -d /var/lib/lacho -s /usr/sbin/nologin lacho
+mkdir -p /var/lib/lacho /var/backups/lacho
+chown lacho:lacho /var/lib/lacho /var/backups/lacho
+chmod 750 /var/lib/lacho /var/backups/lacho
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload || true
+fi
+EOF
+chmod 755 "$r/DEBIAN/postinst"
+
+mkdir -p dist
+out="dist/lacho_${v}_amd64.deb"
+dpkg-deb --root-owner-group --build "$r" "$out"
+echo "[package] $out"

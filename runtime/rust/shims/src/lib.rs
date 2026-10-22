@@ -41,6 +41,9 @@ pub fn classify(bytes: &[u8]) -> Class {
     if bytes[0] == 0 {
         return classify_postgres(bytes);
     }
+    if let Some(class) = classify_frontend(bytes) {
+        return class;
+    }
     if bytes[0].is_ascii_alphabetic() {
         return classify_inline(bytes);
     }
@@ -75,14 +78,43 @@ fn classify_postgres(bytes: &[u8]) -> Class {
     if bytes.len() < 8 {
         return Class::More;
     }
-    let len = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    let len = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    if !(8..=16 * 1024 * 1024).contains(&len) {
+        return Class::Unknown;
+    }
+    if bytes.len() < len {
+        return Class::More;
+    }
     let proto = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-    if matches!(proto, PG_SSL | PG_CANCEL | PG_3) && len >= 8 {
+    if matches!(proto, PG_SSL | PG_CANCEL | PG_3) {
         Class::Postgres
-    } else if bytes.len() < 16 {
-        Class::More
     } else {
         Class::Unknown
+    }
+}
+
+/// A frontend message after startup: one type byte, then a big-endian length.
+/// The length's high byte is 0 for any message a client actually sends, which
+/// is how this stays distinct from an inline Valkey command such as `SET`.
+fn classify_frontend(bytes: &[u8]) -> Option<Class> {
+    const TYPES: &[u8] = b"BCcDEFHPdfpQSX";
+    if !TYPES.contains(&bytes[0]) {
+        return None;
+    }
+    if bytes.len() < 5 {
+        return Some(Class::More);
+    }
+    if bytes[1] != 0 {
+        return None;
+    }
+    let len = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+    if !(4..=16 * 1024 * 1024).contains(&len) {
+        return None;
+    }
+    if bytes.len() < 1 + len {
+        Some(Class::More)
+    } else {
+        Some(Class::Postgres)
     }
 }
 
@@ -113,8 +145,23 @@ mod tests {
         startup.extend(be(13));
         startup.extend(be(PG_3));
         startup.extend(b"\0");
+        assert_eq!(classify(&startup), Class::More);
+        startup.resize(13, 0);
         assert_eq!(classify(&startup), Class::Postgres);
         assert_eq!(classify(&ssl[..4]), Class::More);
+    }
+
+    #[test]
+    fn a_simple_query_is_postgres() {
+        let sql = b"SELECT 1;";
+        let mut body = sql.to_vec();
+        body.push(0);
+        let mut q = vec![b'Q'];
+        q.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+        assert_eq!(classify(&q), Class::More);
+        q.extend_from_slice(&body);
+        assert_eq!(classify(&q), Class::Postgres);
+        assert_eq!(classify(b"SET k v\r\n"), Class::Valkey);
     }
 
     #[test]

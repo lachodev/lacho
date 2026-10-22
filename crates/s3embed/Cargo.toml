@@ -1,0 +1,17 @@
+[package]
+name = "lacho-s3embed"
+description = "In-process S3 server for tests. Signatures are checked by s3s, not by Lacho."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+s3s = "0.17"
+s3s-fs = "0.17"
+tokio.workspace = true
+uuid.workspace = true

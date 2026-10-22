@@ -10,6 +10,7 @@ mod app_id;
 mod app_logs;
 mod artifacts;
 mod cabi_xfer;
+mod component_guest;
 mod egress;
 mod env_crypto;
 mod guest;
@@ -23,6 +24,7 @@ mod secrets;
 mod serve;
 mod snapshot;
 mod sock;
+mod sqlite_door;
 mod sqlite_job;
 mod vfs;
 mod workers;
@@ -57,6 +59,16 @@ pub(crate) const ADDON_EPOCH_DEADLINE: u64 = 1 << 40;
 
 /// wasm32 maximum for one linear memory. Pooling needs a number; usage limits are the quota.
 const WASM32_MAX_LINEAR_MEMORY: u64 = 4 * 1024 * 1024 * 1024;
+
+pub(crate) trait WasmtimeResult<T> {
+    fn wt(self) -> anyhow::Result<T>;
+}
+
+impl<T> WasmtimeResult<T> for std::result::Result<T, wasmtime::Error> {
+    fn wt(self) -> anyhow::Result<T> {
+        self.map_err(anyhow::Error::from)
+    }
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -107,11 +119,18 @@ pub(crate) struct Inner {
 
 pub fn build_engine(max_instances: u32) -> Result<Engine> {
     let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.wasm_component_model_async(true);
+    config.wasm_component_model_async_stackful(true);
+    config.wasm_component_model_threading(true);
+    config.wasm_component_model_map(true);
+    config.wasm_component_model_implements(true);
     config.consume_fuel(true);
     config.epoch_interruption(true);
     config.memory_init_cow(true);
     config.max_wasm_stack(8 * 1024 * 1024);
-    config.static_memory_maximum_size(WASM32_MAX_LINEAR_MEMORY);
+    config.async_stack_size(16 * 1024 * 1024);
+    config.memory_reservation(WASM32_MAX_LINEAR_MEMORY);
     config.memory_guard_size(64 * 1024);
 
     let mut pool = PoolingAllocationConfig::default();
@@ -122,7 +141,7 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     pool.max_memory_size(WASM32_MAX_LINEAR_MEMORY as usize);
     pool.max_unused_warm_slots(max_instances);
     config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
-    Engine::new(&config).context("build Wasmtime engine")
+    Engine::new(&config).wt().context("build Wasmtime engine")
 }
 
 impl Runtime {

@@ -5,6 +5,8 @@
 //! and a guest allocator that never returns memory does not leak per request.
 
 use anyhow::{bail, Context, Result};
+
+use crate::WasmtimeResult;
 use wasmtime::{Store, TypedFunc};
 
 use crate::HostState;
@@ -32,7 +34,7 @@ pub fn ensure_store(
     let new_cap = next_cap(cap, needed);
     let new_ptr = realloc
         .call(&mut *store, (ptr, cap, 1, new_cap))
-        .context("cabi_realloc grow xfer slot")?;
+        .wt().context("cabi_realloc grow xfer slot")?;
     if new_ptr == 0 {
         bail!("cabi_realloc returned null for xfer slot");
     }

@@ -16,6 +16,12 @@ pub struct BuildRequest<'a> {
     /// Empty directory to fill.
     pub stage: &'a Path,
     pub env: &'a std::collections::HashMap<String, String>,
+    /// Server directory from the app. `lacho.json` wins when it names one.
+    pub server: Option<&'a str>,
+    /// Web directory from the app. `lacho.json` wins when it names one.
+    pub ui: Option<&'a str>,
+    /// Called with each build line as the tool prints it.
+    pub on_log: Option<&'a (dyn Fn(&str) + Send + Sync)>,
 }
 
 #[derive(Debug)]
@@ -59,6 +65,12 @@ pub struct ProjectFile {
     /// `false` keeps this app's assets off the platform CDN.
     #[serde(default)]
     pub cdn: Option<bool>,
+    /// Directory of the server program, relative to the project root.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// Directory of the web project, relative to the project root.
+    #[serde(default)]
+    pub ui: Option<String>,
 }
 
 impl ProjectFile {
@@ -115,7 +127,7 @@ impl Builder for PrebuiltBuilder {
 
         if guest.is_none() && static_src.is_none() {
             bail!(
-                "nothing to deploy: no guest.wasm and no static directory ({}) in {}. An app is a Rust axum guest, a static site (index.html), or a browser frontend (index.html and package.json). Node.js and other servers do not run",
+                "nothing to deploy: no guest.wasm and no static directory ({}) in {}. An app is a Rust axum guest, a static site (index.html), or a browser frontend (index.html and package.json)",
                 ASSET_DIR_CANDIDATES.join(", "),
                 req.project_root.display()
             );
@@ -196,6 +208,9 @@ mod tests {
                 project_root: root,
                 stage: &stage,
                 env: &env,
+                server: None,
+                ui: None,
+                on_log: None,
             })
             .await?;
         Ok((out, stage))

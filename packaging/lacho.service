@@ -1,0 +1,17 @@
+[Unit]
+Description=Lacho
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lacho
+Group=lacho
+ExecStart=/opt/lacho/bin/lacho --config /etc/lacho/lacho.toml serve
+Restart=on-failure
+RestartSec=3
+# App builds run in this process. Node and Cargo must be on this PATH.
+Environment=PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=multi-user.target

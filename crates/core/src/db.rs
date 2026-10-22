@@ -226,6 +226,12 @@ pub struct AppResponse {
     pub addons: Vec<crate::state::AddonSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<AppGit>,
+    /// Directory of the server program inside the project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// Directory of the web project inside the project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui: Option<String>,
     pub kind: AppKind,
     pub created_at: String,
 }
@@ -293,9 +299,16 @@ fn app_row_to_response(
         status,
         current_deploy_id,
         git,
+        server: None,
+        ui: None,
         kind,
         created_at,
     })
+}
+
+fn write_dirs(app: &mut AppResponse, server: Option<String>, ui: Option<String>) {
+    app.server = server.filter(|dir| !dir.is_empty());
+    app.ui = ui.filter(|dir| !dir.is_empty());
 }
 
 /// Every hostname the edge routes: `{app}.{base}` plus active custom domains.
@@ -710,6 +723,39 @@ pub async fn app_public_host(pool: &SqlitePool, app_id: &str) -> anyhow::Result<
     Ok(row.and_then(|(h,)| h))
 }
 
+pub async fn set_app_dirs(
+    pool: &SqlitePool,
+    org_id: &str,
+    app_id: &str,
+    server_dir: Option<&str>,
+    ui_dir: Option<&str>,
+) -> anyhow::Result<()> {
+    let result =
+        sqlx::query("UPDATE apps SET server_dir = ?, ui_dir = ? WHERE org_id = ? AND app_id = ?")
+            .bind(server_dir)
+            .bind(ui_dir)
+            .bind(org_id)
+            .bind(app_id)
+            .execute(pool)
+            .await?;
+    if result.rows_affected() == 0 {
+        anyhow::bail!("app not found");
+    }
+    Ok(())
+}
+
+pub async fn app_dirs(
+    pool: &SqlitePool,
+    app_id: &str,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT server_dir, ui_dir FROM apps WHERE app_id = ?")
+            .bind(app_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.unwrap_or((None, None)))
+}
+
 pub async fn app_env_key(pool: &SqlitePool, app_id: &str) -> anyhow::Result<String> {
     let row: Option<(Option<String>,)> =
         sqlx::query_as("SELECT env_key FROM apps WHERE app_id = ?")
@@ -845,7 +891,8 @@ pub async fn list_apps(
     .fetch_all(pool)
     .await?;
 
-    rows.into_iter()
+    let mut apps: Vec<AppResponse> = rows
+        .into_iter()
         .map(
             |(
                 id,
@@ -880,7 +927,18 @@ pub async fn list_apps(
                 )
             },
         )
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let dirs: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT app_id, server_dir, ui_dir FROM apps WHERE org_id = ?")
+            .bind(org_id)
+            .fetch_all(pool)
+            .await?;
+    for app in &mut apps {
+        if let Some((_, server, ui)) = dirs.iter().find(|(id, _, _)| id == &app.app_id) {
+            write_dirs(app, server.clone(), ui.clone());
+        }
+    }
+    Ok(apps)
 }
 
 pub async fn org_id_for_app(pool: &SqlitePool, app_id: &str) -> anyhow::Result<Option<String>> {
@@ -941,7 +999,7 @@ pub async fn get_app(
         kind,
     ) = row.ok_or_else(|| anyhow::anyhow!("app not found"))?;
 
-    app_row_to_response(
+    let mut app = app_row_to_response(
         id,
         org_id,
         app_id.clone(),
@@ -953,7 +1011,10 @@ pub async fn get_app(
         cfg.public_url_from_host(public_host.as_deref(), &app_id),
         app_git_from_cols(git_provider, git_repo, git_branch, git_root, git_autodeploy),
         AppKind::parse(&kind)?,
-    )
+    )?;
+    let (server, ui) = app_dirs(pool, &app_id).await?;
+    write_dirs(&mut app, server, ui);
+    Ok(app)
 }
 
 pub async fn set_app_git(

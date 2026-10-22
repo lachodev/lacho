@@ -17,6 +17,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+
+use crate::WasmtimeResult;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasmtime::{Engine, Linker, Module};
@@ -190,14 +192,27 @@ fn compile_guest(
     release: &Path,
 ) -> Result<GuestManifest> {
     let raw = fs::read(src).with_context(|| format!("read {}", src.display()))?;
+    if crate::component_guest::is_component(&raw) {
+        let component = crate::component_guest::compile(engine, &raw)?;
+        let runtime_id = hex::encode(Sha256::digest(&raw));
+        fs::write(release.join("guest.wasm"), &raw)?;
+        fs::write(
+            release.join("guest.cwasm"),
+            component.serialize().wt().context("serialize compiled guest")?,
+        )?;
+        return Ok(GuestManifest {
+            runtime_id,
+            wasm_bytes: raw.len() as u64,
+        });
+    }
     let prepared = snapshot::with_snapshot_exports(&raw).context("prepare guest module")?;
-    let module = Module::from_binary(engine, &prepared).context("compile guest module")?;
+    let module = Module::from_binary(engine, &prepared).wt().context("compile guest module")?;
     guest::validate_module(linker, &module)?;
     let runtime_id = hex::encode(Sha256::digest(&prepared));
     fs::write(release.join("guest.wasm"), &prepared)?;
     fs::write(
         release.join("guest.cwasm"),
-        module.serialize().context("serialize compiled guest")?,
+        module.serialize().wt().context("serialize compiled guest")?,
     )?;
     Ok(GuestManifest {
         runtime_id,

@@ -79,6 +79,8 @@ struct File {
     github_app: GithubAppConfig,
     cdn: Option<lacho_core::cdn::CdnConfig>,
     #[serde(default)]
+    backup: Option<BackupFile>,
+    #[serde(default)]
     sources: SourcesConfig,
     /// Addon kind → wasm file. Unlisted kinds do not exist.
     #[serde(default)]
@@ -119,6 +121,15 @@ impl Default for ListenFile {
             redirect_https: false,
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupFile {
+    #[serde(default)]
+    dir: Option<PathBuf>,
+    #[serde(default)]
+    s3: Option<lacho_core::s3::BackupS3>,
 }
 
 #[derive(Default, Deserialize)]
@@ -398,6 +409,7 @@ impl Settings {
             org_creation: org_creation(&file.org_creation)?,
             github_app: file.github_app,
             cdn: file.cdn,
+            backup: file.backup.map(|b| backup_store(b, &at)).transpose()?,
             system_apps,
             data_dir: data_dir.clone(),
         };
@@ -505,6 +517,22 @@ impl Settings {
     }
 }
 
+fn backup_store(
+    file: BackupFile,
+    at: impl Fn(&Path) -> PathBuf,
+) -> Result<lacho_core::s3::BackupStore> {
+    use lacho_core::s3::BackupStore;
+    match (file.dir, file.s3) {
+        (Some(dir), None) => Ok(BackupStore::Dir(at(&dir))),
+        (None, Some(s3)) => {
+            s3.check()?;
+            Ok(BackupStore::S3(s3))
+        }
+        (Some(_), Some(_)) => bail!("[backup] sets dir and s3; pick one"),
+        (None, None) => bail!("[backup] needs dir or s3"),
+    }
+}
+
 pub fn write_private(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;
     let mut opts = fs::OpenOptions::new();
@@ -530,6 +558,7 @@ mod tests {
         assert_eq!(s.core.public_base, "localhost");
         assert_eq!(s.core.org_creation, "open");
         assert_eq!(s.core.tls_mode, "self_signed");
+        assert!(s.core.backup_dir().is_none());
         assert_eq!(s.listen.api, Some("127.0.0.1:3001".parse().unwrap()));
         assert!(s.listen.http.is_none());
         assert!(s
@@ -577,6 +606,9 @@ additional_block = "a.test, b.test"
 [defaults.http]
 request_size = "4mb"
 
+[backup]
+dir = "/var/backups/lacho"
+
 [[apps]]
 id = "dashboard"
 name = "Dashboard"
@@ -606,6 +638,7 @@ source = "dashboard"
             Some(Path::new("/etc/lacho/dashboard"))
         );
         assert!(s.listen.redirect_https);
+        assert_eq!(s.core.backup_dir(), Some(Path::new("/var/backups/lacho")));
     }
 
     #[test]
@@ -617,6 +650,27 @@ source = "dashboard"
             "acme needs an email"
         );
         assert!(Settings::parse("org_creation = \"anyone\"", Path::new("/")).is_err());
+        assert!(Settings::parse("[backup]\n", Path::new("/")).is_err());
+        assert!(Settings::parse(
+            "[backup]\ndir = \"/tmp/b\"\n[backup.s3]\nendpoint = \"https://s3.example.com\"\nbucket = \"b\"\naccess_key = \"a\"\nsecret_key = \"s\"\n",
+            Path::new("/")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn s3_backup_parses() {
+        let text = r#"
+[backup.s3]
+endpoint = "https://s3.example.com"
+bucket = "lacho"
+access_key = "key"
+secret_key = "secret"
+prefix = "prod"
+"#;
+        let s = Settings::parse(text, Path::new("/etc/lacho")).unwrap();
+        assert!(s.core.backup_dir().is_none());
+        assert_eq!(s.core.backup_location().as_deref(), Some("s3://lacho/prod"));
     }
 
     #[test]

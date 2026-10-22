@@ -17,7 +17,7 @@ use crate::jobs::{self, DeployJob, RunJob, SourceSpec};
 pub fn ops() -> Vec<Op> {
     vec![
         op("deploys.list", Method::GET, "/v1/apps/{app}/deploys", "Deploy history, newest first.", list),
-        op("deploys.create", Method::POST, "/v1/apps/{app}/deploys", "Start a deploy from the linked repo, another repo or ref, or a server path. The project is a Rust axum guest, static files, or an index.html frontend. Node and other servers do not run. Returns the deploy, which is also a job.", create),
+        op("deploys.create", Method::POST, "/v1/apps/{app}/deploys", "Start a deploy. No source fetches the linked GitHub repo. `source.type` `snapshot` builds the stored folder upload. `github` fetches a repo. `path` is a directory on the server and needs the platform key. A folder upload is POST /v1/apps/{app}/deploys/upload: it stores the snapshot, clears a linked repo, and builds. Returns the deploy, which is also a job.", create),
         op("deploys.get", Method::GET, "/v1/deploys/{deploy}", "One deploy with its build log.", get),
         op("runs.list", Method::GET, "/v1/apps/{app}/runs", "Recent commands run in the app.", list_runs),
         op("runs.create", Method::POST, "/v1/apps/{app}/runs", "Run a command in the app's live release (e.g. `migrate`). Returns the run, which is also a job.", create_run),
@@ -43,9 +43,17 @@ async fn list(ctx: Ctx, input: ListInput) -> Result<Reply, ApiError> {
     let app = ctx.app(&input.app, scopes::APPS_READ).await?;
     let (limit, offset) = page(input.limit, input.cursor.as_deref(), 20, 100)?;
     let p = db::list_deploys(&ctx.core.db, &app.app_id, limit, offset).await?;
-    let next = offset + (p.deploys.len() as i64);
+    let mut deploys = p.deploys;
+    for deploy in &mut deploys {
+        if deploy.status == "building" || deploy.status == "queued" {
+            if let Some(log) = ctx.core.live_logs.get(&deploy.id) {
+                deploy.build_log = Some(log);
+            }
+        }
+    }
+    let next = offset + (deploys.len() as i64);
     Reply::ok(json!({
-        "items": p.deploys,
+        "items": deploys,
         "total": p.total,
         "next_cursor": (next < p.total).then(|| next.to_string()),
     }))
@@ -63,6 +71,8 @@ pub(crate) enum SourceInput {
     },
     /// A directory on the server, inside the filesystem source root.
     Path { path: String },
+    /// The folder snapshot stored for this app.
+    Snapshot,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -87,6 +97,11 @@ async fn resolve_source(
     let trim = |s: Option<String>| s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let git = app.git.as_ref();
     let (repo, git_ref, root) = match source {
+        Some(SourceInput::Snapshot) => {
+            return Err(ApiError::internal(anyhow::anyhow!(
+                "snapshot deploys are started from the stored tree"
+            )));
+        }
         Some(SourceInput::Path { path }) => {
             if !ctx.is_platform() {
                 return Err(ApiError::forbidden(
@@ -108,7 +123,9 @@ async fn resolve_source(
     };
     let repo = repo
         .or_else(|| git.map(|g| g.repo.clone()))
-        .ok_or_else(|| ApiError::bad_request("link a repo or pass a source"))?;
+        .ok_or_else(|| {
+            ApiError::bad_request("link a repo, upload a folder, or build the stored snapshot")
+        })?;
     let git_ref = git_ref
         .or_else(|| git.map(|g| g.branch.clone()))
         .unwrap_or_else(|| "main".into());
@@ -134,21 +151,25 @@ async fn begin(
     label: &str,
     env: Option<HashMap<String, String>>,
     prepared: Option<PathBuf>,
+    keep_prepared: bool,
 ) -> Result<Started, ApiError> {
     let core = &ctx.core;
     let deploy_id = uuid::Uuid::new_v4().to_string();
+    let (server, ui) = db::app_dirs(&core.db, &app.app_id).await?;
     let job = DeployJob {
         deploy_id: deploy_id.clone(),
         org_id: app.org_id.clone(),
         app_id: app.app_id.clone(),
         source,
         prepared,
-        keep_prepared: false,
+        keep_prepared,
         env,
+        server,
+        ui,
     };
     let (id, coalesced) = match db::insert_deploy(&core.db, &deploy_id, &app.app_id, label).await? {
         InsertDeploy::AlreadyOpen(open) => {
-            if let Some(dir) = job.prepared {
+            if let Some(dir) = job.prepared.filter(|_| !keep_prepared) {
                 let _ = tokio::fs::remove_dir_all(dir).await;
             }
             (open.id, true)
@@ -175,19 +196,48 @@ pub(crate) async fn start(
     if let Some(env) = &env {
         validate_env_map(env).map_err(|e| ApiError::bad_request(e.to_string()))?;
     }
+    if matches!(source, Some(SourceInput::Snapshot)) {
+        let dir = ctx.core.snapshot_dir(&app.org_id, &app.app_id);
+        if !dir.is_dir() {
+            return Err(ApiError::bad_request(
+                "upload a folder first; this app has no stored snapshot",
+            ));
+        }
+        return begin(
+            ctx,
+            app,
+            SourceSpec::default(),
+            "folder snapshot",
+            env,
+            Some(dir),
+            true,
+        )
+        .await;
+    }
     let source = resolve_source(ctx, app, source).await?;
     let label = source.label();
-    begin(ctx, app, source, &label, env, None).await
+    begin(ctx, app, source, &label, env, None, false).await
 }
 
-/// Deploy a project that is already unpacked at `dir` (an uploaded archive).
+/// Deploy a project that is already unpacked at `dir`. `keep` leaves `dir` in place
+/// (the app's stored snapshot).
 pub(crate) async fn start_prepared(
     ctx: &Ctx,
     app: &AppResponse,
     dir: PathBuf,
     label: &str,
+    keep: bool,
 ) -> Result<Started, ApiError> {
-    begin(ctx, app, SourceSpec::default(), label, None, Some(dir)).await
+    begin(
+        ctx,
+        app,
+        SourceSpec::default(),
+        label,
+        None,
+        Some(dir),
+        keep,
+    )
+    .await
 }
 
 pub(crate) fn started_reply(s: Started) -> Result<Reply, ApiError> {

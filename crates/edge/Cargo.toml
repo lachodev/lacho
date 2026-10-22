@@ -23,8 +23,10 @@ tower.workspace = true
 
 [dev-dependencies]
 lacho-guest-io.workspace = true
+lacho-s3embed = { path = "../s3embed" }
 reqwest = { workspace = true, features = ["rustls-tls"] }
 serde_json.workspace = true
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
 toml.workspace = true
 uuid.workspace = true
 wat = "1"

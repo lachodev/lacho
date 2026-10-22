@@ -108,7 +108,13 @@ impl Integrity {
 }
 
 impl Npm {
-    pub fn new(cache: &Path, http: reqwest::Client) -> Self {
+    pub fn new(cache: &Path) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("lacho/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .expect("http client");
         Self {
             store: cache.join("npm/store"),
             trees: cache.join("npm/trees"),
@@ -173,7 +179,7 @@ impl Npm {
                 lay_out(&store, &plan, &r)?;
                 for (key, target) in &plan.outside_links {
                     let dst = r.join(key);
-                    let src = crate::inside(&r, target)?;
+                    let src = lacho_core::builder::inside(&r, target)?;
                     std::fs::create_dir_all(dst.parent().unwrap())?;
                     symlink_dir(&src, &dst)?;
                 }

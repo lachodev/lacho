@@ -1,0 +1,48 @@
+# Installed layout. Fill public_base, the ACME email, and the dashboard host.
+
+data_dir = "/var/lib/lacho"
+public_base = "example.com"
+public_url_scheme = "https"
+public_port = 443
+
+[listen]
+api = "127.0.0.1:3001"
+http = "0.0.0.0:80"
+https = "0.0.0.0:443"
+redirect_https = true
+
+[tls]
+mode = "acme"
+
+[tls.acme]
+email = "ops@example.com"
+agree_tos = true
+
+[tls.acme.dns]
+listen = "0.0.0.0:53"
+
+[addons]
+sqlite = "/opt/lacho/addons/lacho-sqlite.wasm"
+postgres = "/opt/lacho/addons/lacho-postgres.wasm"
+valkey = "/opt/lacho/addons/lacho-valkey.wasm"
+
+[builder]
+rust = true
+
+[backup]
+dir = "/var/backups/lacho"
+# Or an S3-compatible bucket instead of dir:
+# [backup.s3]
+# endpoint = "https://s3.example.com"
+# bucket = "lacho"
+# region = "us-east-1"
+# access_key = "${BACKUP_ACCESS_KEY}"
+# secret_key = "${BACKUP_SECRET_KEY}"
+# prefix = "lacho"
+# path_style = true
+
+[[apps]]
+id = "dashboard"
+name = "Dashboard"
+hosts = ["example.com"]
+source = "/opt/lacho/dashboard"

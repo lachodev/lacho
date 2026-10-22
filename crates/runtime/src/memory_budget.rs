@@ -1,7 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
 use wasmtime::ResourceLimiter;
 
 /// `usize::MAX` means no limit at this level.
@@ -123,7 +122,7 @@ impl ResourceLimiter for AppMemoryBudget {
         current: usize,
         desired: usize,
         maximum: Option<usize>,
-    ) -> Result<bool> {
+    ) -> wasmtime::Result<bool> {
         // A pending allowance from the previous callback succeeded if
         // memory_grow_failed was not called before this callback.
         self.pending = 0;
@@ -154,7 +153,7 @@ impl ResourceLimiter for AppMemoryBudget {
         Ok(true)
     }
 
-    fn memory_grow_failed(&mut self, _error: anyhow::Error) -> Result<()> {
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
         if self.pending > 0 {
             self.release(self.pending);
             self.owned = self.owned.saturating_sub(self.pending);
@@ -168,7 +167,7 @@ impl ResourceLimiter for AppMemoryBudget {
         _current: usize,
         _desired: usize,
         _maximum: Option<usize>,
-    ) -> Result<bool> {
+    ) -> wasmtime::Result<bool> {
         Ok(true)
     }
 }

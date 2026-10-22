@@ -68,6 +68,7 @@ async fn open_harness(name: &str, system_source: Option<PathBuf>) -> Harness {
         org_creation: "open".into(),
         github_app: Default::default(),
         cdn: None,
+        backup: None,
         system_apps: vec![SystemApp {
             app_id: "dashboard".into(),
             name: "Dashboard".into(),
@@ -198,7 +199,7 @@ impl Harness {
                 Method::POST,
                 &format!("/v1/orgs/{org}/apps"),
                 Some(token),
-                Some(json!({ "id": id, "name": id })),
+                Some(json!({ "id": id, "name": id, "ui": "web" })),
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -1610,7 +1611,12 @@ async fn setup_creates_one_user_then_closes() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let token = body["url"].as_str().unwrap().split("token=").nth(1).unwrap();
+    let token = body["url"]
+        .as_str()
+        .unwrap()
+        .split("token=")
+        .nth(1)
+        .unwrap();
     let (status, session) = h
         .call(
             Method::POST,
@@ -1640,7 +1646,12 @@ async fn setup_creates_one_user_then_closes() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{closed}");
 
     let me = h
-        .ok(Method::GET, "/v1/me", session["token"].as_str().unwrap(), None)
+        .ok(
+            Method::GET,
+            "/v1/me",
+            session["token"].as_str().unwrap(),
+            None,
+        )
         .await;
     assert_eq!(me["orgs"].as_array().map(|a| a.len()), Some(1));
 }

@@ -25,6 +25,24 @@ function slugify(value: string) {
   return value.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63);
 }
 
+const DIR_SKIP = new Set(["node_modules", ".git", "target", ".DS_Store"]);
+
+function projectPath(path: string): string {
+  const slash = path.indexOf("/");
+  return slash === -1 ? path : path.slice(slash + 1);
+}
+
+function dirChoices(files: File[], marker: string): string[] {
+  const dirs = new Set<string>();
+  for (const file of files) {
+    const path = projectPath((file.webkitRelativePath || file.name).replaceAll("\\", "/"));
+    const hit = path === marker || path.endsWith(`/${marker}`);
+    if (!hit || path.split("/").some((part) => DIR_SKIP.has(part))) continue;
+    dirs.add(path.slice(0, Math.max(0, path.length - marker.length - 1)) || ".");
+  }
+  return [...dirs].filter((dir) => dir !== ".").sort();
+}
+
 export function NewApp() {
   const { orgId } = useOutletContext<ShellContext>();
   const navigate = useNavigate();
@@ -34,6 +52,7 @@ export function NewApp() {
   const [addons, setAddons] = useState<AddonKind[]>([]);
   const [addonView, setAddonView] = useState<AddonView>({ name: "list" });
   const [envRows, setEnvRows] = useState<EnvRow[]>([]);
+  const [configured, setConfigured] = useState<boolean | null>(null);
   const [connected, setConnected] = useState<boolean | null>(null);
   const [installUrl, setInstallUrl] = useState<string | null>(null);
   const [repos, setRepos] = useState<Repo[]>([]);
@@ -46,15 +65,19 @@ export function NewApp() {
   const [autodeploy, setAutodeploy] = useState(true);
   const [source, setSource] = useState<"github" | "folder" | null>(null);
   const [files, setFiles] = useState<File[]>([]);
+  const [serverDir, setServerDir] = useState("");
+  const [uiDir, setUiDir] = useState("");
   const [createdId, setCreatedId] = useState("");
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
-  const mode = source ?? (connected ? "github" : "folder");
+  const githubOn = configured === true;
+  const mode = githubOn ? (source ?? (connected ? "github" : "folder")) : "folder";
 
   useEffect(() => {
     if (!orgId) return;
-    v1.get<{ connected: boolean; install_url?: string | null }>(`/v1/orgs/${orgId}/github`)
+    v1.get<{ configured?: boolean; connected: boolean; install_url?: string | null }>(`/v1/orgs/${orgId}/github`)
       .then(async (status) => {
+        setConfigured(status.configured === true);
         setConnected(status.connected);
         setInstallUrl(status.install_url || null);
         if (!status.connected) return;
@@ -63,6 +86,7 @@ export function NewApp() {
         setRepos(res.items);
       })
       .catch((e) => {
+        setConfigured(false);
         setConnected(false);
         setError(message(e));
       })
@@ -116,6 +140,8 @@ export function NewApp() {
           name: name.trim(),
           id: appId.trim(),
           addons: addons.map((kind) => ({ kind })),
+          server: serverDir.trim() || undefined,
+          ui: uiDir.trim() || undefined,
         };
         if (mode === "github") {
           body.git = { repo: selectedRepo, branch: branch.trim() || "main", root: root.trim() || undefined, autodeploy };
@@ -150,7 +176,7 @@ export function NewApp() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">New app</h1>
-        <p className="mt-1 text-sm text-muted-foreground">Name the app, then choose a GitHub repository or a folder on this computer.</p>
+        <p className="mt-1 text-sm text-muted-foreground">{githubOn ? "Name the app, then choose a GitHub repository or a folder on this computer." : "Name the app, then choose a folder on this computer."}</p>
       </div>
       <form className="space-y-4" onSubmit={createApp}>
         {error && <p className="text-sm text-destructive">{error}</p>}
@@ -174,13 +200,15 @@ export function NewApp() {
           <Card>
             <CardHeader>
               <CardTitle>Source</CardTitle>
-              <CardDescription>GitHub deploys on push. A folder deploys once from this computer.</CardDescription>
+              <CardDescription>{githubOn ? "GitHub deploys on push. A folder deploys once from this computer." : "A folder deploys once from this computer."}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="flex gap-2">
-                <Button type="button" size="sm" variant={mode === "github" ? "default" : "outline"} onClick={() => setSource("github")}><Github className="size-4" /> GitHub</Button>
-                <Button type="button" size="sm" variant={mode === "folder" ? "default" : "outline"} onClick={() => setSource("folder")}><FolderUp className="size-4" /> Folder</Button>
-              </div>
+              {githubOn && (
+                <div className="flex gap-2">
+                  <Button type="button" size="sm" variant={mode === "github" ? "default" : "outline"} onClick={() => setSource("github")}><Github className="size-4" /> GitHub</Button>
+                  <Button type="button" size="sm" variant={mode === "folder" ? "default" : "outline"} onClick={() => setSource("folder")}><FolderUp className="size-4" /> Folder</Button>
+                </div>
+              )}
               {mode === "folder" && (
                 <div className="space-y-2">
                   <Label htmlFor="folder">Project folder</Label>
@@ -234,6 +262,31 @@ export function NewApp() {
             </CardContent>
           </Card>
         </div>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Code</CardTitle>
+            <CardDescription>Paths are directories inside the project. Leave web empty when index.html is at the project root.</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-2">
+              <Label htmlFor="server-dir">Server</Label>
+              <Input id="server-dir" className="font-mono text-xs" list="server-dirs" placeholder="server" value={serverDir} onChange={(e) => setServerDir(e.target.value)} />
+              <datalist id="server-dirs">
+                {dirChoices(files, "src/main.rs").map((dir) => <option key={dir} value={dir} />)}
+              </datalist>
+              <p className="text-xs text-muted-foreground">The Rust program. Empty when the app is only pages.</p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="ui-dir">Web</Label>
+              <Input id="ui-dir" className="font-mono text-xs" list="ui-dirs" placeholder="client" value={uiDir} onChange={(e) => setUiDir(e.target.value)} />
+              <datalist id="ui-dirs">
+                {dirChoices(files, "package.json").map((dir) => <option key={dir} value={dir} />)}
+              </datalist>
+              <p className="text-xs text-muted-foreground">The web project. Empty when index.html is at the project root, or when the app is only the server.</p>
+            </div>
+          </CardContent>
+        </Card>
 
         <Card>
           {addonView.name === "list" && (

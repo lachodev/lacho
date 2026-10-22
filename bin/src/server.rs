@@ -15,6 +15,7 @@ pub async fn serve(mut s: Settings) -> Result<()> {
             s.core.data_dir.join("platform.key").display()
         );
     }
+    lacho_core::backup::clear_staged_platform_restore(&s.core.data_dir);
     lacho_core::migrate_db(&s.core.database_url()).await?;
     let runtime_cfg = s.runtime;
     let runtime = tokio::task::spawn_blocking(move || Runtime::new(runtime_cfg)).await??;
@@ -26,7 +27,14 @@ pub async fn serve(mut s: Settings) -> Result<()> {
     let core = Core::open(s.core, runtime)
         .await?
         .with_builder(std::sync::Arc::new(builder))
-        .with_extensions(extensions);
+        .with_extensions(extensions)
+        .with_host(lacho_core::HostInfo {
+            listen_api: s.listen.api.map(|addr| addr.to_string()),
+            listen_http: s.listen.http.map(|addr| addr.to_string()),
+            listen_https: s.listen.https.map(|addr| addr.to_string()),
+            redirect_https: s.listen.redirect_https,
+            rust: s.builder.rust.is_some(),
+        });
     core.deploy_system_apps().await?;
     core.spawn_background();
 

@@ -1,10 +1,12 @@
-//! The one API. Every operation in [`ops::all`] is served over HTTP at its
-//! path and as an MCP tool at `/v1/mcp`. The dashboard, CLI and agents all use it.
+//! HTTP entry. Plugins register the routes. This module collects those
+//! registrations and does not name a plugin.
 
+mod builtins;
 mod hooks;
 pub mod mcp;
 pub mod op;
 pub mod ops;
+mod registrar;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -16,10 +18,10 @@ use axum::extract::{DefaultBodyLimit, Path, Query, RawPathParams, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, MethodFilter, MethodRouter};
+use axum::routing::{get, MethodFilter, MethodRouter};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use self::op::{Access, ApiError, Caller, Client, Ctx, Op, Reply};
 use crate::accounts::scopes;
@@ -34,9 +36,14 @@ struct Api {
     ops: Arc<Vec<Op>>,
 }
 
-pub fn router(core: Core) -> Router {
+pub fn router(mut core: Core) -> Router {
     let max_upload = core.config.max_upload_bytes;
-    let ops = Arc::new(ops::all());
+    let built = builtins::assemble(&core.extensions);
+    core.surface = Arc::new(built.surface);
+    core.api_ops = Arc::new(built.ops);
+    core.http_ops = Arc::new(built.http);
+    core.native_hooks = Arc::new(built.native_hooks);
+    let ops = core.api_ops.clone();
     let api = Api {
         core,
         ops: ops.clone(),
@@ -63,13 +70,10 @@ pub fn router(core: Core) -> Router {
         }
     }
 
-    let mut router = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/v1/mcp", post(mcp_handler))
-        .route("/v1/jobs/:job/events", get(job_events))
-        .route("/v1/apps/:app/logs/stream", get(log_stream))
-        .route("/v1/apps/:app/deploys/upload", post(upload_deploy))
-        .route("/hooks/github", post(github_hook));
+    let mut router = Router::new().route("/health", get(|| async { "ok" }));
+    for mount in built.mounts {
+        router = mount(router);
+    }
     for (path, mr) in routes {
         router = router.route(&path, mr);
     }
@@ -77,37 +81,6 @@ pub fn router(core: Core) -> Router {
         .fallback(|| async { error_response(ApiError::not_found("route")) })
         .layer(DefaultBodyLimit::max(max_upload))
         .with_state(api)
-}
-
-/// Endpoints that only make sense over HTTP (streams, uploads, webhooks).
-pub(crate) fn http_only() -> Vec<Value> {
-    let entry = |name: &str, method: &str, path: &str, summary: &str| json!({ "name": name, "method": method, "path": path, "summary": summary, "public": false, "http_only": true });
-    vec![
-        entry(
-            "jobs.events",
-            "GET",
-            "/v1/jobs/{job}/events",
-            "Server-sent events for a deploy or run until it finishes.",
-        ),
-        entry(
-            "logs.stream",
-            "GET",
-            "/v1/apps/{app}/logs/stream",
-            "Server-sent events of new app log lines.",
-        ),
-        entry(
-            "deploys.upload",
-            "POST",
-            "/v1/apps/{app}/deploys/upload",
-            "Deploy a .tar.gz of a Rust axum guest, a static site, or an index.html frontend (body is the archive). Node and other servers do not run.",
-        ),
-        entry(
-            "mcp",
-            "POST",
-            "/v1/mcp",
-            "Model Context Protocol endpoint exposing every operation as a tool.",
-        ),
-    ]
 }
 
 fn axum_path(path: &str) -> String {
@@ -284,7 +257,10 @@ async fn mcp_handler(State(api): State<Api>, headers: HeaderMap, body: Bytes) ->
         Caller::Key(key) => Some(key.org_id.as_str()),
         _ => None,
     };
-    if let Err(message) = ctx.core.extensions.before_mcp(ctx.caller.kind(), org) {
+    if let Err(message) = ctx
+        .core
+        .intercept("before_mcp", ctx.caller.kind(), org.unwrap_or(""))
+    {
         return error_response(ApiError::forbidden(message));
     }
     mcp::handle(ctx, &api.ops, &body).await
@@ -464,7 +440,23 @@ async fn upload_deploy(
             }
         };
         let label = format!("upload ({files} files)");
-        let started = ops::deploys::start_prepared(&ctx, &app, dir, &label).await?;
+        let _guard = ctx.core.build_lock.clone().lock_owned().await;
+        let snapshot = match ctx
+            .core
+            .install_snapshot(&app.org_id, &app.app_id, &dir)
+            .await
+        {
+            Ok(path) => path,
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return Err(ApiError::internal(e));
+            }
+        };
+        drop(_guard);
+        if app.kind != crate::db::AppKind::System && app.git.is_some() {
+            crate::db::clear_app_git(&ctx.core.db, &app.org_id, &app.app_id).await?;
+        }
+        let started = ops::deploys::start_prepared(&ctx, &app, snapshot, &label, true).await?;
         ops::deploys::started_reply(started)
     }
     .await;

@@ -27,6 +27,8 @@ pub struct Config {
     pub github_app: crate::github_app::GithubAppConfig,
     /// Hashed static assets are uploaded here at deploy time.
     pub cdn: Option<crate::cdn::CdnConfig>,
+    /// Where addon and platform backups are written. Unset means backup is off.
+    pub backup: Option<crate::s3::BackupStore>,
     /// Apps declared in `lacho.toml` (the dashboard). Protected from deletion.
     pub system_apps: Vec<SystemApp>,
 }
@@ -52,6 +54,19 @@ impl Config {
 
     pub fn tls_dir(&self) -> PathBuf {
         self.data_dir.join("tls")
+    }
+
+    /// Local folder, when that is the backup destination.
+    pub fn backup_dir(&self) -> Option<&std::path::Path> {
+        match &self.backup {
+            Some(crate::s3::BackupStore::Dir(path)) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Folder path or `s3://bucket/prefix`. Empty when backup is off.
+    pub fn backup_location(&self) -> Option<String> {
+        self.backup.as_ref().map(crate::s3::BackupStore::location)
     }
 
     /// Signed-in users may `POST /v1/orgs` and get a personal org on signup.

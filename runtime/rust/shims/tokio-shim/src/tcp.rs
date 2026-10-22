@@ -99,6 +99,49 @@ impl ToSocketAddrs for (&str, u16) {
     }
 }
 
+/// The socket Hyper builds before `connect`: a `socket2` fd handed through
+/// `std::net::TcpStream`. The number is the host dial id, not an OS socket.
+#[derive(Debug)]
+pub struct TcpSocket {
+    id: u32,
+}
+
+impl TcpSocket {
+    pub fn from_std_stream(stream: std::net::TcpStream) -> TcpSocket {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
+        std::mem::forget(stream);
+        TcpSocket {
+            id: (fd & !(1 << 30)) as u32,
+        }
+    }
+
+    pub fn set_reuseaddr(&self, _reuseaddr: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn set_send_buffer_size(&self, _size: u32) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn set_recv_buffer_size(&self, _size: u32) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub async fn connect(self, addr: SocketAddr) -> io::Result<TcpStream> {
+        Ok(TcpStream {
+            local: SocketAddr::from(([127, 0, 0, 1], 0)),
+            peer: addr,
+            mode: Mode::Dial {
+                id: self.id,
+                outgoing: Vec::new(),
+                incoming: Vec::new(),
+                read_at: 0,
+                started: false,
+            },
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct TcpListener {
     local: SocketAddr,
@@ -135,36 +178,17 @@ impl TcpListener {
 }
 
 fn take_request() -> Poll<io::Result<TcpStream>> {
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let mut id = 0i32;
-        let mut n = 0i32;
-        let rc =
-            unsafe { host::lacho_try_accept(buf.as_mut_ptr(), buf.len() as i32, &mut id, &mut n) };
-        if rc == 0 {
-            return Poll::Pending;
-        }
-        if rc == -2 {
-            let need = n.max(0) as usize;
-            if need <= buf.len() || need > 16 * 1024 * 1024 {
-                return Poll::Ready(Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "request too large",
-                )));
-            }
-            buf.resize(need, 0);
-            continue;
-        }
-        if rc < 0 {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::ConnectionAborted,
-                "listener closed",
-            )));
-        }
-        let n = rc as usize;
-        buf.truncate(n.min(buf.len()));
-        return Poll::Ready(Ok(TcpStream::accepted(id as u32, buf)));
+    let accepted = host::lacho_try_accept();
+    if accepted.rc == 0 {
+        return Poll::Pending;
     }
+    if accepted.rc < 0 {
+        return Poll::Ready(Err(io::Error::new(
+            ErrorKind::ConnectionAborted,
+            "listener closed",
+        )));
+    }
+    Poll::Ready(Ok(TcpStream::accepted(accepted.id as u32, accepted.bytes)))
 }
 
 enum Mode {
@@ -217,7 +241,7 @@ impl TcpStream {
 
     pub async fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
         let peer = addr.to_socket_addr()?;
-        let id = unsafe { host::lacho_dial() };
+        let id = host::lacho_dial();
         if id < 0 {
             return Err(io::Error::other("connect failed"));
         }
@@ -246,6 +270,22 @@ impl TcpStream {
         Ok(())
     }
 
+    pub fn try_read_buf<B>(&mut self, _buf: &mut B) -> io::Result<usize> {
+        Err(io::Error::new(ErrorKind::WouldBlock, "no data"))
+    }
+
+    pub fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    pub fn poll_read_ready(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    pub fn poll_write_ready(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
     fn finish(&mut self) {
         let Mode::Accepted {
             id, outgoing, sent, ..
@@ -257,7 +297,7 @@ impl TcpStream {
             return;
         }
         *sent = true;
-        unsafe { host::lacho_respond(*id as i32, outgoing.as_ptr(), outgoing.len() as i32) };
+        host::lacho_respond(*id as i32, outgoing);
     }
 }
 
@@ -397,37 +437,11 @@ impl TcpStream {
                 ));
             }
         };
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let mut n = 0i32;
-            let rc = unsafe {
-                host::lacho_exchange(
-                    *id as i32,
-                    class,
-                    outgoing.as_ptr(),
-                    outgoing.len() as i32,
-                    buf.as_mut_ptr(),
-                    buf.len() as i32,
-                    &mut n,
-                )
-            };
-            if rc == 2 {
-                let need = n.max(0) as usize;
-                if need <= buf.len() || need > 16 * 1024 * 1024 {
-                    return Err(io::Error::other("response too large"));
-                }
-                buf.resize(need, 0);
-                continue;
-            }
-            if rc != 0 {
-                return Err(io::Error::other("connection failed"));
-            }
-            buf.truncate(n.max(0) as usize);
-            *incoming = buf;
-            *read_at = 0;
-            *started = true;
-            return Ok(());
-        }
+        *incoming = host::lacho_exchange(*id as i32, class, outgoing)
+            .map_err(|_| io::Error::other("connection failed"))?;
+        *read_at = 0;
+        *started = true;
+        Ok(())
     }
 }
 

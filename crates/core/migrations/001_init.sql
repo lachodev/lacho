@@ -86,7 +86,10 @@ CREATE TABLE apps (
     -- `system`: declared in lacho.toml (the dashboard). Cannot be deleted,
     -- renamed or moved through the API.
     kind TEXT NOT NULL DEFAULT 'guest' CHECK (kind IN ('guest', 'system')),
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    -- Directories inside the project, set when the app is added. Null means that half is absent.
+    server_dir TEXT,
+    ui_dir TEXT
 );
 
 CREATE INDEX idx_apps_org ON apps(org_id);

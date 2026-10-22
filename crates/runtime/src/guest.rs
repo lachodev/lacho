@@ -20,17 +20,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bytes::{Bytes, BytesMut};
+
+use crate::WasmtimeResult;
+use bytes::BytesMut;
 use lacho_guest_io::abi;
 use serde::Serialize;
 use wasmtime::{
     Caller, Engine, Instance, InstancePre, Linker, Memory, Module, Store, Trap, TypedFunc,
 };
-use wasmtime_wasi::preview1::{self, WasiP1Ctx};
-use wasmtime_wasi::{
-    async_trait, DirPerms, FilePerms, HostOutputStream, StdoutStream, StreamError, Subscribe,
-    WasiCtxBuilder,
-};
+use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
+use wasmtime_wasi::p1::{self, WasiP1Ctx};
+use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
 
 use crate::addons::{self, AddonBundle};
 use crate::egress::FetchCallContext;
@@ -43,7 +43,7 @@ use crate::{app_logs, cabi_xfer, snapshot, vfs};
 pub(crate) const EPOCH_TICK_MS: u64 = 10;
 
 /// Fuel set before each guest call. Fuel meters CPU; it is not a limit.
-const CALL_FUEL: u64 = u64::MAX / 4;
+pub(crate) const CALL_FUEL: u64 = u64::MAX / 4;
 
 /// Tasks one instance holds at once. More are refused with 503.
 const MAX_TASKS: usize = 4096;
@@ -93,6 +93,16 @@ pub(crate) struct LogCapture {
 const LOG_CAPTURE_CAP: usize = 256 * 1024;
 
 impl LogCapture {
+    pub(crate) fn flush(&self, durable: &Path, app_id: &str) {
+        let text = self.take();
+        if text.is_empty() {
+            return;
+        }
+        if let Err(e) = app_logs::append_text(durable, "console", &text) {
+            tracing::warn!("{app_id}: log write failed: {e:#}");
+        }
+    }
+
     fn take(&self) -> String {
         let mut buf = self.buffer.lock().expect("log capture poisoned");
         let text = String::from_utf8_lossy(buf.as_ref()).into_owned();
@@ -101,66 +111,76 @@ impl LogCapture {
     }
 }
 
-impl HostOutputStream for LogCapture {
-    fn write(&mut self, bytes: Bytes) -> Result<(), StreamError> {
-        let mut buf = self.buffer.lock().expect("log capture poisoned");
-        if buf.len() >= LOG_CAPTURE_CAP {
-            return Ok(());
+struct LogWriter {
+    buffer: Arc<Mutex<BytesMut>>,
+}
+
+impl tokio::io::AsyncWrite for LogWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut slot = self.buffer.lock().expect("log capture poisoned");
+        if slot.len() < LOG_CAPTURE_CAP {
+            let room = LOG_CAPTURE_CAP - slot.len();
+            slot.extend_from_slice(&buf[..buf.len().min(room)]);
         }
-        let room = LOG_CAPTURE_CAP - buf.len();
-        let chunk = &bytes.as_ref()[..bytes.len().min(room)];
-        buf.extend_from_slice(chunk);
-        Ok(())
+        std::task::Poll::Ready(Ok(buf.len()))
     }
 
-    fn flush(&mut self) -> Result<(), StreamError> {
-        Ok(())
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
     }
 
-    fn check_write(&mut self) -> Result<usize, StreamError> {
-        Ok(usize::MAX)
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
     }
 }
 
-#[async_trait]
-impl Subscribe for LogCapture {
-    async fn ready(&mut self) {}
-}
-
-impl StdoutStream for LogCapture {
-    fn stream(&self) -> Box<dyn HostOutputStream> {
-        Box::new(self.clone())
-    }
-
-    fn isatty(&self) -> bool {
+impl IsTerminal for LogCapture {
+    fn is_terminal(&self) -> bool {
         false
     }
 }
 
-fn guest_bytes(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> Result<Vec<u8>> {
+impl StdoutStream for LogCapture {
+    fn async_stream(&self) -> Box<dyn tokio::io::AsyncWrite + Send + Sync> {
+        Box::new(LogWriter {
+            buffer: Arc::clone(&self.buffer),
+        })
+    }
+}
+
+fn guest_bytes(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime::Result<Vec<u8>> {
     if len < 0 {
-        bail!("negative length");
+        return Err(wasmtime::Error::msg("negative length"));
     }
     let memory = caller
         .get_export("memory")
         .and_then(|e| e.into_memory())
-        .context("guest has no memory export")?;
+        .ok_or_else(|| wasmtime::Error::msg("guest has no memory export"))?;
     let mut out = vec![0u8; len as usize];
-    memory
-        .read(&*caller, ptr as usize, &mut out)
-        .context("read guest memory")?;
+    memory.read(&*caller, ptr as usize, &mut out)?;
     Ok(out)
 }
 
 /// The host imports every guest may use. Built once per engine.
 pub(crate) fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     let mut linker: Linker<HostState> = Linker::new(engine);
-    preview1::add_to_linker_sync(&mut linker, |s: &mut HostState| &mut s.wasi)
-        .context("link WASI preview1")?;
+    p1::add_to_linker_sync(&mut linker, |s: &mut HostState| &mut s.wasi)
+        .wt()
+        .context("link WASI")?;
     linker.func_wrap(
         "lacho_host",
         "submit",
-        |mut c: Caller<'_, HostState>, kind: i32, ptr: i32, len: i32| -> Result<i32> {
+        |mut c: Caller<'_, HostState>, kind: i32, ptr: i32, len: i32| -> wasmtime::Result<i32> {
             let payload = guest_bytes(&mut c, ptr, len)?;
             let data = c.data_mut();
             let op = next_id(&mut data.next_op);
@@ -171,7 +191,7 @@ pub(crate) fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     linker.func_wrap(
         "lacho_host",
         "finish",
-        |mut c: Caller<'_, HostState>, task: i32, status: i32, ptr: i32, len: i32| -> Result<()> {
+        |mut c: Caller<'_, HostState>, task: i32, status: i32, ptr: i32, len: i32| -> wasmtime::Result<()> {
             let max = c.data().max_output;
             let result = if len as u64 > max {
                 Err(format!("response too large: {len} bytes (max {max})"))
@@ -205,7 +225,7 @@ fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
     linker.func_wrap(
         "lacho_host",
         "wait",
-        |mut c: Caller<'_, HostState>| -> Result<i32> {
+        |mut c: Caller<'_, HostState>| -> wasmtime::Result<i32> {
             note_guest(&mut c);
             let hub = c.data().hub.clone();
             let open = hub.wait();
@@ -221,9 +241,9 @@ fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
          cap: i32,
          id_out: i32,
          n_out: i32|
-         -> Result<i32> {
+         -> wasmtime::Result<i32> {
             if cap < 0 {
-                bail!("negative length");
+                return Err(wasmtime::Error::msg("negative length"));
             }
             let hub = c.data().hub.clone();
             let taken = hub.take(cap as usize);
@@ -246,7 +266,7 @@ fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
     linker.func_wrap(
         "lacho_host",
         "respond",
-        |mut c: Caller<'_, HostState>, id: i32, ptr: i32, len: i32| -> Result<i32> {
+        |mut c: Caller<'_, HostState>, id: i32, ptr: i32, len: i32| -> wasmtime::Result<i32> {
             let bytes = guest_bytes(&mut c, ptr, len)?;
             c.data().hub.respond(id as u32, bytes);
             note_guest(&mut c);
@@ -256,7 +276,7 @@ fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
     linker.func_wrap(
         "lacho_host",
         "dial",
-        |c: Caller<'_, HostState>| -> Result<i32> {
+        |c: Caller<'_, HostState>| -> wasmtime::Result<i32> {
             match c.data().hub.dial() {
                 Ok(id) => Ok(id as i32),
                 Err(_) => Ok(-1),
@@ -274,9 +294,9 @@ fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
          out_ptr: i32,
          out_cap: i32,
          n_out: i32|
-         -> Result<i32> {
+         -> wasmtime::Result<i32> {
             if out_cap < 0 {
-                bail!("negative length");
+                return Err(wasmtime::Error::msg("negative length"));
             }
             let request = guest_bytes(&mut c, ptr, len)?;
             let hub = c.data().hub.clone();
@@ -290,6 +310,44 @@ fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
             }
             write_guest(&mut c, out_ptr, &bytes)?;
             write_i32(&mut c, n_out, bytes.len() as i32)?;
+            Ok(0)
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "sqlite_exec",
+        |mut c: Caller<'_, HostState>,
+         sql_ptr: i32,
+         sql_len: i32,
+         params_ptr: i32,
+         params_len: i32,
+         out_ptr: i32,
+         out_cap: i32,
+         n_out: i32|
+         -> wasmtime::Result<i32> {
+            if sql_len < 0 || params_len < 0 || out_cap < 0 {
+                return Err(wasmtime::Error::msg("negative length"));
+            }
+            let sql = guest_bytes(&mut c, sql_ptr, sql_len)?;
+            let params = guest_bytes(&mut c, params_ptr, params_len)?;
+            let hub = c.data().hub.clone();
+            let reply = match hub.sqlite_exec(&sql, &params) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    let message = e.to_string();
+                    let mut frame = vec![1];
+                    frame.extend_from_slice(&(message.len() as u32).to_le_bytes());
+                    frame.extend_from_slice(message.as_bytes());
+                    frame
+                }
+            };
+            if reply.len() > out_cap as usize {
+                hub.hold_sqlite(sql, params, reply.clone());
+                write_i32(&mut c, n_out, reply.len() as i32)?;
+                return Ok(2);
+            }
+            write_guest(&mut c, out_ptr, &reply)?;
+            write_i32(&mut c, n_out, reply.len() as i32)?;
             Ok(0)
         },
     )?;
@@ -313,21 +371,19 @@ fn note_guest(caller: &mut Caller<'_, HostState>) {
     }
 }
 
-fn write_i32(caller: &mut Caller<'_, HostState>, ptr: i32, val: i32) -> Result<()> {
+fn write_i32(caller: &mut Caller<'_, HostState>, ptr: i32, val: i32) -> wasmtime::Result<()> {
     write_guest(caller, ptr, &val.to_le_bytes())
 }
 
-fn write_guest(caller: &mut Caller<'_, HostState>, ptr: i32, bytes: &[u8]) -> Result<()> {
+fn write_guest(caller: &mut Caller<'_, HostState>, ptr: i32, bytes: &[u8]) -> wasmtime::Result<()> {
     if ptr < 0 {
-        bail!("negative pointer");
+        return Err(wasmtime::Error::msg("negative pointer"));
     }
     let memory = caller
         .get_export("memory")
         .and_then(|e| e.into_memory())
-        .context("guest has no memory export")?;
-    memory
-        .write(&mut *caller, ptr as usize, bytes)
-        .context("write guest memory")?;
+        .ok_or_else(|| wasmtime::Error::msg("guest has no memory export"))?;
+    memory.write(&mut *caller, ptr as usize, bytes)?;
     Ok(())
 }
 
@@ -358,15 +414,21 @@ pub(crate) fn validate_module(linker: &Linker<HostState>, module: &Module) -> Re
     }
     linker
         .instantiate_pre(module)
+        .wt()
         .context("guest imports something Lacho does not provide")?;
     Ok(())
 }
 
 /// A compiled guest for one deploy.
+pub(crate) enum GuestCode {
+    Core(InstancePre<HostState>),
+    Command(wasmtime::component::Component),
+}
+
 pub(crate) struct LoadedGuest {
     pub deploy_id: String,
     pub runtime_id: String,
-    pub pre: InstancePre<HostState>,
+    pub code: GuestCode,
     pub vfs: Option<Arc<vfs::VfsStore>>,
 }
 
@@ -688,7 +750,7 @@ impl Warm {
             timeout,
             max_output,
             input,
-            |s, ptr, len| start.call(s, (task as i32, kind, ptr, len)),
+            |s, ptr, len| start.call(s, (task as i32, kind, ptr, len)).wt(),
         );
         self.settle(turn).map(|t| (task, t))
     }
@@ -718,7 +780,7 @@ impl Warm {
             timeout,
             max_output,
             payload,
-            |s, ptr, len| wake.call(s, (op as i32, status, ptr, len)),
+            |s, ptr, len| wake.call(s, (op as i32, status, ptr, len)).wt(),
         );
         self.settle(turn)
     }
@@ -742,7 +804,7 @@ impl Warm {
             timeout,
             max_output,
             &[],
-            |s, _, _| cancel.call(s, task as i32),
+            |s, _, _| cancel.call(s, task as i32).wt(),
         );
         self.settle(turn)
     }
@@ -795,6 +857,11 @@ impl Warm {
         }
     }
 
+    /// Flush addon files (RDB, Postgres checkpoint, SQLite WAL) without sleeping.
+    pub(crate) fn flush_addons(&mut self) -> Result<()> {
+        self.addons.flush_files()
+    }
+
     /// Dump guest + addon images. `None` when cancelled, stopped, or while
     /// work is in flight: an image holds no half-done task.
     pub(crate) fn dump_images(
@@ -845,10 +912,12 @@ fn app_wasi(durable_dir: &Path, logs: LogCapture) -> Result<WasiP1Ctx> {
     let mut builder = WasiCtxBuilder::new();
     builder.stdout(logs.clone()).stderr(logs);
     builder
-        .preopened_dir(&files, ".", DirPerms::all(), FilePerms::all())
+        .preopened_dir(&files, ".", FsPerms::ReadWrite)
+        .wt()
         .with_context(|| format!("preopen {} as .", files.display()))?;
     builder
-        .preopened_dir(&files, "/data", DirPerms::all(), FilePerms::all())
+        .preopened_dir(&files, "/data", FsPerms::ReadWrite)
+        .wt()
         .with_context(|| format!("preopen {} as /data", files.display()))?;
     Ok(builder.build_p1())
 }
@@ -865,13 +934,26 @@ impl GuestInstance {
         ops: &Arc<OpEnv>,
         restore_images: bool,
     ) -> Result<Self> {
-        if is_socket_guest(loaded.pre.module()) {
-            return spawn_socket_guest(loaded, app_id, durable_dir, budget, ops);
+        let GuestCode::Core(pre) = &loaded.code else {
+            let GuestCode::Command(component) = &loaded.code else {
+                unreachable!();
+            };
+            return spawn_command_guest(
+                component.clone(),
+                loaded,
+                app_id,
+                durable_dir,
+                budget,
+                ops,
+            );
+        };
+        if is_socket_guest(pre.module()) {
+            return spawn_socket_guest(pre.clone(), loaded, app_id, durable_dir, budget, ops);
         }
         let logs = LogCapture::default();
         let wasi = app_wasi(durable_dir, logs.clone())?;
         let mut store = Store::new(
-            loaded.pre.module().engine(),
+            pre.module().engine(),
             HostState {
                 wasi,
                 memory_budget: budget,
@@ -891,9 +973,9 @@ impl GuestInstance {
         store.epoch_deadline_trap();
         store.set_epoch_deadline(ticks(limits.boot_timeout_ms));
 
-        let instance = loaded
-            .pre
+        let instance = pre
             .instantiate(&mut store)
+            .wt()
             .context("instantiate guest")?;
         let memory = instance
             .get_memory(&mut store, "memory")
@@ -990,7 +1072,7 @@ impl GuestInstance {
                 .instance
                 .get_typed_func::<(), ()>(&mut sdk.store, "_initialize")
             {
-                f.call(&mut sdk.store, ()).context("_initialize trapped")?;
+                f.call(&mut sdk.store, ()).wt().context("_initialize trapped")?;
             }
         }
         let left = || {
@@ -1012,7 +1094,7 @@ impl GuestInstance {
             left(),
             1024 * 1024,
             &input,
-            |s, ptr, len| start.call(s, (0, abi::TASK_INIT, ptr, len)),
+            |s, ptr, len| start.call(s, (0, abi::TASK_INIT, ptr, len)).wt(),
         )?;
         let mut queue: VecDeque<Submitted> = VecDeque::new();
         loop {
@@ -1044,7 +1126,7 @@ impl GuestInstance {
                 left(),
                 1024 * 1024,
                 &payload,
-                |s, ptr, len| wake.call(s, (next.op as i32, status, ptr, len)),
+                |s, ptr, len| wake.call(s, (next.op as i32, status, ptr, len)).wt(),
             )?;
         }
     }
@@ -1095,7 +1177,8 @@ impl GuestInstance {
     }
 }
 
-fn spawn_socket_guest(
+fn spawn_command_guest(
+    component: wasmtime::component::Component,
     loaded: &LoadedGuest,
     app_id: &str,
     durable_dir: &Path,
@@ -1104,7 +1187,47 @@ fn spawn_socket_guest(
 ) -> Result<GuestInstance> {
     let logs = LogCapture::default();
     let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)));
-    let pre = loaded.pre.clone();
+    let durable = durable_dir.to_path_buf();
+    let app = app_id.to_string();
+    let hub_thread = Arc::clone(&hub);
+    let logs_thread = logs.clone();
+    let runtime_id = loaded.runtime_id.clone();
+    std::thread::Builder::new()
+        .name("lacho-guest".into())
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let guard = SocketStop(Arc::clone(&hub_thread));
+            if let Err(e) = crate::component_guest::run(
+                component,
+                budget,
+                durable.clone(),
+                app,
+                hub_thread,
+                logs_thread,
+            ) {
+                note_guest_stop(&durable, &e);
+            }
+            drop(guard);
+        })
+        .context("start guest")?;
+    Ok(GuestInstance {
+        sdk: None,
+        socket: Some(hub),
+        logs,
+        runtime_id,
+    })
+}
+
+fn spawn_socket_guest(
+    pre: InstancePre<HostState>,
+    loaded: &LoadedGuest,
+    app_id: &str,
+    durable_dir: &Path,
+    budget: AppMemoryBudget,
+    ops: &Arc<OpEnv>,
+) -> Result<GuestInstance> {
+    let logs = LogCapture::default();
+    let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)));
     let durable = durable_dir.to_path_buf();
     let app = app_id.to_string();
     let hub_thread = Arc::clone(&hub);
@@ -1118,8 +1241,7 @@ fn spawn_socket_guest(
             if let Err(e) =
                 run_socket_guest(pre, budget, durable.clone(), app, hub_thread, logs_thread)
             {
-                let _ =
-                    app_logs::append(&durable, "error", "host", &format!("guest stopped: {e:#}"));
+                note_guest_stop(&durable, &e);
             }
             drop(guard);
         })
@@ -1130,6 +1252,19 @@ fn spawn_socket_guest(
         logs,
         runtime_id,
     })
+}
+
+/// Exit status 0 is the guest leaving after the host closed it (idle sleep).
+/// Any other stop is a failure.
+fn note_guest_stop(durable: &Path, err: &anyhow::Error) {
+    if err.chain().any(|cause| {
+        cause
+            .downcast_ref::<wasmtime_wasi::I32Exit>()
+            .is_some_and(|exit| exit.0 == 0)
+    }) {
+        return;
+    }
+    let _ = app_logs::append(durable, "error", "host", &format!("guest stopped: {err:#}"));
 }
 
 struct SocketStop(Arc<crate::sock::SockHub>);
@@ -1170,9 +1305,10 @@ fn run_socket_guest(
     store.set_fuel(CALL_FUEL)?;
     store.epoch_deadline_trap();
     store.set_epoch_deadline(u64::MAX / 4);
-    let instance = pre.instantiate(&mut store).context("instantiate guest")?;
+    let instance = pre.instantiate(&mut store).wt().context("instantiate guest")?;
     let start = instance
         .get_typed_func::<(), ()>(&mut store, "_start")
+        .wt()
         .context("guest has no _start")?;
     match start.call(&mut store, ()) {
         Ok(()) => Ok(()),
@@ -1181,7 +1317,7 @@ fn run_socket_guest(
             if text.contains("exit") {
                 Ok(())
             } else {
-                Err(e)
+                Err(anyhow::Error::from(e))
             }
         }
     }
@@ -1212,6 +1348,22 @@ mod tests {
         assert_eq!(ticks(10), 2);
         assert_eq!(ticks(11), 3);
         assert_eq!(ticks(30_000), 3001);
+    }
+
+    #[test]
+    fn exit_zero_is_a_clean_stop() {
+        let clean = anyhow::Error::from(wasmtime_wasi::I32Exit(0)).context("guest run");
+        assert!(clean.chain().any(|cause| {
+            cause
+                .downcast_ref::<wasmtime_wasi::I32Exit>()
+                .is_some_and(|exit| exit.0 == 0)
+        }));
+        let failed = anyhow::Error::from(wasmtime_wasi::I32Exit(1)).context("guest run");
+        assert!(!failed.chain().any(|cause| {
+            cause
+                .downcast_ref::<wasmtime_wasi::I32Exit>()
+                .is_some_and(|exit| exit.0 == 0)
+        }));
     }
 
     #[test]

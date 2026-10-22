@@ -38,14 +38,14 @@ pub fn ops() -> Vec<Op> {
             "apps.get",
             Method::GET,
             "/v1/apps/{app}",
-            "One app with its latest deploy.",
+            "One app with its latest deploy. `runtime` is true when the live release runs a guest.",
             get,
         ),
         op(
             "apps.update",
             Method::PATCH,
             "/v1/apps/{app}",
-            "Rename an app or change its runtime policy.",
+            "Change the name, runtime policy, server directory, or web directory. An empty directory clears that half. Both empty means index.html at the project root is the site.",
             update,
         ),
         op(
@@ -63,17 +63,59 @@ pub fn ops() -> Vec<Op> {
             restart,
         ),
         op(
+            "apps.backup",
+            Method::POST,
+            "/v1/apps/{app}/backups",
+            "Back up one addon's files, or every addon on the app. The addon flushes first.",
+            backup,
+        ),
+        op(
+            "apps.backups",
+            Method::GET,
+            "/v1/apps/{app}/backups",
+            "Backups stored for an app.",
+            backups,
+        ),
+        op(
+            "apps.restore",
+            Method::POST,
+            "/v1/apps/{app}/backups/{id}/restore",
+            "Replace addon files from a backup and drop memory images so the next request reads them.",
+            restore,
+        ),
+        op(
+            "apps.backup_delete",
+            Method::DELETE,
+            "/v1/apps/{app}/backups/{id}",
+            "Delete a backup. `addon` removes that addon from the backup and leaves the others.",
+            delete_backup,
+        ),
+        op(
+            "apps.backup_schedule",
+            Method::GET,
+            "/v1/apps/{app}/addons/{kind}/backup",
+            "How often this addon is backed up.",
+            backup_schedule,
+        ),
+        op(
+            "apps.backup_schedule_set",
+            Method::PUT,
+            "/v1/apps/{app}/addons/{kind}/backup",
+            "Set how often this addon is backed up, and how many backups to keep. every_secs is 0, 3600, 21600, 86400, or 604800. keep is 0 through 100. 0 keeps all.",
+            set_backup_schedule,
+        ),
+        op(
             "apps.link_repo",
             Method::PUT,
             "/v1/apps/{app}/git",
-            "Link a GitHub repo for deploys and push-to-deploy.",
+            "Link or replace the GitHub repo. Accepts owner/name or a github.com URL, plus branch, directory, and autodeploy.",
             link_repo,
         ),
         op(
             "apps.unlink_repo",
             Method::DELETE,
             "/v1/apps/{app}/git",
-            "Unlink the app's repo.",
+            "Remove the GitHub repo. Later deploys come from a folder upload.",
             unlink_repo,
         ),
     ]
@@ -120,6 +162,15 @@ async fn app_json(ctx: &Ctx, app: &AppResponse) -> Result<Value, ApiError> {
         .next();
     let mut v = serde_json::to_value(app).map_err(|e| ApiError::internal(e.into()))?;
     v["latest_deploy"] = serde_json::to_value(latest).unwrap_or(Value::Null);
+    v["snapshot"] = json!(ctx.core.has_snapshot(&app.org_id, &app.app_id));
+    let runtime = ctx
+        .core
+        .runtime
+        .manifest(&app.app_id)
+        .ok()
+        .flatten()
+        .is_some_and(|m| m.guest.is_some());
+    v["runtime"] = json!(runtime);
     Ok(v)
 }
 
@@ -161,6 +212,12 @@ struct CreateApp {
     git: Option<RepoLink>,
     /// Start a deploy from the linked repo right away. Defaults to true when `git` is set.
     deploy: Option<bool>,
+    /// Server directory inside the project. At least one of `server` and `ui`.
+    #[serde(default)]
+    server: Option<String>,
+    /// Web directory inside the project.
+    #[serde(default)]
+    ui: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -170,6 +227,25 @@ pub(crate) struct AddonInput {
     #[serde(default, flatten)]
     #[schemars(skip)]
     pub options: serde_json::Map<String, Value>,
+}
+
+fn layout_dir(label: &str, raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let path = raw.trim().trim_matches('/');
+    if path.is_empty() {
+        return Ok(None);
+    }
+    if path
+        .split('/')
+        .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(ApiError::bad_request(format!(
+            "{label} must stay inside the project"
+        )));
+    }
+    Ok(Some(path.to_string()))
 }
 
 fn app_name(raw: &str) -> Result<String, ApiError> {
@@ -225,19 +301,55 @@ fn check_id_shape(ctx: &Ctx, id: &str) -> Result<(), ApiError> {
 }
 
 fn validate_repo(repo: &str) -> Result<String, ApiError> {
-    let repo = repo.trim().trim_end_matches(".git");
-    let parts: Vec<_> = repo.split('/').collect();
-    if parts.len() != 2
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || p.contains(char::is_whitespace))
+    let raw = repo.trim();
+    let path = if let Some(rest) = raw.strip_prefix("git@github.com:") {
+        rest
+    } else if let Some(rest) = raw.strip_prefix("ssh://git@github.com/") {
+        rest
+    } else if let Some(rest) = raw
+        .strip_prefix("https://github.com/")
+        .or_else(|| raw.strip_prefix("http://github.com/"))
+        .or_else(|| raw.strip_prefix("https://www.github.com/"))
+        .or_else(|| raw.strip_prefix("http://www.github.com/"))
     {
-        return Err(ApiError::bad_request("repo must be owner/name"));
+        rest
+    } else if raw.contains("://") || raw.starts_with("git@") {
+        return Err(ApiError::bad_request(
+            "repo must be owner/name or a github.com URL",
+        ));
+    } else {
+        raw
+    };
+    let url = raw.contains("://") || raw.starts_with("git@");
+    let path = path.trim_matches('/').trim_end_matches(".git");
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    let owner = parts.next();
+    let name = parts.next();
+    let extra = parts.next();
+    if !url && extra.is_some() {
+        return Err(ApiError::bad_request(
+            "repo must be owner/name or a github.com URL",
+        ));
     }
-    Ok(repo.to_string())
+    match (owner, name) {
+        (Some(owner), Some(name))
+            if !owner.chars().any(char::is_whitespace)
+                && !name.chars().any(char::is_whitespace) =>
+        {
+            Ok(format!("{owner}/{name}"))
+        }
+        _ => Err(ApiError::bad_request(
+            "repo must be owner/name or a github.com URL",
+        )),
+    }
 }
 
 async fn link(ctx: &Ctx, app: &AppResponse, git: &RepoLink) -> Result<(), ApiError> {
+    if app.kind == AppKind::System {
+        return Err(ApiError::forbidden(
+            "system apps are configured in lacho.toml",
+        ));
+    }
     let repo = validate_repo(&git.repo)?;
     let branch = git.branch.trim();
     if branch.is_empty() {
@@ -282,6 +394,9 @@ async fn create(ctx: Ctx, input: CreateApp) -> Result<Reply, ApiError> {
     if let Some(git) = &input.git {
         validate_repo(&git.repo)?;
     }
+    if let Err(message) = ctx.core.intercept("before_create_app", &input.org, &id) {
+        return Err(ApiError::forbidden(message));
+    }
     let mut policy = state::merge_policy(input.policy);
     let mut addons = Vec::new();
     for a in input.addons {
@@ -299,6 +414,8 @@ async fn create(ctx: Ctx, input: CreateApp) -> Result<Reply, ApiError> {
     }
     state::write_addons(&mut policy, &addons);
     crate::core::runtime_policy(&policy).map_err(invalid)?;
+    let server_dir = layout_dir("server", input.server)?;
+    let ui_dir = layout_dir("ui", input.ui)?;
     let config = &ctx.core.config;
     let app = db::create_app(
         &ctx.core.db,
@@ -312,6 +429,15 @@ async fn create(ctx: Ctx, input: CreateApp) -> Result<Reply, ApiError> {
     )
     .await
     .map_err(|e| ApiError::conflict(format!("{e:#}")))?;
+    db::set_app_dirs(
+        &ctx.core.db,
+        &input.org,
+        &id,
+        server_dir.as_deref(),
+        ui_dir.as_deref(),
+    )
+    .await
+    .map_err(invalid)?;
     if let Err(e) = ctx.core.activate_app(&input.org, &id, &policy).await {
         let _ = db::delete_app(&ctx.core.db, &input.org, &id).await;
         return Err(e.into());
@@ -365,15 +491,45 @@ struct UpdateApp {
     name: Option<String>,
     /// Runtime policy (memory, CPU, egress …). Replaces the stored policy; addons are kept.
     policy: Option<Value>,
+    /// Server directory. Empty clears it. Omitted leaves it.
+    server: Option<String>,
+    /// Web directory. Empty clears it. Omitted leaves it.
+    ui: Option<String>,
 }
 
 async fn update(ctx: Ctx, input: UpdateApp) -> Result<Reply, ApiError> {
     let app = ctx.app(&input.app, scopes::APPS_WRITE).await?;
-    if input.name.is_none() && input.policy.is_none() {
+    let dirs = input.server.is_some() || input.ui.is_some();
+    if input.name.is_none() && input.policy.is_none() && !dirs {
         return Err(ApiError::bad_request("nothing to update"));
     }
     if input.name.is_some() && app.kind == AppKind::System {
         return Err(ApiError::forbidden("system apps are named in lacho.toml"));
+    }
+    if dirs && app.kind == AppKind::System {
+        return Err(ApiError::forbidden(
+            "system apps are configured in lacho.toml",
+        ));
+    }
+    if dirs {
+        let (current_server, current_ui) = db::app_dirs(&ctx.core.db, &app.app_id).await?;
+        let server = match input.server {
+            Some(value) => layout_dir("server", Some(value))?,
+            None => current_server,
+        };
+        let ui = match input.ui {
+            Some(value) => layout_dir("ui", Some(value))?,
+            None => current_ui,
+        };
+        db::set_app_dirs(
+            &ctx.core.db,
+            &app.org_id,
+            &app.app_id,
+            server.as_deref(),
+            ui.as_deref(),
+        )
+        .await
+        .map_err(invalid)?;
     }
     let name = input.name.as_deref().map(app_name).transpose()?;
     let policy = match input.policy {
@@ -387,16 +543,20 @@ async fn update(ctx: Ctx, input: UpdateApp) -> Result<Reply, ApiError> {
         }
         None => None,
     };
-    let updated = db::patch_app(
-        &ctx.core.db,
-        &app.org_id,
-        &app.app_id,
-        name.as_deref(),
-        policy.as_ref(),
-        &ctx.core.config,
-    )
-    .await
-    .map_err(invalid)?;
+    let updated = if name.is_some() || policy.is_some() {
+        db::patch_app(
+            &ctx.core.db,
+            &app.org_id,
+            &app.app_id,
+            name.as_deref(),
+            policy.as_ref(),
+            &ctx.core.config,
+        )
+        .await
+        .map_err(invalid)?
+    } else {
+        db::get_app(&ctx.core.db, &app.org_id, &app.app_id, &ctx.core.config).await?
+    };
     if let Some(p) = &policy {
         ctx.core.apply_policy(&app.app_id, p).await?;
     }
@@ -409,6 +569,7 @@ async fn delete(ctx: Ctx, input: AppRef) -> Result<Reply, ApiError> {
         return Err(ApiError::forbidden("system apps cannot be deleted"));
     }
     remove_runtime(&ctx, &app).await?;
+    let _ = tokio::fs::remove_dir_all(ctx.core.work_dir(&app.org_id, &app.app_id)).await;
     db::delete_app(&ctx.core.db, &app.org_id, &app.app_id).await?;
     ctx.core.reconcile_routes().await?;
     Reply::done()
@@ -418,6 +579,93 @@ async fn restart(ctx: Ctx, input: AppRef) -> Result<Reply, ApiError> {
     let app = ctx.app(&input.app, scopes::DEPLOY).await?;
     ctx.core.restart_app(&app.app_id).await?;
     Reply::accepted(json!({ "app": app.app_id, "restarting": true }))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct BackupReq {
+    app: String,
+    addon: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct RestoreReq {
+    app: String,
+    id: String,
+    addon: Option<String>,
+}
+
+async fn backup(ctx: Ctx, input: BackupReq) -> Result<Reply, ApiError> {
+    let app = ctx.app(&input.app, scopes::DEPLOY).await?;
+    let rec = ctx
+        .core
+        .backup_app(&app.app_id, input.addon.as_deref())
+        .await?;
+    Reply::ok(json!({ "id": rec.id, "app": app.app_id, "addons": rec.addons }))
+}
+
+async fn backups(ctx: Ctx, input: AppRef) -> Result<Reply, ApiError> {
+    let app = ctx.app(&input.app, scopes::APPS_READ).await?;
+    let items = ctx.core.list_backups(&app.app_id).await?;
+    Reply::ok(json!({
+        "items": items.into_iter().map(|r| json!({ "id": r.id, "addons": r.addons })).collect::<Vec<_>>()
+    }))
+}
+
+async fn restore(ctx: Ctx, input: RestoreReq) -> Result<Reply, ApiError> {
+    let app = ctx.app(&input.app, scopes::DEPLOY).await?;
+    let rec = ctx
+        .core
+        .restore_app(&app.app_id, &input.id, input.addon.as_deref())
+        .await?;
+    Reply::ok(json!({ "id": rec.id, "app": app.app_id, "addons": rec.addons }))
+}
+
+async fn delete_backup(ctx: Ctx, input: RestoreReq) -> Result<Reply, ApiError> {
+    let app = ctx.app(&input.app, scopes::DEPLOY).await?;
+    ctx.core
+        .delete_app_backup(&app.app_id, &input.id, input.addon.as_deref())
+        .await
+        .map_err(invalid)?;
+    Reply::done()
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct AddonBackupRef {
+    app: String,
+    kind: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct AddonBackupSchedule {
+    app: String,
+    kind: String,
+    #[serde(default)]
+    every_secs: Option<u64>,
+    #[serde(default)]
+    keep: Option<u64>,
+}
+
+async fn backup_schedule(ctx: Ctx, input: AddonBackupRef) -> Result<Reply, ApiError> {
+    let app = ctx.app(&input.app, scopes::APPS_READ).await?;
+    let target = crate::backup::app_target(&app.app_id, &input.kind).map_err(invalid)?;
+    let (every, last, keep) = ctx.core.schedule(&target).await?;
+    Reply::ok(json!({ "every_secs": every, "last_run": last, "keep": keep }))
+}
+
+async fn set_backup_schedule(ctx: Ctx, input: AddonBackupSchedule) -> Result<Reply, ApiError> {
+    let app = ctx.app(&input.app, scopes::DEPLOY).await?;
+    if input.every_secs.is_none() && input.keep.is_none() {
+        return Err(ApiError::bad_request("set every_secs or keep"));
+    }
+    let target = crate::backup::app_target(&app.app_id, &input.kind).map_err(invalid)?;
+    let (every, _, keep) = ctx.core.schedule(&target).await?;
+    let every = input.every_secs.unwrap_or(every);
+    let keep = input.keep.unwrap_or(keep);
+    ctx.core
+        .set_schedule(&target, every, keep)
+        .await
+        .map_err(invalid)?;
+    Reply::ok(json!({ "every_secs": every, "keep": keep }))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -436,6 +684,11 @@ async fn link_repo(ctx: Ctx, input: LinkRepo) -> Result<Reply, ApiError> {
 
 async fn unlink_repo(ctx: Ctx, input: AppRef) -> Result<Reply, ApiError> {
     let app = ctx.app(&input.app, scopes::APPS_WRITE).await?;
+    if app.kind == AppKind::System {
+        return Err(ApiError::forbidden(
+            "system apps are configured in lacho.toml",
+        ));
+    }
     db::clear_app_git(&ctx.core.db, &app.org_id, &app.app_id)
         .await
         .map_err(invalid)?;
@@ -445,12 +698,31 @@ async fn unlink_repo(ctx: Ctx, input: AppRef) -> Result<Reply, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::slug;
+    use super::{slug, validate_repo};
 
     #[test]
     fn slugs_names() {
         assert_eq!(slug("My Cool  App!"), "my-cool-app");
         assert_eq!(slug("--"), "app");
         assert_eq!(slug("Ünïcode ok"), "n-code-ok");
+    }
+
+    #[test]
+    fn repo_accepts_owner_or_github_url() {
+        assert_eq!(validate_repo("acme/app").unwrap(), "acme/app");
+        assert_eq!(
+            validate_repo("https://github.com/acme/app.git").unwrap(),
+            "acme/app"
+        );
+        assert_eq!(
+            validate_repo("git@github.com:acme/app.git").unwrap(),
+            "acme/app"
+        );
+        assert_eq!(
+            validate_repo("https://github.com/acme/app/tree/main").unwrap(),
+            "acme/app"
+        );
+        assert!(validate_repo("https://gitlab.com/acme/app").is_err());
+        assert!(validate_repo("acme/app/extra").is_err());
     }
 }

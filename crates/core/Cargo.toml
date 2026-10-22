@@ -17,12 +17,14 @@ chrono.workspace = true
 flate2 = "1"
 futures-util.workspace = true
 hex.workspace = true
+inventory = "0.3"
 hickory-resolver = "0.24"
 hmac.workspace = true
 http.workspace = true
 http-body-util = "0.1"
 instant-acme = "0.8"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+libsqlite3-sys = { version = "0.30.1", default-features = false, features = ["pkg-config", "vcpkg", "unlock_notify"] }
 libloading = "0.8"
 lacho-guest-io.workspace = true
 lacho-runtime.workspace = true

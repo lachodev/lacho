@@ -86,6 +86,9 @@ async fn build(
             project_root: root,
             stage: &stage,
             env,
+            server: None,
+            ui: None,
+            on_log: None,
         })
         .await?;
     assert!(out.options.spa);
@@ -337,6 +340,10 @@ async fn rust_guests_need_opt_in_and_build_to_wasm() {
         project_root: &fixture,
         stage: &stage,
         env: &env,
+        server: None,
+
+        ui: None,
+            on_log: None,
     };
 
     let err = SourceBuilder::new(tmp("rust-off"))
@@ -375,6 +382,10 @@ async fn a_normal_axum_bin_binds_and_serves() {
         project_root: &fixture,
         stage: &stage,
         env: &env,
+        server: None,
+
+        ui: None,
+            on_log: None,
     })
     .await
     .unwrap();
@@ -439,7 +450,12 @@ async fn a_normal_axum_bin_binds_and_serves() {
             },
         )
         .unwrap();
-    assert_eq!(fetched.status, 200, "{}", String::from_utf8_lossy(&fetched.body));
+    assert_eq!(
+        fetched.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&fetched.body)
+    );
     assert!(
         fetched.body.windows(4).any(|w| w == b"pong"),
         "{}",
@@ -464,6 +480,10 @@ async fn dashboard_calls_v1_over_a_normal_socket() {
         project_root: &fixture,
         stage: &stage,
         env: &env,
+        server: None,
+
+        ui: None,
+            on_log: None,
     })
     .await
     .unwrap();
@@ -513,7 +533,12 @@ async fn dashboard_calls_v1_over_a_normal_socket() {
             },
         )
         .unwrap();
-    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
     let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(body["setup_needed"], true);
     rt.shutdown();
@@ -556,6 +581,9 @@ async fn missing_lockfile_and_plain_sites() {
             project_root: &site,
             stage: &stage,
             env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
         })
         .await
         .unwrap();
@@ -591,8 +619,935 @@ async fn a_node_server_is_rejected() {
             project_root: &root,
             stage: &stage,
             env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
         })
         .await
         .unwrap_err();
     assert!(err.to_string().contains("does not run Node"), "{err}");
 }
+
+#[tokio::test]
+async fn a_frontend_folder_next_to_the_crate_is_the_ui() {
+    let root = tmp("beside");
+    write(
+        &root,
+        &[
+            (
+                "src/main.rs",
+                r#"fn main() { let _ = ServeDir::new("frontend/dist"); }"#,
+            ),
+            ("frontend/package.json", r#"{"name":"ui"}"#),
+            (
+                "frontend/index.html",
+                r#"<!doctype html><script type="module" src="/src/main.js"></script>"#,
+            ),
+            ("frontend/src/main.js", "console.log('ui')"),
+        ],
+    );
+    let stage = root.with_extension("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let env = HashMap::new();
+    let out = SourceBuilder::new(tmp("cache-beside"))
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "beside",
+            deploy_id: "d",
+            project_root: &root,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap();
+    assert!(out.options.spa, "{out:?}");
+    assert!(out.log.contains("ui: frontend/"), "{out:?}");
+    assert!(root.join("frontend/dist/index.html").is_file());
+    let html = std::fs::read_to_string(stage.join("static/index.html")).unwrap();
+    assert!(html.contains("/assets/"), "{html}");
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::remove_dir_all(&stage).ok();
+}
+
+#[tokio::test]
+async fn socket2_connects_through_the_host() {
+    let root = tmp("socket2-app");
+    write(
+        &root,
+        &[
+            (
+                "Cargo.toml",
+                r#"
+[package]
+name = "socket2-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+socket2 = "0.6"
+tokio = { version = "1", features = ["net", "rt"] }
+"#,
+            ),
+            (
+                "src/main.rs",
+                r#"
+fn main() {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let addr: std::net::SocketAddr = "127.0.0.1:6379".parse().unwrap();
+    socket.connect(&addr.into()).unwrap();
+    let n = socket.send(b"*1\r\n$4\r\nPING\r\n").unwrap();
+    assert!(n > 0);
+    let _ = hyper_style(socket);
+}
+
+fn hyper_style(
+    socket: socket2::Socket,
+) -> impl std::future::Future<Output = std::io::Result<tokio::net::TcpStream>> {
+    let tcp = tokio::net::TcpSocket::from_std_stream(socket.into());
+    tcp.connect("10.0.0.1:5432".parse().unwrap())
+}
+"#,
+            ),
+        ],
+    );
+    let stage = root.with_extension("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let env = HashMap::new();
+    let cache = tmp("socket2-cache");
+    let b = SourceBuilder::new(cache).with_rust(lacho_builder::RustConfig::default());
+    b.build(BuildRequest {
+        org_id: "o",
+        app_id: "socket2-app",
+        deploy_id: "d",
+        project_root: &root,
+        stage: &stage,
+        env: &env,
+        server: None,
+        ui: None,
+            on_log: None,
+    })
+    .await
+    .unwrap();
+    let wasm = std::fs::read(stage.join("guest.wasm")).unwrap();
+    assert_eq!(&wasm[..4], b"\0asm");
+    assert!(
+        wasm.windows(8).any(|w| w == b"exchange"),
+        "socket2 did not call the host"
+    );
+    assert!(wasm.windows(4).any(|w| w == b"dial"));
+}
+
+/// One HTTP request reaches the app, and from that request the app uses
+/// socket2 for Postgres, Valkey, and an outbound fetch. SQLite is the same
+/// HTTP path through the SDK guest, which is how that addon is called.
+#[tokio::test]
+async fn http_reaches_sqlite_postgres_and_valkey() {
+    let socket_root = tmp("stack-app");
+    write(
+        &socket_root,
+        &[("Cargo.toml", STACK_CARGO), ("src/main.rs", STACK_MAIN)],
+    );
+    let socket_stage = build_guest(&socket_root, "stack").await;
+
+    let sql_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/axum-app");
+    let sql_stage = build_guest(&sql_root, "axum").await;
+
+    // The addon host blocks on its own runtime. A `#[tokio::test]` thread
+    // already has one, so the serve half runs on a blocking thread.
+    let socket_stage2 = socket_stage.clone();
+    let sql_stage2 = sql_stage.clone();
+    tokio::task::spawn_blocking(move || run_stack(&socket_stage2, &sql_stage2))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&socket_stage);
+    let _ = std::fs::remove_dir_all(&sql_stage);
+}
+
+fn run_stack(socket_stage: &Path, sql_stage: &Path) {
+    let toolchain = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+    let mut addon_wasm = HashMap::new();
+    for kind in ["sqlite", "valkey", "postgres"] {
+        let path = toolchain.join(format!("lacho-{kind}.wasm"));
+        assert!(path.is_file(), "missing {}", path.display());
+        addon_wasm.insert(kind.to_string(), path);
+    }
+
+    let root = tmp("stack-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 8,
+        warm_max: 8,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm,
+        module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+    })
+    .unwrap();
+    rt.register_origin(
+        ["api.test"],
+        Arc::new(|req| {
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.url, "http://api.test/ping");
+            Ok((
+                200,
+                r#"{"content-type":"text/plain"}"#.into(),
+                b"pong".to_vec(),
+            ))
+        }),
+    );
+
+    rt.bind_app("stack", "org").unwrap();
+    rt.deploy(
+        "stack",
+        "d1",
+        &socket_stage,
+        &lacho_runtime::DeployOptions::default(),
+    )
+    .unwrap();
+    rt.bind_app("sql", "org").unwrap();
+    rt.deploy(
+        "sql",
+        "d1",
+        &sql_stage,
+        &lacho_runtime::DeployOptions::default(),
+    )
+    .unwrap();
+
+    let policy = |kinds: &[&str]| lacho_runtime::AppLimits {
+        http: lacho_runtime::limits::HttpLimits {
+            timeout: Some("60s".into()),
+            ..Default::default()
+        },
+        addons: Some(
+            kinds
+                .iter()
+                .map(|k| lacho_runtime::AddonSpec::new(k))
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    rt.set_policy("stack", &policy(&["postgres", "valkey"]))
+        .unwrap();
+    rt.set_policy("sql", &policy(&["sqlite"])).unwrap();
+
+    let (status, body) = hit(&rt, "stack", "GET", "/", &[], b"");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "hello");
+
+    let (status, body) = hit(
+        &rt,
+        "stack",
+        "POST",
+        "/echo",
+        &[("x-trace".into(), "mark-9".into())],
+        b"payload-body",
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "POST mark-9 payload-body");
+
+    let (status, body) = hit(&rt, "stack", "GET", "/fetch", &[], b"");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("pong"), "{body}");
+
+    let (status, body) = hit(&rt, "stack", "GET", "/valkey", &[], b"");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("+PONG"), "{body}");
+    assert!(body.contains("lacho-v"), "{body}");
+
+    let (status, body) = hit(&rt, "stack", "GET", "/pg", &[], b"");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("from-pg"), "{body}");
+
+    let (status, body) = hit(&rt, "sql", "POST", "/notes", &[], b"from-sqlite");
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = hit(&rt, "sql", "GET", "/notes", &[], b"");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("from-sqlite"), "{body}");
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+async fn build_guest(root: &Path, app_id: &str) -> PathBuf {
+    let stage = tmp(&format!("{app_id}-stage"));
+    let env = HashMap::new();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("builder-{app_id}"));
+    let b = SourceBuilder::new(cache).with_rust(lacho_builder::RustConfig::default());
+    b.build(BuildRequest {
+        org_id: "o",
+        app_id,
+        deploy_id: "d",
+        project_root: root,
+        stage: &stage,
+        env: &env,
+        server: None,
+        ui: None,
+            on_log: None,
+    })
+    .await
+    .unwrap();
+    let wasm = std::fs::read(stage.join("guest.wasm")).unwrap();
+    assert_eq!(&wasm[..4], b"\0asm");
+    stage
+}
+
+fn hit(
+    rt: &lacho_runtime::Runtime,
+    app: &str,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> (u16, String) {
+    let reply = rt
+        .serve(
+            app,
+            lacho_runtime::Request {
+                method: method.into(),
+                path: path.into(),
+                query: String::new(),
+                headers: headers.to_vec(),
+                body: body.to_vec(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+    (
+        reply.status,
+        String::from_utf8_lossy(&reply.body).into_owned(),
+    )
+}
+
+const STACK_CARGO: &str = r#"
+[package]
+name = "stack-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }
+"#;
+
+const STACK_MAIN: &str = r#"
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let body = match read_http(&mut sock).await {
+            Ok(req) => dispatch(&req),
+            Err(e) => format!("bad request: {e}"),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+    }
+}
+
+struct Req {
+    method: String,
+    path: String,
+    trace: String,
+    body: Vec<u8>,
+}
+
+async fn read_http(sock: &mut tokio::net::TcpStream) -> Result<Req, String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = sock.read(&mut buf).await.map_err(|e| e.to_string())?;
+    buf.truncate(n);
+    let end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("no headers")?;
+    let head = std::str::from_utf8(&buf[..end]).map_err(|e| e.to_string())?;
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let mut trace = String::new();
+    let mut len = 0usize;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("x-trace") {
+            trace = value.trim().to_string();
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            len = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let body = buf
+        .get(end + 4..end + 4 + len)
+        .ok_or("short body")?
+        .to_vec();
+    let path = target.split('?').next().unwrap_or("/").to_string();
+    Ok(Req { method, path, trace, body })
+}
+
+fn dispatch(req: &Req) -> String {
+    match req.path.as_str() {
+        "/echo" => format!(
+            "{} {} {}",
+            req.method,
+            req.trace,
+            String::from_utf8_lossy(&req.body)
+        ),
+        "/fetch" => text(&talk(
+            b"GET http://api.test/ping HTTP/1.1\r\nhost: api.test\r\ncontent-length: 0\r\n\r\n",
+        )),
+        "/valkey" => {
+            let ping = text(&talk(b"*1\r\n$4\r\nPING\r\n"));
+            let set = text(&talk(b"*3\r\n$3\r\nSET\r\n$7\r\nlacho-k\r\n$7\r\nlacho-v\r\n"));
+            let get = text(&talk(b"*2\r\n$3\r\nGET\r\n$7\r\nlacho-k\r\n"));
+            format!("{ping}\n{set}\n{get}")
+        }
+        "/pg" => {
+            let mut out = String::new();
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS notes (body TEXT)",
+                "INSERT INTO notes (body) VALUES ('from-pg')",
+                "SELECT body FROM notes",
+            ] {
+                out.push_str(&text(&talk(&pg(sql))));
+                out.push('\n');
+            }
+            out
+        }
+        _ => "hello".into(),
+    }
+}
+
+fn pg(sql: &str) -> Vec<u8> {
+    let mut body = sql.as_bytes().to_vec();
+    if !sql.trim_end().ends_with(';') {
+        body.push(b';');
+    }
+    body.push(0);
+    let mut out = vec![b'Q'];
+    out.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn talk(bytes: &[u8]) -> Vec<u8> {
+    let socket = match socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    ) {
+        Ok(socket) => socket,
+        Err(e) => return format!("socket: {e}").into_bytes(),
+    };
+    let addr: std::net::SocketAddr = "0.0.0.0:1".parse().unwrap();
+    if let Err(e) = socket.connect(&addr.into()) {
+        return format!("connect: {e}").into_bytes();
+    }
+    if let Err(e) = socket.send(bytes) {
+        return format!("send: {e}").into_bytes();
+    }
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 8192];
+    match socket.recv(&mut buf) {
+        Ok(n) => buf[..n].iter().map(|b| unsafe { b.assume_init() }).collect(),
+        Err(e) => format!("recv: {e}").into_bytes(),
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+"#;
+
+/// A normal rusqlite program. The build replaces libsqlite3-sys, and
+/// `sqlite3_step` runs on the sqlite addon.
+#[tokio::test]
+async fn rusqlite_reaches_the_sqlite_addon() {
+    let root = tmp("rusqlite-app");
+    write(
+        &root,
+        &[
+            ("Cargo.toml", RUSQLITE_CARGO),
+            ("src/main.rs", RUSQLITE_MAIN),
+        ],
+    );
+    let stage = build_guest(&root, "rusqlite").await;
+    let stage2 = stage.clone();
+    tokio::task::spawn_blocking(move || run_rusqlite(&stage2))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+fn run_rusqlite(stage: &Path) {
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.toolchain/lacho-sqlite.wasm");
+    assert!(wasm.is_file(), "missing {}", wasm.display());
+    let root = tmp("rusqlite-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 4,
+        warm_max: 4,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::from([("sqlite".into(), wasm)]),
+        module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+    })
+    .unwrap();
+    rt.bind_app("rusqlite", "org").unwrap();
+    rt.deploy(
+        "rusqlite",
+        "d1",
+        stage,
+        &lacho_runtime::DeployOptions::default(),
+    )
+    .unwrap();
+    rt.set_policy(
+        "rusqlite",
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits {
+                timeout: Some("60s".into()),
+                ..Default::default()
+            },
+            addons: Some(vec![lacho_runtime::AddonSpec::new("sqlite")]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let (status, body) = hit(&rt, "rusqlite", "GET", "/", &[], b"");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "from-rusqlite");
+
+    let (status, again) = hit(&rt, "rusqlite", "GET", "/again", &[], b"");
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again, "from-rusqlite");
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const RUSQLITE_CARGO: &str = r#"
+[package]
+name = "rusqlite-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }
+"#;
+
+const RUSQLITE_MAIN: &str = r#"
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let req = read_path(&mut sock).await;
+        let body = match req.as_deref() {
+            Ok("/again") => read_note(),
+            Ok(_) => write_note(),
+            Err(e) => e.clone(),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+    }
+}
+
+async fn read_path(sock: &mut tokio::net::TcpStream) -> Result<String, String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = sock.read(&mut buf).await.map_err(|e| e.to_string())?;
+    buf.truncate(n);
+    let head = std::str::from_utf8(&buf).map_err(|e| e.to_string())?;
+    let target = head
+        .split_whitespace()
+        .nth(1)
+        .ok_or("no path")?;
+    Ok(target.split('?').next().unwrap_or("/").to_string())
+}
+
+fn write_note() -> String {
+    match note(true) {
+        Ok(body) => body,
+        Err(e) => format!("sqlite: {e}"),
+    }
+}
+
+fn read_note() -> String {
+    match note(false) {
+        Ok(body) => body,
+        Err(e) => format!("sqlite: {e}"),
+    }
+}
+
+fn note(insert: bool) -> Result<String, String> {
+    let conn = rusqlite::Connection::open_in_memory().map_err(|e| e.to_string())?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS notes (body TEXT)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    if insert {
+        conn.execute("INSERT INTO notes (body) VALUES (?1)", ["from-rusqlite"])
+            .map_err(|e| e.to_string())?;
+    }
+    conn.query_row("SELECT body FROM notes", [], |row| row.get(0))
+        .map_err(|e| e.to_string())
+}
+"#;
+
+/// Diesel's sqlite backend uses the same libsqlite3-sys replacement.
+#[tokio::test]
+async fn diesel_reaches_the_sqlite_addon() {
+    let root = tmp("diesel-app");
+    write(
+        &root,
+        &[("Cargo.toml", DIESEL_CARGO), ("src/main.rs", DIESEL_MAIN)],
+    );
+    let stage = build_guest(&root, "diesel").await;
+    let stage2 = stage.clone();
+    tokio::task::spawn_blocking(move || run_sqlite_app(&stage2, "diesel", "from-diesel"))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+fn run_sqlite_app(stage: &Path, app: &str, expect: &str) {
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.toolchain/lacho-sqlite.wasm");
+    assert!(wasm.is_file(), "missing {}", wasm.display());
+    let root = tmp(&format!("{app}-run"));
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 4,
+        warm_max: 4,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::from([("sqlite".into(), wasm)]),
+        module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+    })
+    .unwrap();
+    rt.bind_app(app, "org").unwrap();
+    rt.deploy(app, "d1", stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    rt.set_policy(
+        app,
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits {
+                timeout: Some("60s".into()),
+                ..Default::default()
+            },
+            addons: Some(vec![lacho_runtime::AddonSpec::new("sqlite")]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let (status, body) = hit(&rt, app, "GET", "/", &[], b"");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, expect, "{body}");
+
+    let (status, again) = hit(&rt, app, "GET", "/again", &[], b"");
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again, expect, "{again}");
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const DIESEL_CARGO: &str = r#"
+[package]
+name = "diesel-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+diesel = { version = "2.2", features = ["sqlite"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }
+"#;
+
+const DIESEL_MAIN: &str = r#"
+use diesel::prelude::*;
+use diesel::sql_query;
+use diesel::sql_types::Text;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(QueryableByName)]
+struct Note {
+    #[diesel(sql_type = Text)]
+    body: String,
+}
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let req = read_path(&mut sock).await;
+        let body = match req.as_deref() {
+            Ok("/again") => note(false),
+            Ok(_) => note(true),
+            Err(e) => e.clone(),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+    }
+}
+
+async fn read_path(sock: &mut tokio::net::TcpStream) -> Result<String, String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = sock.read(&mut buf).await.map_err(|e| e.to_string())?;
+    buf.truncate(n);
+    let head = std::str::from_utf8(&buf).map_err(|e| e.to_string())?;
+    let target = head.split_whitespace().nth(1).ok_or("no path")?;
+    Ok(target.split('?').next().unwrap_or("/").to_string())
+}
+
+fn note(insert: bool) -> String {
+    match row(insert) {
+        Ok(body) => body,
+        Err(e) => format!("sqlite: {e}"),
+    }
+}
+
+fn row(insert: bool) -> Result<String, String> {
+    let mut conn = SqliteConnection::establish(":memory:").map_err(|e| e.to_string())?;
+    sql_query("CREATE TABLE IF NOT EXISTS notes (body TEXT)")
+        .execute(&mut conn)
+        .map_err(|e| e.to_string())?;
+    if insert {
+        sql_query("INSERT INTO notes (body) VALUES (?)")
+            .bind::<Text, _>("from-diesel")
+            .execute(&mut conn)
+            .map_err(|e| e.to_string())?;
+    }
+    let note: Note = sql_query("SELECT body FROM notes")
+        .get_result(&mut conn)
+        .map_err(|e| e.to_string())?;
+    Ok(note.body)
+}
+"#;
+
+/// sqlx runs SQLite on a worker thread and talks to it through the same
+/// libsqlite3-sys replacement.
+#[tokio::test]
+async fn sqlx_reaches_the_sqlite_addon() {
+    let root = tmp("sqlx-app");
+    write(
+        &root,
+        &[("Cargo.toml", SQLX_CARGO), ("src/main.rs", SQLX_MAIN)],
+    );
+    let stage = build_guest(&root, "sqlx").await;
+    let stage2 = stage.clone();
+    tokio::task::spawn_blocking(move || run_sqlite_app(&stage2, "sqlx", "from-sqlx"))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+const SQLX_CARGO: &str = r#"
+[package]
+name = "sqlx-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }
+"#;
+
+const SQLX_MAIN: &str = r#"
+use sqlx::Connection;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let req = read_path(&mut sock).await;
+        let body = match req.as_deref() {
+            Ok("/again") => note(false).await,
+            Ok(_) => note(true).await,
+            Err(e) => e.clone(),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+    }
+}
+
+async fn read_path(sock: &mut tokio::net::TcpStream) -> Result<String, String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = sock.read(&mut buf).await.map_err(|e| e.to_string())?;
+    buf.truncate(n);
+    let head = std::str::from_utf8(&buf).map_err(|e| e.to_string())?;
+    let target = head.split_whitespace().nth(1).ok_or("no path")?;
+    Ok(target.split('?').next().unwrap_or("/").to_string())
+}
+
+async fn note(insert: bool) -> String {
+    match row(insert).await {
+        Ok(body) => body,
+        Err(e) => format!("sqlite: {e}"),
+    }
+}
+
+async fn row(insert: bool) -> Result<String, String> {
+    let mut conn = sqlx::sqlite::SqliteConnection::connect("sqlite::memory:")
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS notes (body TEXT)")
+        .execute(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    if insert {
+        sqlx::query("INSERT INTO notes (body) VALUES (?1)")
+            .bind("from-sqlx")
+            .execute(&mut conn)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let (body,): (String,) = sqlx::query_as("SELECT body FROM notes")
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(body)
+}
+"#;
+
+/// getrandom 0.2 and 0.3 do not support this target. The build replaces
+/// them; 0.4 already imports the same host random interface.
+#[tokio::test]
+async fn getrandom_comes_from_the_host() {
+    let root = tmp("random-app");
+    write(
+        &root,
+        &[("Cargo.toml", RANDOM_CARGO), ("src/main.rs", RANDOM_MAIN)],
+    );
+    let stage = build_guest(&root, "random").await;
+    let stage2 = stage.clone();
+    let body = tokio::task::spawn_blocking(move || run_plain(&stage2, "random"))
+        .await
+        .unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 3, "{body}");
+    for line in &lines {
+        assert_eq!(line.len(), 16, "{body}");
+        assert_ne!(*line, "0000000000000000", "{body}");
+    }
+    assert_ne!(lines[0], lines[1], "{body}");
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+fn run_plain(stage: &Path, app: &str) -> String {
+    let root = tmp(&format!("{app}-run"));
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 4,
+        warm_max: 4,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::new(),
+        module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+    })
+    .unwrap();
+    rt.bind_app(app, "org").unwrap();
+    rt.deploy(app, "d1", stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    rt.set_policy(
+        app,
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits {
+                timeout: Some("60s".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (status, body) = hit(&rt, app, "GET", "/", &[], b"");
+    assert_eq!(status, 200, "{body}");
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+    body
+}
+
+const RANDOM_CARGO: &str = r#"
+[package]
+name = "random-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+getrandom02 = { package = "getrandom", version = "0.2.17" }
+getrandom03 = { package = "getrandom", version = "0.3.4", features = ["std"] }
+getrandom04 = { package = "getrandom", version = "0.4.3" }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }
+"#;
+
+const RANDOM_MAIN: &str = r#"
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 64 * 1024];
+        let _ = sock.read(&mut buf).await;
+        let body = sample();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    }
+}
+
+fn sample() -> String {
+    let mut a = [0u8; 8];
+    let mut b = [0u8; 8];
+    let mut c = [0u8; 8];
+    getrandom02::getrandom(&mut a).unwrap();
+    getrandom03::fill(&mut b).unwrap();
+    getrandom04::fill(&mut c).unwrap();
+    format!("{}\n{}\n{}", hex(&a), hex(&b), hex(&c))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+"#;
+

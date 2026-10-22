@@ -6,6 +6,7 @@ import { session as loadSession, type Session } from "@/lib/api";
 import { Login, Setup, Verify } from "@/pages/auth";
 import { Addons, AppLayout, Deployments, Domains, Environment, Keys, Logs, Overview, Settings } from "@/pages/app";
 import { Apps } from "@/pages/apps";
+import { Host, HostBackups, HostConfig, HostOverview, HostPlugins } from "@/pages/host";
 import { NewApp } from "@/pages/new-app";
 import { OrgAgent, OrgSettings, OrgUsers } from "@/pages/organization";
 
@@ -33,6 +34,12 @@ function Gate() {
       <Route path="/login/verify" element={<Verify />} />
       <Route element={<Shell session={session} onSession={() => setTick((n) => n + 1)} />}>
         <Route path="/apps" element={<Apps />} />
+        <Route path="/settings" element={<Host />}>
+          <Route index element={<HostOverview />} />
+          <Route path="plugins" element={<HostPlugins />} />
+          <Route path="config" element={<HostConfig />} />
+          <Route path="backups" element={<HostBackups />} />
+        </Route>
         <Route path="/apps/new" element={<NewApp />} />
         <Route path="/apps/:appId" element={<AppLayout />}>
           <Route index element={<Overview />} />

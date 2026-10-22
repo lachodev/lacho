@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { v1 } from "@/lib/api";
+import { request, v1 } from "@/lib/api";
 import { cn, message } from "@/lib/utils";
 
 function Manage({ children }: { children: React.ReactNode }) {
@@ -69,8 +69,9 @@ export function OrgSettings() {
     setDeleteError("");
     try {
       await v1.send("DELETE", `/v1/orgs/${orgId}`);
-      setOpen(false);
-      location.reload();
+      const next = (session.me?.orgs ?? []).find((item) => item.id !== orgId);
+      await request("/api/org", { method: "POST", body: JSON.stringify({ org: next?.id ?? "" }) });
+      window.location.assign("/apps");
     } catch (err) {
       setDeleteError(message(err));
     } finally {

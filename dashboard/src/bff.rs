@@ -115,12 +115,15 @@ pub struct OrgForm {
 }
 
 pub async fn switch_org(Json(f): Json<OrgForm>) -> Response {
+    let org = f.org.trim();
+    let cookie = if org.is_empty() {
+        api::clear_cookie("lacho_org")
+    } else {
+        api::set_cookie("lacho_org", org, 30 * 86400)
+    };
     (
         StatusCode::OK,
-        [(
-            header::SET_COOKIE,
-            api::set_cookie("lacho_org", f.org.trim(), 30 * 86400),
-        )],
+        [(header::SET_COOKIE, cookie)],
         Json(json!({ "ok": true })),
     )
         .into_response()

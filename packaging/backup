@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Archive one data directory: the database, TLS material, the platform key, and every app.
+# Stop lacho first so SQLite is not mid-write.
+set -euo pipefail
+
+CONFIG="${LACHO_CONFIG:-/etc/lacho/lacho.toml}"
+if [[ ! -f "$CONFIG" ]]; then
+  echo "missing $CONFIG (set LACHO_CONFIG)" >&2
+  exit 1
+fi
+
+DATA="$(
+  awk '
+    /^data_dir[[:space:]]*=/ {
+      line = $0
+      sub(/^[^=]*=[[:space:]]*/, "", line)
+      gsub(/"/, "", line)
+      print line
+      exit
+    }
+  ' "$CONFIG"
+)"
+if [[ -z "$DATA" ]]; then
+  echo "data_dir is not set in $CONFIG" >&2
+  exit 1
+fi
+if [[ ! -d "$DATA" ]]; then
+  echo "data directory does not exist: $DATA" >&2
+  exit 1
+fi
+
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT="${1:-lacho-backup-${STAMP}.tar.gz}"
+tar -C "$DATA" --exclude cache -czf "$OUT" .
+echo "$OUT"

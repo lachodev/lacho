@@ -18,6 +18,7 @@ type AppRow = {
 export function Apps() {
   const { orgId } = useOutletContext<ShellContext>();
   const [items, setItems] = useState<AppRow[] | null>(null);
+  const [githubOn, setGithubOn] = useState(false);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
 
@@ -35,12 +36,19 @@ export function Apps() {
 
   useEffect(load, [orgId]);
 
+  useEffect(() => {
+    if (!orgId) return;
+    v1.get<{ configured?: boolean }>(`/v1/orgs/${orgId}/github`)
+      .then((status) => setGithubOn(status.configured === true))
+      .catch(() => setGithubOn(false));
+  }, [orgId]);
+
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Apps</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Deployed from GitHub.</p>
+          <p className="mt-1 text-sm text-muted-foreground">{githubOn ? "Deploy from GitHub or a folder." : "Deploy from a folder on this computer."}</p>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" disabled={pending} onClick={load}>
@@ -83,7 +91,7 @@ export function Apps() {
         <Card className="border-dashed">
           <CardHeader>
             <CardTitle>No apps yet</CardTitle>
-            <CardDescription>Connect a GitHub repository to create your first app.</CardDescription>
+            <CardDescription>{githubOn ? "Connect a GitHub repository or upload a folder to create your first app." : "Upload a folder to create your first app."}</CardDescription>
           </CardHeader>
           <CardContent>
             <Link to="/apps/new" className={cn(buttonVariants())}>
@@ -100,7 +108,7 @@ export function Apps() {
             <thead className="border-b bg-muted/40 text-left text-muted-foreground">
               <tr>
                 <th className="px-4 py-3 font-medium">App</th>
-                <th className="px-4 py-3 font-medium">Repository</th>
+                {githubOn && <th className="px-4 py-3 font-medium">Repository</th>}
                 <th className="px-4 py-3 font-medium">Status</th>
                 <th className="px-4 py-3 font-medium">URL</th>
               </tr>
@@ -112,15 +120,17 @@ export function Apps() {
                     <Link to={`/apps/${app.id}`} className="font-medium text-primary hover:underline">{app.name}</Link>
                     <p className="font-mono text-xs text-muted-foreground">{app.id}</p>
                   </td>
-                  <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
-                    {app.git?.repo ? (
-                      <>
-                        {app.git.repo}
-                        <span className="text-foreground/70">@{app.git.branch}</span>
-                        {app.git.root && <span className="block">{app.git.root}</span>}
-                      </>
-                    ) : "—"}
-                  </td>
+                  {githubOn && (
+                    <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
+                      {app.git?.repo ? (
+                        <>
+                          {app.git.repo}
+                          <span className="text-foreground/70">@{app.git.branch}</span>
+                          {app.git.root && <span className="block">{app.git.root}</span>}
+                        </>
+                      ) : "—"}
+                    </td>
+                  )}
                   <td className="px-4 py-3">
                     <span className="rounded-md bg-muted px-2 py-0.5 text-xs capitalize">{app.status}</span>
                   </td>

@@ -127,6 +127,7 @@ async fn start(redirect_https: bool) -> Edge {
         org_creation: "open".into(),
         github_app: Default::default(),
         cdn: None,
+        backup: None,
         system_apps: vec![SystemApp {
             app_id: "dashboard".into(),
             name: "Dashboard".into(),

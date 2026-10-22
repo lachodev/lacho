@@ -96,15 +96,12 @@ fn compile_file(
     if !seen.insert(path.to_path_buf()) {
         return Ok(String::new());
     }
-    let source =
+    let filename = lacho_core::builder::rel(root, path);
+    let mut source =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     if is_tailwind_entry(&source) {
-        bail!(
-            "{} uses Tailwind CSS, which needs its JavaScript compiler; build locally and deploy the output (lacho.json \"static\")",
-            crate::rel(root, path)
-        );
+        source = tailwind(path, root, &filename)?;
     }
-    let filename = crate::rel(root, path);
     let mut sheet = StyleSheet::parse(
         &source,
         ParserOptions {
@@ -194,6 +191,52 @@ fn is_tailwind_entry(source: &str) -> bool {
     source.contains("@tailwind ")
         || source.contains("@import \"tailwindcss")
         || source.contains("@import 'tailwindcss")
+}
+
+/// Run the lockfile's Tailwind compiler. The stylesheet is not CSS until then.
+fn tailwind(input: &Path, root: &Path, filename: &str) -> anyhow::Result<String> {
+    let cli = [
+        root.join("node_modules/tailwindcss/lib/cli.js"),
+        root.join("node_modules/@tailwindcss/cli/dist/index.mjs"),
+        root.join("node_modules/tailwindcss/dist/cli.mjs"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+    .ok_or_else(|| {
+        anyhow!(
+            "{filename} uses Tailwind, and the lockfile has no tailwindcss compiler"
+        )
+    })?;
+    let out = std::env::temp_dir().join(format!("lacho-tw-{}", uuid::Uuid::new_v4()));
+    let result = std::process::Command::new("node")
+        .arg(&cli)
+        .arg("--input")
+        .arg(input)
+        .arg("--output")
+        .arg(&out)
+        .current_dir(root)
+        .output();
+    let result = match result {
+        Ok(result) => result,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("{filename} uses Tailwind, and node is not available to run tailwindcss")
+        }
+        Err(e) => return Err(e).context(format!("{filename}: run tailwindcss")),
+    };
+    let css = std::fs::read_to_string(&out).ok();
+    let _ = std::fs::remove_file(&out);
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let detail = stderr
+            .lines()
+            .chain(stdout.lines())
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.contains("Browserslist"))
+            .unwrap_or("tailwindcss failed");
+        bail!("{filename}: {detail}");
+    }
+    css.with_context(|| format!("{filename}: tailwindcss wrote no css"))
 }
 
 fn is_remote(url: &str) -> bool {
@@ -320,10 +363,13 @@ mod tests {
         assert!(m.code.contains(&ex["title"]));
 
         std::fs::write(root.join("src/tw.css"), "@import \"tailwindcss\";").unwrap();
-        assert!(compile(&root.join("src/tw.css"), &root, &assets)
+        let err = compile(&root.join("src/tw.css"), &root, &assets)
             .unwrap_err()
-            .to_string()
-            .contains("Tailwind"));
+            .to_string();
+        assert!(
+            err.contains("Tailwind") && err.contains("tailwindcss"),
+            "{err}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

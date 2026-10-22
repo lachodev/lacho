@@ -43,6 +43,37 @@ pub use tokio_real::sync;
 #[cfg(feature = "time")]
 pub use tokio_real::time;
 
+#[cfg(feature = "fs")]
+pub mod fs {
+    use std::io;
+    use std::path::PathBuf;
+    use std::task::{Context, Poll};
+
+    /// Directory entry. sqlx turns on `tokio-stream/fs`, which names these types.
+    #[derive(Debug)]
+    pub struct DirEntry {
+        path: PathBuf,
+    }
+
+    impl DirEntry {
+        pub fn path(&self) -> PathBuf {
+            self.path.clone()
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct ReadDir;
+
+    impl ReadDir {
+        pub fn poll_next_entry(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<Option<DirEntry>>> {
+            Poll::Ready(Ok(None))
+        }
+    }
+}
+
 #[cfg(feature = "rt")]
 pub mod runtime {
     pub use tokio_real::runtime::{Handle, Runtime};
@@ -52,5 +83,5 @@ pub mod runtime {
 
 #[cfg(feature = "net")]
 pub mod net {
-    pub use crate::tcp::{TcpListener, TcpStream};
+    pub use crate::tcp::{TcpListener, TcpSocket, TcpStream};
 }

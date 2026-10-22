@@ -227,6 +227,17 @@ impl AddonBundle {
         Ok(Some(out))
     }
 
+    /// Flush every live addon onto its files. The slot stays warm.
+    pub fn flush_files(&self) -> Result<()> {
+        for shared in self.by_kind.values() {
+            shared
+                .lock()
+                .map_err(|_| anyhow::anyhow!("addon lock poisoned"))?
+                .flush_files()?;
+        }
+        Ok(())
+    }
+
     /// Stop PGlite backends cleanly. Only after this instance is off the warm set.
     pub fn prepare_drop(&self) {
         for shared in self.by_kind.values() {

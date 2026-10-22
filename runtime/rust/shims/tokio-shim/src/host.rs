@@ -1,27 +1,8 @@
-//! Host imports the shim calls. The names are `lacho_host::{wait, try_accept, respond, dial, exchange}`.
+//! Host calls. The bindings live in one crate so the component type is linked once.
 
-#[link(wasm_import_module = "lacho_host")]
-unsafe extern "C" {
-    #[link_name = "wait"]
-    pub fn lacho_wait() -> i32;
-
-    #[link_name = "try_accept"]
-    pub fn lacho_try_accept(ptr: *mut u8, cap: i32, id_out: *mut i32, n_out: *mut i32) -> i32;
-
-    #[link_name = "respond"]
-    pub fn lacho_respond(id: i32, ptr: *const u8, len: i32) -> i32;
-
-    #[link_name = "dial"]
-    pub fn lacho_dial() -> i32;
-
-    #[link_name = "exchange"]
-    pub fn lacho_exchange(
-        id: i32,
-        class: i32,
-        ptr: *const u8,
-        len: i32,
-        out_ptr: *mut u8,
-        out_cap: i32,
-        n_out: *mut i32,
-    ) -> i32;
-}
+pub use lacho_platform_host::dial as lacho_dial;
+pub use lacho_platform_host::exchange as lacho_exchange;
+pub use lacho_platform_host::respond as lacho_respond;
+pub use lacho_platform_host::try_accept as lacho_try_accept;
+pub use lacho_platform_host::wait as lacho_wait;
+pub use lacho_platform_host::Accepted;

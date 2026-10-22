@@ -58,6 +58,23 @@ enum Command {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Back up addon files for an app, or the platform database when no app is given.
+    Backup {
+        app: Option<String>,
+        /// `sqlite`, `postgres`, or `valkey`. Omit for every addon on the app.
+        #[arg(long)]
+        addon: Option<String>,
+    },
+    /// List backups for an app.
+    Backups { app: String },
+    /// Replace addon files from a backup. The next request reads the restored files.
+    Restore {
+        app: String,
+        id: String,
+        /// Restore one addon. Omit to restore every addon in the backup.
+        #[arg(long)]
+        addon: Option<String>,
+    },
     /// Print app logs.
     Logs {
         app: String,
@@ -126,6 +143,10 @@ async fn run(cli: Cli) -> Result<bool> {
                 "addons      {:?}",
                 s.runtime.addon_wasm.keys().collect::<Vec<_>>()
             );
+            println!(
+                "backup      {}",
+                s.core.backup_location().unwrap_or_else(|| "off".into())
+            );
             println!("extensions  {}", s.extensions.len());
             println!(
                 "listen      api={:?} http={:?} https={:?}",
@@ -159,6 +180,45 @@ async fn run(cli: Cli) -> Result<bool> {
                     Ok(true)
                 }
                 Command::Deploy { app, dir, no_wait } => c.deploy(&app, &dir, !no_wait).await,
+                Command::Backup { app, addon } => {
+                    let mut args = serde_json::Map::new();
+                    let name = if let Some(app) = app {
+                        args.insert("app".into(), serde_json::json!(app));
+                        if let Some(addon) = addon {
+                            args.insert("addon".into(), serde_json::json!(addon));
+                        }
+                        "apps.backup"
+                    } else {
+                        "system.backup"
+                    };
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&c.call(name, args).await?)?
+                    );
+                    Ok(true)
+                }
+                Command::Backups { app } => {
+                    let mut args = serde_json::Map::new();
+                    args.insert("app".into(), serde_json::json!(app));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&c.call("apps.backups", args).await?)?
+                    );
+                    Ok(true)
+                }
+                Command::Restore { app, id, addon } => {
+                    let mut args = serde_json::Map::new();
+                    args.insert("app".into(), serde_json::json!(app));
+                    args.insert("id".into(), serde_json::json!(id));
+                    if let Some(addon) = addon {
+                        args.insert("addon".into(), serde_json::json!(addon));
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&c.call("apps.restore", args).await?)?
+                    );
+                    Ok(true)
+                }
                 Command::Logs { app, limit, follow } => {
                     c.logs(&app, limit, follow).await.map(|_| true)
                 }

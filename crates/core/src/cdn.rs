@@ -198,11 +198,11 @@ fn host_header(url: &reqwest::Url) -> String {
     }
 }
 
-fn encode_key(key: &str) -> String {
+pub(crate) fn encode_key(key: &str) -> String {
     key.split('/').map(uri_encode).collect::<Vec<_>>().join("/")
 }
 
-fn uri_encode(s: &str) -> String {
+pub(crate) fn uri_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {

@@ -16,24 +16,30 @@ Lacho hosts apps. Tools mirror the HTTP API. Start with me_get. A deploy or run 
 call jobs_get with wait_ms until it finishes. App ids are global.
 
 An app is one of these:
-- Rust guest. Cargo.toml and src/main.rs, target wasm32-wasip1. A normal axum program: \
+- Rust guest. Cargo.toml and src/main.rs, target wasm32-wasip3. A normal axum program: \
 tokio::net::TcpListener::bind and axum::serve. Bind does not open a port; the host is the \
 socket. sqlite is a file the program opens. A Postgres or Valkey client uses an ordinary \
 connection; the host and port are not an address. Outbound HTTP is the host's fetch.
 - Static site. index.html and the files beside it are served as they are.
 - Browser frontend. index.html plus package.json. The server installs the lockfile and bundles \
 the page; module scripts in index.html are the entries. That JavaScript runs in the browser. \
-It does not start a Node process.
+It does not start a Node process. The web directory is the path they give. Empty means \
+index.html at the project root. A folder named frontend, web, client, or ui is not chosen for them.
 - Both. A Rust guest and a frontend. lacho.json sets \"spa\": true and \"guest_prefixes\" \
 (for example [\"/api\"]) so those paths hit the guest and other pages serve index.html.
 
 Node.js and any other server runtime do not run. Do not create one. A project that is only a \
 server fails the deploy.
 
-Attach addons on apps_create or with addons_add. kind is sqlite, valkey, or postgres. git is \
-optional and is owner/name, not a URL. Shipping the files is not a tool: the same key runs \
-`lacho deploy <app> <directory>` or POSTs a .tar.gz to /v1/apps/<app>/deploys/upload. \
-deploys_create takes a GitHub repo or a directory already on the server.
+Attach addons on apps_create or with addons_add. kind is sqlite, valkey, or postgres. \
+apps_update sets server and ui, directories inside the project. apps_link_repo sets the \
+GitHub repo (owner/name or a github.com URL), branch, and directory. apps_unlink_repo \
+removes it. apps_get includes snapshot: true when a folder upload is stored.
+
+A deploy with no source fetches the linked repo. source type snapshot builds that stored \
+folder. Shipping a new folder is not a tool: the same key runs `lacho deploy <app> <directory>` \
+or POSTs a .tar.gz to /v1/apps/<app>/deploys/upload. That stores one snapshot, clears a linked \
+repo, and builds. The next snapshot deploy builds it again until a new upload replaces it.
 ";
 
 pub fn tools(ops: &[Op]) -> Vec<Value> {

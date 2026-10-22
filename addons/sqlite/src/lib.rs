@@ -11,6 +11,7 @@
 //!
 //! SQLite methods (decoded from the generic call packet):
 //! - `exec` args: `{ sql: text, params: list }`
+//! - `checkpoint` — fold the WAL into `db.sqlite` so a file copy is complete
 
 use std::slice;
 use std::sync::Mutex;
@@ -162,6 +163,12 @@ fn handle_call(call: &Call) -> Result<Value> {
             let guard = DB.lock().map_err(|_| anyhow!("db lock poisoned"))?;
             let conn = guard.as_ref().ok_or_else(|| anyhow!("not open"))?;
             run_stmt(conn, &sql, &params)
+        }
+        "checkpoint" => {
+            let guard = DB.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+            let conn = guard.as_ref().ok_or_else(|| anyhow!("not open"))?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            Ok(Value::Null)
         }
         other => bail!("unknown sqlite method `{other}`"),
     }

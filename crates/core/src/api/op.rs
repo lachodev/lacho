@@ -263,7 +263,8 @@ impl Caller {
         let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
             return Ok(Caller::Anonymous);
         };
-        let platform = core.config.platform_key.trim();
+        let platform_key = core.platform_key();
+        let platform = platform_key.trim();
         if platform.len() >= 16 && crate::auth::constant_time_eq(token, platform) {
             return Ok(Caller::Platform);
         }

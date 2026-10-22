@@ -26,6 +26,18 @@ root = "."
 rust = true
 sdk = "sdk"
 
+[backup]
+dir = "data/backups"
+# Or an S3-compatible bucket instead of dir:
+# [backup.s3]
+# endpoint = "https://s3.example.com"
+# bucket = "lacho"
+# region = "us-east-1"
+# access_key = "${BACKUP_ACCESS_KEY}"
+# secret_key = "${BACKUP_SECRET_KEY}"
+# prefix = "lacho"
+# path_style = true
+
 [[apps]]
 id = "dashboard"
 name = "Dashboard"

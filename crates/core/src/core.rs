@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
 use lacho_runtime::{AppLimits, Runtime, UsageLimits};
@@ -15,9 +15,10 @@ use crate::db::{self, AppKind};
 use crate::dns::{DnsChecker, HickoryDnsChecker};
 use crate::dns01::{spawn_acme_dns, Dns01Publisher, MemoryDns01Publisher};
 use crate::edge_state::{EdgeState, Route, Site};
-use crate::events::Events;
+use crate::events::{Events, LiveLogs};
 use crate::extensions::Extensions;
 use crate::limits::{self, Scope};
+use crate::plugins::{HookMap, Surface};
 
 /// Org that owns the apps declared in `lacho.toml`.
 pub const SYSTEM_ORG_ID: &str = "system";
@@ -27,15 +28,37 @@ pub const SYSTEM_ORG_ID: &str = "system";
 pub struct Core {
     pub db: SqlitePool,
     pub config: Arc<Config>,
+    /// Operator Bearer. Updated when a platform backup is restored.
+    platform_key: Arc<RwLock<String>>,
     pub runtime: Runtime,
     pub edge: EdgeState,
     pub dns: Arc<dyn DnsChecker>,
     pub certs: Arc<dyn CertIssuer>,
     pub builder: Arc<dyn Builder>,
     pub events: Events,
+    pub live_logs: LiveLogs,
     pub extensions: Extensions,
+    /// Filled when the API router collects plugin registrations.
+    pub surface: Arc<Surface>,
+    /// Operations and HTTP-only entries the plugins registered.
+    pub api_ops: Arc<Vec<crate::api::op::Op>>,
+    pub http_ops: Arc<Vec<Value>>,
+    /// In-process interceptors, keyed by the event name the plugin chose.
+    pub native_hooks: Arc<HookMap>,
+    /// Listen addresses and builder switches. Empty until the binary sets them.
+    pub host: HostInfo,
     /// One build at a time; one open deploy per app is enforced by the schema.
     pub(crate) build_lock: Arc<Mutex<()>>,
+}
+
+/// Host settings safe to show. No keys, tokens, or secret paths.
+#[derive(Clone, Debug, Default)]
+pub struct HostInfo {
+    pub listen_api: Option<String>,
+    pub listen_http: Option<String>,
+    pub listen_https: Option<String>,
+    pub redirect_https: bool,
+    pub rust: bool,
 }
 
 impl Core {
@@ -58,16 +81,24 @@ impl Core {
             Arc::new(edge.clone()),
             dns01,
         )?;
+        let platform_key = Arc::new(RwLock::new(config.platform_key.clone()));
         let core = Core {
             dns: Arc::new(HickoryDnsChecker::new(&config.dns_nameservers)),
             db,
             config: Arc::new(config),
+            platform_key,
             runtime,
             edge,
             certs,
             builder: Arc::new(PrebuiltBuilder),
             events: Events::new(),
+            live_logs: LiveLogs::default(),
             extensions: Extensions::new(),
+            surface: Arc::new(Surface::default()),
+            api_ops: Arc::new(Vec::new()),
+            http_ops: Arc::new(Vec::new()),
+            native_hooks: Arc::new(HookMap::new()),
+            host: HostInfo::default(),
             build_lock: Arc::new(Mutex::new(())),
         };
         let n = db::fail_interrupted_deploys(&core.db).await?;
@@ -97,9 +128,35 @@ impl Core {
         self
     }
 
+    /// Run plugin interceptors for `event`. No listeners allows the call.
+    pub fn intercept(&self, event: &str, left: &str, right: &str) -> Result<(), String> {
+        if let Some(hooks) = self.native_hooks.get(event) {
+            for hook in hooks {
+                hook(left, right)?;
+            }
+        }
+        self.extensions.call(event, left, right)
+    }
+
+    pub fn platform_key(&self) -> String {
+        self.platform_key.read().expect("platform key").clone()
+    }
+
+    pub(crate) fn set_platform_key(&self, key: String) {
+        *self.platform_key.write().expect("platform key") = key;
+    }
+
+    pub fn with_host(mut self, host: HostInfo) -> Self {
+        self.host = host;
+        // The dashboard reaches /v1 through the origin registered earlier.
+        self.attach_api_origin();
+        self
+    }
+
     /// Start TLS issuance and renewal loops.
     pub fn spawn_background(&self) {
         crate::tls::spawn_loops(self.clone());
+        crate::backup::spawn_scheduler(self.clone());
     }
 
     /// Run a blocking runtime call off the async workers.
@@ -116,6 +173,38 @@ impl Core {
 
     pub fn work_dir(&self, org_id: &str, app_id: &str) -> PathBuf {
         self.config.data_dir.join("work").join(org_id).join(app_id)
+    }
+
+    /// The one stored folder upload for an app. A new upload replaces it.
+    pub fn snapshot_dir(&self, org_id: &str, app_id: &str) -> PathBuf {
+        self.work_dir(org_id, app_id).join("snapshot")
+    }
+
+    pub fn has_snapshot(&self, org_id: &str, app_id: &str) -> bool {
+        self.snapshot_dir(org_id, app_id).is_dir()
+    }
+
+    /// Move `src` into the app's snapshot. Caller holds [`Core::build_lock`] so a
+    /// build is not reading the previous tree.
+    pub async fn install_snapshot(
+        &self,
+        org_id: &str,
+        app_id: &str,
+        src: &std::path::Path,
+    ) -> anyhow::Result<PathBuf> {
+        let dest = self.snapshot_dir(org_id, app_id);
+        if dest.exists() {
+            tokio::fs::remove_dir_all(&dest)
+                .await
+                .with_context(|| format!("replace snapshot {}", dest.display()))?;
+        }
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::rename(src, &dest)
+            .await
+            .with_context(|| format!("store snapshot {}", dest.display()))?;
+        Ok(dest)
     }
 
     // ------------------------------------------------------------------
@@ -187,6 +276,8 @@ impl Core {
                 prepared: Some(source.clone()),
                 keep_prepared: true,
                 env: None,
+                server: None,
+                ui: None,
             };
             match db::insert_deploy(&self.db, &deploy_id, &stored.app_id, &label).await? {
                 db::InsertDeploy::AlreadyOpen(open) => {
@@ -231,7 +322,7 @@ impl Core {
     }
 
     /// Bind every app to its org, install env keys, apply policies and limits.
-    async fn reconcile_runtime(&self) -> anyhow::Result<()> {
+    pub(crate) async fn reconcile_runtime(&self) -> anyhow::Result<()> {
         let rows: Vec<(String, String, Option<String>, Option<String>)> =
             sqlx::query_as("SELECT app_id, org_id, limits_json, env_key FROM apps")
                 .fetch_all(&self.db)

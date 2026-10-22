@@ -297,8 +297,35 @@ impl Runtime {
             }
         }
         let load = || -> Result<LoadedGuest> {
-            let module = artifacts::load_module(&self.inner.engine, dir)?;
-            let pre = self.inner.linker.instantiate_pre(&module)?;
+            let wasm_path = artifacts::current_dir(dir).join("guest.wasm");
+            let header = {
+                use std::io::Read;
+                let mut file = std::fs::File::open(&wasm_path)
+                    .with_context(|| format!("read {}", wasm_path.display()))?;
+                let mut buf = [0u8; 8];
+                file.read_exact(&mut buf)
+                    .with_context(|| format!("read {}", wasm_path.display()))?;
+                buf
+            };
+            let code = if crate::component_guest::is_component(&header) {
+                let bytes = std::fs::read(&wasm_path)
+                    .with_context(|| format!("read {}", wasm_path.display()))?;
+                let cwasm = artifacts::current_dir(dir).join("guest.cwasm");
+                let component = match unsafe {
+                    wasmtime::component::Component::deserialize_file(&self.inner.engine, &cwasm)
+                } {
+                    Ok(component) => component,
+                    Err(e) => {
+                        tracing::info!("{}: recompiling guest component ({e:#})", dir.display());
+                        wasmtime::component::Component::from_binary(&self.inner.engine, &bytes)?
+                    }
+                };
+                crate::guest::GuestCode::Command(component)
+            } else {
+                let module = artifacts::load_module(&self.inner.engine, dir)?;
+                let pre = self.inner.linker.instantiate_pre(&module)?;
+                crate::guest::GuestCode::Core(pre)
+            };
             let vfs = if manifest.vfs_chunks {
                 let chunks = artifacts::current_dir(dir).join("vfs-chunks");
                 Some(Arc::new(vfs::load_vfs_store(&chunks).context("load vfs")?))
@@ -308,7 +335,7 @@ impl Runtime {
             Ok(LoadedGuest {
                 deploy_id: manifest.deploy_id.clone(),
                 runtime_id: gm.runtime_id.clone(),
-                pre,
+                code,
                 vfs,
             })
         };
@@ -319,6 +346,55 @@ impl Runtime {
             .expect("guests poisoned")
             .insert(app_id.to_string(), Arc::clone(&loaded));
         Ok(Some(loaded))
+    }
+
+    /// Hold the app so nothing else runs, flush addon files, then run `f`.
+    /// `drop_slot` closes the warm instance first (restore replaces its files).
+    pub fn exclusive<T>(
+        &self,
+        app_id: &str,
+        drop_slot: bool,
+        f: impl FnOnce(&std::path::Path) -> Result<T>,
+    ) -> Result<T> {
+        let gate = self.gate(app_id);
+        let _gate = gate.lock().expect("gate poisoned");
+        let dir = self.app_dir(app_id)?;
+        if drop_slot {
+            self.remove_slot(app_id, None);
+            self.discard_guest_image(app_id);
+        } else if let Some(slot) = self
+            .inner
+            .warm
+            .lock()
+            .expect("warm poisoned")
+            .get(app_id)
+            .cloned()
+        {
+            if slot.in_use.load(Ordering::Acquire) != 0 {
+                anyhow::bail!("{app_id} is serving a request");
+            }
+            slot.warm
+                .lock()
+                .expect("warm slot poisoned")
+                .flush_addons()
+                .with_context(|| format!("flush addons for {app_id}"))?;
+        }
+        f(&dir)
+    }
+
+    /// Drop every warm guest so the next request boots from the current release.
+    pub fn evict_all(&self) {
+        let ids: Vec<String> = self
+            .inner
+            .warm
+            .lock()
+            .expect("warm poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            self.evict(&id);
+        }
     }
 
     /// Drop the warm slot without writing images. A guest image already on

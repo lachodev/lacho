@@ -197,6 +197,12 @@ async fn create(ctx: Ctx, input: CreateOrg) -> Result<Reply, ApiError> {
         }
         (Caller::Anonymous, _) => return Err(ApiError::unauthorized("sign in first")),
     };
+    if let Err(message) =
+        ctx.core
+            .intercept("before_create_org", &name, owner.as_deref().unwrap_or(""))
+    {
+        return Err(ApiError::forbidden(message));
+    }
     let org = db::create_org(db, &name).await?;
     if let Some(user_id) = &owner {
         accounts::add_member(db, &org.id, user_id, Role::Owner).await?;

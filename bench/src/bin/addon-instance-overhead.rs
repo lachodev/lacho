@@ -35,8 +35,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut config = Config::new();
     config.consume_fuel(true);
-    config.memory_init_cow(true);
-    config.static_memory_maximum_size(32 * 1024 * 1024);
+    config.memory_reservation(4 * 1024 * 1024 * 1024);
     config.memory_guard_size(64 * 1024);
     let mut pool = PoolingAllocationConfig::default();
     pool.total_core_instances(instances);

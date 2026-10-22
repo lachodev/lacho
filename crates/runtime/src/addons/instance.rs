@@ -19,9 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
+
+use crate::WasmtimeResult;
 use wasmtime::{Engine, Linker, Memory, Module, Store, TypedFunc};
-use wasmtime_wasi::preview1::{self, WasiP1Ctx};
-use wasmtime_wasi::{DirPerms, FilePerms, WasiCtxBuilder};
+use wasmtime_wasi::p1::{self, WasiP1Ctx};
+use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
 
 use super::pglite::{self, PgliteAbi};
 use crate::memory_budget::AppMemoryBudget;
@@ -96,8 +98,8 @@ impl AddonInstance {
         let mut builder = WasiCtxBuilder::new();
         builder.inherit_stderr();
         builder
-            .preopened_dir(&data_dir, "/data", DirPerms::all(), FilePerms::all())
-            .with_context(|| format!("preopen {} as /data", data_dir.display()))?;
+            .preopened_dir(&data_dir, "/data", FsPerms::ReadWrite)
+            .wt().with_context(|| format!("preopen {} as /data", data_dir.display()))?;
 
         let mut store = Store::new(
             engine,
@@ -111,34 +113,34 @@ impl AddonInstance {
         store.set_epoch_deadline(crate::ADDON_EPOCH_DEADLINE);
 
         let mut linker: Linker<AddonStoreState> = Linker::new(engine);
-        preview1::add_to_linker_sync(&mut linker, |state| &mut state.wasi)
-            .context("link WASI for addon")?;
+        p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi)
+            .wt().context("link WASI for addon")?;
 
         let instance = linker
             .instantiate(&mut store, module)
-            .with_context(|| format!("instantiate addon wasm kind={kind}"))?;
+            .wt().with_context(|| format!("instantiate addon wasm kind={kind}"))?;
 
         let memory = instance
             .get_memory(&mut store, "memory")
             .context("addon missing memory")?;
         let open = instance
             .get_typed_func::<(), i32>(&mut store, "lacho_addon_open")
-            .context("addon missing lacho_addon_open")?;
+            .wt().context("addon missing lacho_addon_open")?;
         let call = instance
             .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, "lacho_addon_call")
-            .context("addon missing lacho_addon_call")?;
+            .wt().context("addon missing lacho_addon_call")?;
         let close = instance
             .get_typed_func::<(), i32>(&mut store, "lacho_addon_close")
-            .context("addon missing lacho_addon_close")?;
+            .wt().context("addon missing lacho_addon_close")?;
         let abandon = instance
             .get_typed_func::<(), i32>(&mut store, "lacho_addon_abandon")
-            .context("addon missing lacho_addon_abandon")?;
+            .wt().context("addon missing lacho_addon_abandon")?;
         let alloc = instance
             .get_typed_func::<(u32,), i32>(&mut store, "lacho_addon_alloc")
-            .context("addon missing lacho_addon_alloc")?;
+            .wt().context("addon missing lacho_addon_alloc")?;
         let free = instance
             .get_typed_func::<(i32, u32), ()>(&mut store, "lacho_addon_free")
-            .context("addon missing lacho_addon_free")?;
+            .wt().context("addon missing lacho_addon_free")?;
 
         Ok(Self {
             kind: kind.to_string(),
@@ -235,7 +237,7 @@ impl AddonInstance {
             AddonAbi::Lacho { abandon, .. } => {
                 let rc = abandon
                     .call(&mut self.store, ())
-                    .context("lacho_addon_abandon trapped")?;
+                    .wt().context("lacho_addon_abandon trapped")?;
                 if rc != 0 {
                     bail!("lacho_addon_abandon returned {rc}");
                 }
@@ -250,7 +252,7 @@ impl AddonInstance {
             AddonAbi::Lacho { open, .. } => {
                 let rc = open
                     .call(&mut self.store, ())
-                    .context("lacho_addon_open trapped")?;
+                    .wt().context("lacho_addon_open trapped")?;
                 if rc != 0 {
                     bail!("lacho_addon_open returned {rc}");
                 }
@@ -271,6 +273,36 @@ impl AddonInstance {
 
     pub fn linear_memory_bytes(&self) -> usize {
         self.memory.data_size(&self.store)
+    }
+
+    /// Push durable bytes to the addon's files and leave the instance warm.
+    /// Valkey writes `dump.rdb`. Postgres runs `CHECKPOINT`. SQLite folds its
+    /// WAL when the module exports `checkpoint`.
+    pub fn flush_files(&mut self) -> Result<()> {
+        if matches!(self.abi, AddonAbi::Pglite(_)) {
+            let AddonAbi::Pglite(abi) = &self.abi else {
+                unreachable!();
+            };
+            return pglite::checkpoint(&mut self.store, abi);
+        }
+        let method = match self.kind.as_str() {
+            "valkey" => "save",
+            "sqlite" => "checkpoint",
+            _ => return Ok(()),
+        };
+        let packet = lacho_addon_protocol::encode_call(&lacho_addon_protocol::Call {
+            method: method.into(),
+            args: lacho_addon_protocol::Value::Null,
+        })?;
+        match self.call_packet_inner(&packet) {
+            Ok(_) => Ok(()),
+            Err(e)
+                if method == "checkpoint" && format!("{e:#}").contains("unknown sqlite method") =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// CHECKPOINT + `pgl_shutdown` so the next instantiate skips crash recovery.
@@ -315,7 +347,7 @@ impl AddonInstance {
 
     pub fn call_packet(&mut self, request: &[u8], fuel_budget: u64) -> (Result<Vec<u8>>, u64) {
         if let Err(error) = self.store.set_fuel(fuel_budget) {
-            return (Err(error), 0);
+            return (Err(anyhow::Error::from(error)), 0);
         }
         let result = self.call_packet_inner(request);
         let remaining = self.store.get_fuel().unwrap_or(0);
@@ -336,7 +368,7 @@ impl AddonInstance {
                 for _ in 0..4 {
                     let in_ptr = alloc
                         .call(&mut *store, (in_len,))
-                        .context("addon alloc in")?;
+                        .wt().context("addon alloc in")?;
                     if in_ptr == 0 {
                         bail!("addon alloc returned null for request");
                     }
@@ -346,7 +378,7 @@ impl AddonInstance {
 
                     let out_ptr = alloc
                         .call(&mut *store, (out_cap,))
-                        .context("addon alloc out")?;
+                        .wt().context("addon alloc out")?;
                     if out_ptr == 0 {
                         let _ = free.call(&mut *store, (in_ptr, in_len));
                         bail!("addon alloc returned null for response");
@@ -357,7 +389,7 @@ impl AddonInstance {
                             &mut *store,
                             (in_ptr, in_len as i32, out_ptr, out_cap as i32),
                         )
-                        .context("lacho_addon_call trapped")?;
+                        .wt().context("lacho_addon_call trapped")?;
 
                     let _ = free.call(&mut *store, (in_ptr, in_len));
 

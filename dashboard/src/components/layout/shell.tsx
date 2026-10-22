@@ -1,6 +1,13 @@
-import { useEffect, useState } from "react";
+import { Loader2 } from "lucide-react";
+import { FormEvent, useEffect, useState } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 import { AppSidebar } from "@/components/layout/app-sidebar";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { request, v1, type Session } from "@/lib/api";
+import { message } from "@/lib/utils";
 import {
   Breadcrumb,
   BreadcrumbItem,
@@ -11,7 +18,6 @@ import {
 } from "@/components/ui/breadcrumb";
 import { Separator } from "@/components/ui/separator";
 import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
-import { v1, type Session } from "@/lib/api";
 
 const LABELS: Record<string, string> = {
   deployments: "Deployments",
@@ -25,12 +31,16 @@ const LABELS: Record<string, string> = {
   new: "New app",
 };
 
-export type ShellContext = { session: Session; orgId: string };
+export type ShellContext = { session: Session; orgId: string; onSession: () => void };
 
 export function Shell({ session, onSession }: { session: Session; onSession: () => void }) {
+  const { pathname } = useLocation();
   const orgs = session.me?.orgs ?? [];
   const org = orgs.find((o) => o.id === session.org_id) ?? orgs[0];
-  const crumbs = useCrumbs();
+  const routeCrumbs = useCrumbs();
+  const noOrg = orgs.length === 0;
+  const showEmpty = noOrg && !pathname.startsWith("/settings");
+  const crumbs = showEmpty ? [{ label: "Organization", to: "" }] : routeCrumbs;
 
   return (
     <SidebarProvider className="h-svh overflow-hidden">
@@ -60,11 +70,55 @@ export function Shell({ session, onSession }: { session: Session; onSession: () 
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
           <div className="mx-auto w-[90%] py-6 md:py-8">
-            <Outlet context={{ session, orgId: org?.id ?? "" } satisfies ShellContext} />
+            {showEmpty ? (
+              <NoOrganization onSession={onSession} />
+            ) : (
+              <Outlet context={{ session, orgId: org?.id ?? "", onSession } satisfies ShellContext} />
+            )}
           </div>
         </div>
       </SidebarInset>
     </SidebarProvider>
+  );
+}
+
+function NoOrganization({ onSession }: { onSession: () => void }) {
+  const [name, setName] = useState("");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+
+  async function create(e: FormEvent) {
+    e.preventDefault();
+    setPending(true);
+    setError("");
+    try {
+      const created = await v1.send<{ id: string }>("POST", "/v1/orgs", { name: name.trim() });
+      await request("/api/org", { method: "POST", body: JSON.stringify({ org: created.id }) });
+      onSession();
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <Card className="mx-auto max-w-md">
+      <CardHeader>
+        <CardTitle>No organization</CardTitle>
+        <CardDescription>Create one to deploy apps. You can add more later.</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form className="space-y-3" onSubmit={create}>
+          <div className="space-y-2">
+            <Label htmlFor="first-org">Name</Label>
+            <Input id="first-org" value={name} onChange={(e) => setName(e.target.value)} required autoFocus />
+          </div>
+          {error && <p className="text-sm text-destructive">{error}</p>}
+          <Button type="submit" disabled={pending || !name.trim()}>{pending && <Loader2 className="size-4 animate-spin" />} Create organization</Button>
+        </form>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -84,6 +138,12 @@ function useCrumbs() {
       .catch(() => setAppName(appId));
   }, [appId]);
 
+  if (parts[0] === "settings") {
+    const section = parts[1] === "plugins" ? "Plugins" : parts[1] === "config" ? "Config" : parts[1] === "backups" ? "Backups" : "";
+    const crumbs = [{ label: "Host", to: section ? "/settings" : "" }];
+    if (section) crumbs.push({ label: section, to: "" });
+    return crumbs;
+  }
   if (parts[0] === "organization") {
     return [
       { label: "Organization", to: "/organization/settings" },

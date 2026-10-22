@@ -18,7 +18,7 @@ pub fn register(waker: &Waker) {
 }
 
 pub fn park() {
-    let rc = unsafe { host::lacho_wait() };
+    let rc = host::lacho_wait();
     let waiting = std::mem::take(&mut *WAITING.lock().expect("wakers"));
     for waker in waiting {
         waker.wake();

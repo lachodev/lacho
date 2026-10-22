@@ -53,6 +53,8 @@ pub struct DeployJob {
     /// Operator-owned source (a system app). Do not delete `prepared`.
     pub keep_prepared: bool,
     pub env: Option<HashMap<String, String>>,
+    pub server: Option<String>,
+    pub ui: Option<String>,
 }
 
 pub struct RunJob {
@@ -68,6 +70,7 @@ pub fn spawn_deploy(core: Core, job: DeployJob) {
         let app_id = job.app_id.clone();
         let db = core.db.clone();
         let events = core.events.clone();
+        let live_logs = core.live_logs.clone();
         let prepared = job.prepared.clone();
         let keep_prepared = job.keep_prepared;
         let joined = tokio::spawn(async move {
@@ -98,6 +101,7 @@ pub fn spawn_deploy(core: Core, job: DeployJob) {
             events.log(JobKind::Deploy, &deploy_id, &app_id, &msg);
             events.status(JobKind::Deploy, &deploy_id, &app_id, "failed");
         }
+        live_logs.clear(&deploy_id);
     });
 }
 
@@ -146,6 +150,20 @@ pub async fn deploy_project(
         .with_context(|| format!("create {}", stage.display()))?;
     let env = core.env_values(&job.app_id).await?;
     let started = std::time::Instant::now();
+    let logs = core.live_logs.clone();
+    let events = core.events.clone();
+    let deploy_id = job.deploy_id.clone();
+    let app_for_log = job.app_id.clone();
+    let on_log = move |line: &str| {
+        logs.append(&deploy_id, line);
+        events.log(
+            crate::events::JobKind::Deploy,
+            &deploy_id,
+            &app_for_log,
+            line,
+        );
+    };
+    on_log("build started");
     let built = core
         .builder
         .build(BuildRequest {
@@ -155,6 +173,9 @@ pub async fn deploy_project(
             project_root,
             stage,
             env: &env,
+            server: job.server.as_deref(),
+            ui: job.ui.as_deref(),
+            on_log: Some(&on_log),
         })
         .await;
     let app_id = job.app_id.clone();
