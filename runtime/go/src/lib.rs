@@ -1,0 +1,661 @@
+//! The Go language runtime.
+//!
+//! A module with `go.mod` compiles to `guest.wasm` (`GOOS=wasip1`). The
+//! build replaces Go's in-process `net` stand-in, so `net.Listen` and
+//! `net.Dial` call the host. The host runs `_start` the same way it runs
+//! any other socket guest.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Context};
+use async_trait::async_trait;
+use lacho_core::builder::{CompileRequest, Language};
+
+const SHIM: &str = include_str!("../shim/net_fake.go");
+const KEEP_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
+
+#[derive(Debug, Clone)]
+pub struct GoConfig {
+    pub go: PathBuf,
+    pub timeout: Duration,
+}
+
+impl Default for GoConfig {
+    fn default() -> Self {
+        Self {
+            go: "go".into(),
+            timeout: Duration::from_secs(600),
+        }
+    }
+}
+
+pub struct GoLanguage {
+    cache: PathBuf,
+    cfg: Option<GoConfig>,
+}
+
+impl GoLanguage {
+    pub fn new(cache: PathBuf, cfg: Option<GoConfig>) -> Self {
+        Self { cache, cfg }
+    }
+}
+
+#[async_trait]
+impl Language for GoLanguage {
+    fn id(&self) -> &'static str {
+        "go"
+    }
+
+    fn claims(&self, dir: &Path) -> bool {
+        dir.join("go.mod").is_file()
+    }
+
+    async fn compile(&self, req: CompileRequest<'_>) -> anyhow::Result<()> {
+        let Some(cfg) = &self.cfg else {
+            bail!(
+                "this server does not build Go guests; deploy a compiled guest.wasm (lacho.json \"guest\")"
+            );
+        };
+        let t = Instant::now();
+        let goroot = goroot(&cfg.go).await?;
+        let shim_dir = self.cache.join("go").join("shim");
+        tokio::fs::create_dir_all(&shim_dir).await?;
+        let shim = shim_dir.join("net_fake.go");
+        if tokio::fs::read_to_string(&shim).await.ok().as_deref() != Some(SHIM) {
+            tokio::fs::write(&shim, SHIM).await?;
+        }
+        let fd_unix = shim_dir.join("fd_unix.go");
+        let fd_wasi = shim_dir.join("fd_wasip1.go");
+        let fs_wasi = shim_dir.join("fs_wasip1.go");
+        write_poll_overlay(&goroot, &fd_unix, &fd_wasi, &fs_wasi)?;
+        let overlay = shim_dir.join("overlay.json");
+        let body = serde_json::json!({
+            "Replace": {
+                goroot.join("src/net/net_fake.go").display().to_string(): shim.display().to_string(),
+                goroot.join("src/internal/poll/fd_unix.go").display().to_string(): fd_unix.display().to_string(),
+                goroot.join("src/internal/poll/fd_wasip1.go").display().to_string(): fd_wasi.display().to_string(),
+                goroot.join("src/syscall/fs_wasip1.go").display().to_string(): fs_wasi.display().to_string(),
+            }
+        });
+        tokio::fs::write(&overlay, serde_json::to_vec_pretty(&body)?).await?;
+
+        let log_path = self
+            .cache
+            .join("go")
+            .join(format!("{}-build.log", req.app_id));
+        if let Some(parent) = log_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let log_file = std::fs::File::create(&log_path)
+            .with_context(|| format!("create {}", log_path.display()))?;
+        let guest = req.stage.join("guest.wasm");
+        let mut cmd = tokio::process::Command::new(&cfg.go);
+        cmd.env_clear();
+        for key in KEEP_ENV {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("GOOS", "wasip1")
+            .env("GOARCH", "wasm")
+            .env("CGO_ENABLED", "0")
+            .env("GOTOOLCHAIN", "local")
+            .env("GOCACHE", self.cache.join("go/build"))
+            .env("GOMODCACHE", self.cache.join("go/mod"))
+            .env("GOFLAGS", "-buildvcs=false")
+            .current_dir(req.dir)
+            .arg("build")
+            .arg("-overlay")
+            .arg(&overlay)
+            .arg("-o")
+            .arg(&guest)
+            .arg(".")
+            .stdout(Stdio::from(log_file.try_clone()?))
+            .stderr(Stdio::from(log_file));
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "start {} (install Go or set [builder] go_bin)",
+                cfg.go.display()
+            )
+        })?;
+        let status = match tokio::time::timeout(cfg.timeout, child.wait()).await {
+            Ok(status) => status.context("wait for go build")?,
+            Err(_) => {
+                let _ = child.kill().await;
+                bail!("go build timed out after {}s", cfg.timeout.as_secs());
+            }
+        };
+        if !status.success() {
+            bail!(
+                "go build failed ({status})\n{}",
+                tail(&log_path).unwrap_or_default()
+            );
+        }
+        let size = tokio::fs::metadata(&guest)
+            .await
+            .with_context(|| format!("go build wrote no {}", guest.display()))?
+            .len();
+        req.log.push_str(&format!(
+            "go: guest.wasm ({} KiB) in {}\n",
+            size / 1024,
+            elapsed(t)
+        ));
+        Ok(())
+    }
+}
+
+fn write_poll_overlay(
+    goroot: &Path,
+    fd_unix: &Path,
+    fd_wasi: &Path,
+    fs_wasi: &Path,
+) -> anyhow::Result<()> {
+    let unix_src = std::fs::read_to_string(goroot.join("src/internal/poll/fd_unix.go"))
+        .with_context(|| format!("read {}", goroot.join("src/internal/poll/fd_unix.go").display()))?;
+    let wasi_src = std::fs::read_to_string(goroot.join("src/internal/poll/fd_wasip1.go"))
+        .with_context(|| {
+            format!(
+                "read {}",
+                goroot.join("src/internal/poll/fd_wasip1.go").display()
+            )
+        })?;
+    let fs_src = std::fs::read_to_string(goroot.join("src/syscall/fs_wasip1.go"))
+        .with_context(|| format!("read {}", goroot.join("src/syscall/fs_wasip1.go").display()))?;
+    let unix = patch_fd_unix(&unix_src)?;
+    let wasi = patch_fd_wasip1(&wasi_src)?;
+    let fs = patch_fs_wasip1(&fs_src)?;
+    if std::fs::read_to_string(fd_unix).ok().as_deref() != Some(unix.as_str()) {
+        std::fs::write(fd_unix, unix).with_context(|| format!("write {}", fd_unix.display()))?;
+    }
+    if std::fs::read_to_string(fd_wasi).ok().as_deref() != Some(wasi.as_str()) {
+        std::fs::write(fd_wasi, wasi).with_context(|| format!("write {}", fd_wasi.display()))?;
+    }
+    if std::fs::read_to_string(fs_wasi).ok().as_deref() != Some(fs.as_str()) {
+        std::fs::write(fs_wasi, fs).with_context(|| format!("write {}", fs_wasi.display()))?;
+    }
+    Ok(())
+}
+
+fn patch_fs_wasip1(src: &str) -> anyhow::Result<String> {
+    let pairs = [
+        (
+            "func Open(path string, openmode int, perm uint32) (int, error) {\n\tif path == \"\" {\n\t\treturn -1, EINVAL\n\t}\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\treturn openat(dirFd, pathPtr, pathLen, openmode, perm)\n}",
+            "func Open(path string, openmode int, perm uint32) (int, error) {\n\tif path == \"\" {\n\t\treturn -1, EINVAL\n\t}\n\tlachoPrepare(path)\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\treturn openat(dirFd, pathPtr, pathLen, openmode, perm)\n}",
+        ),
+        (
+            "func Stat(path string, st *Stat_t) error {\n\tif path == \"\" {\n\t\treturn EINVAL\n\t}\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\terrno := path_filestat_get(dirFd, LOOKUP_SYMLINK_FOLLOW, pathPtr, pathLen, unsafe.Pointer(st))\n\tsetDefaultMode(st)\n\treturn errnoErr(errno)\n}",
+            "func Stat(path string, st *Stat_t) error {\n\treturn lachoStat(path, st)\n}",
+        ),
+        (
+            "func Lstat(path string, st *Stat_t) error {\n\tif path == \"\" {\n\t\treturn EINVAL\n\t}\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\terrno := path_filestat_get(dirFd, 0, pathPtr, pathLen, unsafe.Pointer(st))\n\tsetDefaultMode(st)\n\treturn errnoErr(errno)\n}",
+            "func Lstat(path string, st *Stat_t) error {\n\treturn lachoStat(path, st)\n}",
+        ),
+        (
+            "func Unlink(path string) error {\n\tif path == \"\" {\n\t\treturn EINVAL\n\t}\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\terrno := path_unlink_file(dirFd, pathPtr, pathLen)\n\treturn errnoErr(errno)\n}",
+            "func Unlink(path string) error {\n\t_, err := lachoCall(8, path, nil)\n\treturn err\n}",
+        ),
+        (
+            "func Rmdir(path string) error {\n\tif path == \"\" {\n\t\treturn EINVAL\n\t}\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\terrno := path_remove_directory(dirFd, pathPtr, pathLen)\n\treturn errnoErr(errno)\n}",
+            "func Rmdir(path string) error {\n\t_, err := lachoCall(9, path, nil)\n\treturn err\n}",
+        ),
+        (
+            "func Rename(from, to string) error {\n\tif from == \"\" || to == \"\" {\n\t\treturn EINVAL\n\t}\n\toldDirFd, oldPathPtr, oldPathLen := preparePath(from)\n\tnewDirFd, newPathPtr, newPathLen := preparePath(to)\n\terrno := path_rename(\n\t\toldDirFd,\n\t\toldPathPtr,\n\t\toldPathLen,\n\t\tnewDirFd,\n\t\tnewPathPtr,\n\t\tnewPathLen,\n\t)\n\treturn errnoErr(errno)\n}",
+            "func Rename(from, to string) error {\n\tif from == \"\" || to == \"\" {\n\t\treturn EINVAL\n\t}\n\t_, err := lachoCall(7, from, []byte(to))\n\treturn err\n}",
+        ),
+    ];
+    let mut out = src.to_string();
+    for (from, to) in pairs {
+        if !out.contains(from) {
+            bail!("Go wasip1 fs source has no expected function");
+        }
+        out = out.replacen(from, to, 1);
+    }
+    Ok(format!("{out}\n{SYSCALL_IO}"))
+}
+
+const SYSCALL_IO: &str = r#"
+//go:wasmimport lacho_host file_io
+func lachoFileIO(op int32, path *byte, pathLen int32, off int64, in *byte, inLen int32, readLen int32, nOut *int32) int32
+
+//go:wasmimport lacho_host io_poll
+func lachoIOPoll(id int32, out *byte, outCap int32, nOut *int32) int32
+
+//go:linkname lachoRegister net.lachoRegister
+func lachoRegister(id int32) chan struct{}
+
+func lachoPrepare(path string) {
+	_, _ = lachoCall(5, path, nil)
+}
+
+func lachoStat(path string, st *Stat_t) error {
+	if path == "" {
+		return EINVAL
+	}
+	raw, err := lachoCall(5, path, nil)
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		return nil
+	}
+	if len(raw) < 17 {
+		return EIO
+	}
+	if raw[0] == 2 {
+		st.Filetype = FILETYPE_DIRECTORY
+	} else {
+		st.Filetype = FILETYPE_REGULAR_FILE
+	}
+	st.Size = lachoU64(raw[1:9])
+	st.Mtime = lachoU64(raw[9:17])
+	st.Atime = st.Mtime
+	st.Ctime = st.Mtime
+	st.Nlink = 1
+	setDefaultMode(st)
+	return nil
+}
+
+func lachoU64(b []byte) uint64 {
+	var n uint64
+	for i := 0; i < 8 && i < len(b); i++ {
+		n |= uint64(b[i]) << (8 * i)
+	}
+	return n
+}
+
+func lachoCall(op int32, path string, input []byte) ([]byte, error) {
+	if path == "" {
+		return nil, EINVAL
+	}
+	pb := []byte(path)
+	scratch := byte(0)
+	in := &scratch
+	inLen := int32(0)
+	if len(input) > 0 {
+		in = &input[0]
+		inLen = int32(len(input))
+	}
+	var n int32
+	rc := lachoFileIO(op, &pb[0], int32(len(pb)), 0, in, inLen, 0, &n)
+	if rc < 0 {
+		return nil, ENOENT
+	}
+	id := n
+	buf := make([]byte, 256)
+	for {
+		ch := lachoRegister(id)
+		var got int32
+		rc = lachoIOPoll(id, &buf[0], int32(len(buf)), &got)
+		if rc == 3 {
+			<-ch
+			continue
+		}
+		if rc == 2 {
+			if got <= 0 || got > 16*1024*1024 {
+				return nil, EIO
+			}
+			buf = make([]byte, got)
+			continue
+		}
+		if rc != 0 {
+			return nil, ENOENT
+		}
+		return append([]byte(nil), buf[:got]...), nil
+	}
+}
+"#;
+
+fn patch_fd_unix(src: &str) -> anyhow::Result<String> {
+    let pairs = [
+        (
+            "n, err := ignoringEINTRIO(syscall.Read, fd.Sysfd, p)",
+            "n, err := lachoRead(fd, p)",
+        ),
+        (
+            "n, err := ignoringEINTRIO(syscall.Write, fd.Sysfd, p[nn:max])",
+            "n, err := lachoWrite(fd, p[nn:max])",
+        ),
+        (
+            "return ignoringEINTRIO(syscall.Write, fd.Sysfd, p)",
+            "return lachoWrite(fd, p)",
+        ),
+        (
+            "n, err = syscall.Pread(fd.Sysfd, p, off)",
+            "n, err = lachoPread(fd, p, off)",
+        ),
+        (
+            "n, err := syscall.Pwrite(fd.Sysfd, p[nn:max], off+int64(nn))",
+            "n, err := lachoPwrite(fd, p[nn:max], off+int64(nn))",
+        ),
+        (
+            "\t\treturn syscall.Fstat(fd.Sysfd, s)",
+            "\t\tif fd.isFile && fd.Path != \"\" {\n\t\t\treturn lachoFstat(fd, s)\n\t\t}\n\t\treturn syscall.Fstat(fd.Sysfd, s)",
+        ),
+    ];
+    let mut out = src.to_string();
+    for (from, to) in pairs {
+        if !out.contains(from) {
+            bail!("Go poll source has no `{from}`");
+        }
+        out = out.replacen(from, to, 1);
+    }
+    Ok(out)
+}
+
+fn patch_fd_wasip1(src: &str) -> anyhow::Result<String> {
+    let from = "import (\n\t\"internal/byteorder\"\n\t\"sync/atomic\"\n\t\"syscall\"\n\t\"unsafe\"\n)";
+    if !src.contains(from) {
+        bail!("Go wasip1 poll source has an unexpected import block");
+    }
+    let patched = src.replacen(
+        from,
+        "import (\n\t\"internal/byteorder\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"syscall\"\n\t\"unsafe\"\n)",
+        1,
+    );
+    let dir_from = "func (fd *FD) ReadDirent(buf []byte) (int, error) {\n\tn, err := fd.ReadDir(buf, fd.Dircookie)";
+    let dir_to = "func (fd *FD) ReadDirent(buf []byte) (int, error) {\n\tif fd.Path != \"\" {\n\t\treturn lachoReadDirent(fd, buf)\n\t}\n\tn, err := fd.ReadDir(buf, fd.Dircookie)";
+    if !patched.contains(dir_from) {
+        bail!("Go wasip1 poll source has no ReadDirent");
+    }
+    let patched = patched.replacen(dir_from, dir_to, 1);
+    Ok(format!("{patched}\n{POLL_IO}"))
+}
+
+const POLL_IO: &str = r#"
+//go:wasmimport lacho_host file_io
+func lachoFileIO(op int32, path *byte, pathLen int32, off int64, in *byte, inLen int32, readLen int32, nOut *int32) int32
+
+//go:wasmimport lacho_host io_poll
+func lachoIOPoll(id int32, out *byte, outCap int32, nOut *int32) int32
+
+//go:linkname lachoRegister net.lachoRegister
+func lachoRegister(id int32) chan struct{}
+
+var lachoFileOff sync.Map
+
+func lachoRead(fd *FD, p []byte) (int, error) {
+	if !fd.isFile || fd.Path == "" || len(p) == 0 {
+		return ignoringEINTRIO(syscall.Read, fd.Sysfd, p)
+	}
+	return lachoFile(fd, 1, p, lachoOffset(fd), false)
+}
+
+func lachoWrite(fd *FD, p []byte) (int, error) {
+	if !fd.isFile || fd.Path == "" || len(p) == 0 {
+		return ignoringEINTRIO(syscall.Write, fd.Sysfd, p)
+	}
+	n, err := lachoFile(fd, 2, p, lachoOffset(fd), true)
+	return n, err
+}
+
+func lachoPread(fd *FD, p []byte, off int64) (int, error) {
+	if !fd.isFile || fd.Path == "" || len(p) == 0 {
+		return syscall.Pread(fd.Sysfd, p, off)
+	}
+	return lachoFile(fd, 3, p, off, false)
+}
+
+func lachoPwrite(fd *FD, p []byte, off int64) (int, error) {
+	if !fd.isFile || fd.Path == "" || len(p) == 0 {
+		return syscall.Pwrite(fd.Sysfd, p, off)
+	}
+	return lachoFile(fd, 4, p, off, true)
+}
+
+func lachoOffset(fd *FD) int64 {
+	off, _ := lachoFileOff.Load(fd.Sysfd)
+	n, _ := off.(int64)
+	return n
+}
+
+func lachoFile(fd *FD, op int32, p []byte, off int64, write bool) (int, error) {
+	path := []byte(fd.Path)
+	scratch := byte(0)
+	in := &scratch
+	inLen := int32(0)
+	readLen := int32(len(p))
+	if write {
+		in = &p[0]
+		inLen = int32(len(p))
+		readLen = 0
+	}
+	var n int32
+	rc := lachoFileIO(op, &path[0], int32(len(path)), off, in, inLen, readLen, &n)
+	if rc < 0 {
+		return 0, syscall.EIO
+	}
+	id := n
+	buf := make([]byte, len(p))
+	for {
+		ch := lachoRegister(id)
+		var got int32
+		rc = lachoIOPoll(id, &buf[0], int32(len(buf)), &got)
+		if rc == 3 {
+			<-ch
+			continue
+		}
+		if rc == 2 {
+			if got <= 0 || got > 16*1024*1024 {
+				return 0, syscall.EIO
+			}
+			buf = make([]byte, got)
+			continue
+		}
+		if rc != 0 {
+			return 0, syscall.EIO
+		}
+		if write {
+			lachoFileOff.Store(fd.Sysfd, off+int64(len(p)))
+			return len(p), nil
+		}
+		if got > int32(len(p)) {
+			got = int32(len(p))
+		}
+		copy(p, buf[:got])
+		lachoFileOff.Store(fd.Sysfd, off+int64(got))
+		return int(got), nil
+	}
+}
+
+func lachoFstat(fd *FD, st *syscall.Stat_t) error {
+	raw, err := lachoBytes(fd.Path, 5, nil)
+	if err != nil {
+		return err
+	}
+	return lachoFillStat(raw, st)
+}
+
+func lachoFillStat(raw []byte, st *syscall.Stat_t) error {
+	if len(raw) < 17 {
+		return syscall.EIO
+	}
+	if raw[0] == 2 {
+		st.Filetype = syscall.FILETYPE_DIRECTORY
+	} else {
+		st.Filetype = syscall.FILETYPE_REGULAR_FILE
+	}
+	st.Size = lachoU64(raw[1:9])
+	st.Mtime = lachoU64(raw[9:17])
+	st.Atime = st.Mtime
+	st.Ctime = st.Mtime
+	st.Nlink = 1
+	if st.Filetype == syscall.FILETYPE_DIRECTORY {
+		st.Mode = 0o700
+	} else {
+		st.Mode = 0o600
+	}
+	return nil
+}
+
+func lachoU64(b []byte) uint64 {
+	var n uint64
+	for i := 0; i < 8 && i < len(b); i++ {
+		n |= uint64(b[i]) << (8 * i)
+	}
+	return n
+}
+
+type lachoEnt struct {
+	name string
+	kind byte
+}
+
+var lachoDirs sync.Map
+
+func lachoReadDirent(fd *FD, buf []byte) (int, error) {
+	var ents []lachoEnt
+	if fd.Dircookie == 0 {
+		raw, err := lachoBytes(fd.Path, 6, nil)
+		if err != nil {
+			return 0, err
+		}
+		ents = lachoParseList(raw)
+		lachoDirs.Store(fd.Sysfd, ents)
+	} else if v, ok := lachoDirs.Load(fd.Sysfd); ok {
+		ents = v.([]lachoEnt)
+	}
+	i := int(fd.Dircookie)
+	if i < 0 || i >= len(ents) {
+		return 0, nil
+	}
+	n := 0
+	for i < len(ents) {
+		rec := lachoDirent(ents[i], uint64(i+1))
+		if n+len(rec) > len(buf) {
+			if n == 0 {
+				return 0, syscall.EINVAL
+			}
+			break
+		}
+		copy(buf[n:], rec)
+		n += len(rec)
+		i++
+	}
+	fd.Dircookie = syscall.Dircookie(i)
+	return n, nil
+}
+
+func lachoParseList(raw []byte) []lachoEnt {
+	var out []lachoEnt
+	i := 0
+	for i+3 <= len(raw) {
+		n := int(raw[i]) | int(raw[i+1])<<8
+		i += 2
+		if n < 0 || i+n+1 > len(raw) {
+			break
+		}
+		out = append(out, lachoEnt{name: string(raw[i : i+n]), kind: raw[i+n]})
+		i += n + 1
+	}
+	return out
+}
+
+func lachoDirent(ent lachoEnt, next uint64) []byte {
+	nb := []byte(ent.name)
+	rec := make([]byte, 24+len(nb))
+	for i := 0; i < 8; i++ {
+		rec[i] = byte(next >> (8 * i))
+	}
+	rec[8] = 1
+	n := uint32(len(nb))
+	rec[16] = byte(n)
+	rec[17] = byte(n >> 8)
+	rec[18] = byte(n >> 16)
+	rec[19] = byte(n >> 24)
+	rec[20] = byte(syscall.FILETYPE_REGULAR_FILE)
+	if ent.kind == 2 {
+		rec[20] = byte(syscall.FILETYPE_DIRECTORY)
+	}
+	copy(rec[24:], nb)
+	return rec
+}
+
+func lachoBytes(path string, op int32, input []byte) ([]byte, error) {
+	if path == "" {
+		return nil, syscall.EINVAL
+	}
+	pb := []byte(path)
+	scratch := byte(0)
+	in := &scratch
+	inLen := int32(0)
+	if len(input) > 0 {
+		in = &input[0]
+		inLen = int32(len(input))
+	}
+	var n int32
+	rc := lachoFileIO(op, &pb[0], int32(len(pb)), 0, in, inLen, 0, &n)
+	if rc < 0 {
+		return nil, syscall.ENOENT
+	}
+	id := n
+	buf := make([]byte, 256)
+	for {
+		ch := lachoRegister(id)
+		var got int32
+		rc = lachoIOPoll(id, &buf[0], int32(len(buf)), &got)
+		if rc == 3 {
+			<-ch
+			continue
+		}
+		if rc == 2 {
+			if got <= 0 || got > 16*1024*1024 {
+				return nil, syscall.EIO
+			}
+			buf = make([]byte, got)
+			continue
+		}
+		if rc != 0 {
+			return nil, syscall.ENOENT
+		}
+		return append([]byte(nil), buf[:got]...), nil
+	}
+}
+"#;
+
+async fn goroot(go: &Path) -> anyhow::Result<PathBuf> {
+    let mut cmd = tokio::process::Command::new(go);
+    cmd.env_clear();
+    for key in KEEP_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.args(["env", "GOROOT"]);
+    let out = cmd
+        .output()
+        .await
+        .with_context(|| format!("run {} env GOROOT", go.display()))?;
+    if !out.status.success() {
+        bail!(
+            "{} env GOROOT failed ({})\n{}",
+            go.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let path = String::from_utf8(out.stdout).context("GOROOT is not utf-8")?;
+    let path = PathBuf::from(path.trim());
+    if !path.join("src/net/net_fake.go").is_file() {
+        bail!("GOROOT {} has no src/net/net_fake.go", path.display());
+    }
+    Ok(path)
+}
+
+fn tail(path: &Path) -> anyhow::Result<String> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let start = bytes.len().saturating_sub(4 << 10);
+    Ok(String::from_utf8_lossy(&bytes[start..]).into_owned())
+}
+
+fn elapsed(t: Instant) -> String {
+    let ms = t.elapsed().as_millis();
+    if ms >= 1000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}

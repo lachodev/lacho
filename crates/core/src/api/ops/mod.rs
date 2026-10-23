@@ -192,7 +192,13 @@ async fn status(ctx: Ctx, _: NoInput) -> Result<Reply, ApiError> {
             "https": host.listen_https,
             "redirect_https": host.redirect_https,
         },
-        "builder": { "rust": host.rust },
+        "builder": {
+            "rust": host.rust,
+            "runtimes": [
+                { "id": "rust", "enabled": host.rust },
+                { "id": "go", "enabled": host.go },
+            ],
+        },
         "github_app": {
             "configured": c.github_app.is_configured(),
             "slug": (!c.github_app.slug.is_empty()).then_some(&c.github_app.slug),

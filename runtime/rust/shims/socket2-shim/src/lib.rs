@@ -186,7 +186,10 @@ struct State {
     outgoing: Vec<u8>,
     incoming: Vec<u8>,
     read_at: usize,
-    started: bool,
+    /// Bytes of `outgoing` already handed to the host.
+    sent: usize,
+    /// Length of the message currently in flight. Zero when idle.
+    round: usize,
     listening: bool,
     nonblocking: bool,
     local: SocketAddr,
@@ -217,7 +220,8 @@ impl Socket {
                 outgoing: Vec::new(),
                 incoming: Vec::new(),
                 read_at: 0,
-                started: false,
+                sent: 0,
+                round: 0,
                 listening: false,
                 nonblocking: false,
                 local: SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -262,9 +266,10 @@ impl Socket {
             State {
                 outgoing: Vec::new(),
                 incoming: accepted.bytes,
-                    read_at: 0,
-                    started: true,
-                    listening: false,
+                read_at: 0,
+                sent: 0,
+                round: 0,
+                listening: false,
                 nonblocking: true,
                 local: SocketAddr::from(([0, 0, 0, 0], 0)),
                 peer: SocketAddr::from(([127, 0, 0, 1], 1)),
@@ -377,8 +382,10 @@ impl Socket {
             state.peer = peer;
         }
         state.outgoing.extend_from_slice(buf);
-        let ready = outbound_ready(&state.outgoing);
-        if ready && !state.started {
+        let pending = state.round > 0
+            || (state.outgoing.len() > state.sent
+                && outbound_ready(&state.outgoing[state.sent..]));
+        if pending {
             exchange(self.id, state)?;
         }
         Ok(buf.len())
@@ -387,7 +394,9 @@ impl Socket {
     fn read_in(&self, buf: &mut [MaybeUninit<u8>]) -> io::Result<(usize, SockAddr)> {
         let mut map = socket_map().lock().unwrap_or_else(|e| e.into_inner());
         let state = map.get_mut(&self.id).ok_or_else(missing)?;
-        if !state.started && outbound_ready(&state.outgoing) {
+        if state.round > 0
+            || (state.outgoing.len() > state.sent && outbound_ready(&state.outgoing[state.sent..]))
+        {
             exchange(self.id, state)?;
         }
         if state.read_at >= state.incoming.len() {
@@ -406,7 +415,14 @@ impl Socket {
 }
 
 fn exchange(id: u32, state: &mut State) -> io::Result<()> {
-    let class = match classify(&state.outgoing) {
+    if state.round == 0 {
+        if state.outgoing.len() <= state.sent || !outbound_ready(&state.outgoing[state.sent..]) {
+            return Ok(());
+        }
+        state.round = state.outgoing.len() - state.sent;
+    }
+    let payload = state.outgoing[state.sent..state.sent + state.round].to_vec();
+    let class = match classify(&payload) {
         Class::Postgres => CLASS_POSTGRES,
         Class::Valkey => CLASS_VALKEY,
         Class::Http => CLASS_HTTP,
@@ -415,11 +431,28 @@ fn exchange(id: u32, state: &mut State) -> io::Result<()> {
             return Err(io::Error::new(ErrorKind::InvalidData, "unrecognized connection"));
         }
     };
-    state.incoming = lacho_platform_host::exchange(id as i32, class, &state.outgoing)
-        .map_err(|_| io::Error::other("connection failed"))?;
-    state.read_at = 0;
-    state.started = true;
-    Ok(())
+    loop {
+        match lacho_platform_host::exchange(id as i32, class, &payload)
+            .map_err(|_| io::Error::other("connection failed"))?
+        {
+            lacho_platform_host::Exchange::Pending => {
+                if lacho_platform_host::wait_dial(id as i32) != 0 {
+                    return Err(io::Error::other("connection failed"));
+                }
+            }
+            lacho_platform_host::Exchange::Ready(bytes) => {
+                if state.read_at >= state.incoming.len() {
+                    state.incoming = bytes;
+                    state.read_at = 0;
+                } else {
+                    state.incoming.extend_from_slice(&bytes);
+                }
+                state.sent += state.round;
+                state.round = 0;
+                return Ok(());
+            }
+        }
+    }
 }
 
 fn outbound_ready(bytes: &[u8]) -> bool {

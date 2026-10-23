@@ -23,6 +23,10 @@ pub async fn serve(mut s: Settings) -> Result<()> {
     if let Some(rust) = s.builder.rust.clone() {
         builder = builder.with_rust(rust);
     }
+    builder = builder.language(std::sync::Arc::new(lacho_go::GoLanguage::new(
+        s.builder.cache.clone(),
+        s.builder.go.clone(),
+    )));
     let extensions = lacho_core::Extensions::load(&s.extensions)?;
     let core = Core::open(s.core, runtime)
         .await?
@@ -34,6 +38,7 @@ pub async fn serve(mut s: Settings) -> Result<()> {
             listen_https: s.listen.https.map(|addr| addr.to_string()),
             redirect_https: s.listen.redirect_https,
             rust: s.builder.rust.is_some(),
+            go: s.builder.go.is_some(),
         });
     core.deploy_system_apps().await?;
     core.spawn_background();

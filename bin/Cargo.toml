@@ -19,6 +19,7 @@ flate2 = "1"
 futures-util.workspace = true
 hex.workspace = true
 lacho-builder.workspace = true
+lacho-go.workspace = true
 lacho-config.workspace = true
 lacho-core.workspace = true
 lacho-edge.workspace = true

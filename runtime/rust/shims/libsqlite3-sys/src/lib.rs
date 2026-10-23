@@ -1266,7 +1266,20 @@ fn first_word(sql: &str) -> String {
 }
 
 fn host_exec(sql: &[u8], params: &[u8]) -> Result<Vec<u8>, String> {
-    lacho_platform_host::sqlite_exec(sql, params).map_err(|_| "sqlite call failed".into())
+    let id = match lacho_platform_host::sqlite_exec(sql, params).map_err(|_| "sqlite call failed")? {
+        lacho_platform_host::HostBytes::Ready(bytes) => return Ok(bytes),
+        lacho_platform_host::HostBytes::Pending(id) => id,
+    };
+    loop {
+        match lacho_platform_host::io_poll(id).map_err(|_| "sqlite call failed")? {
+            lacho_platform_host::HostBytes::Ready(bytes) => return Ok(bytes),
+            lacho_platform_host::HostBytes::Pending(_) => unsafe { lacho_drive() },
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn lacho_drive();
 }
 
 fn encode_params(params: &[Cell]) -> Vec<u8> {

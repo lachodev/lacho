@@ -28,9 +28,40 @@ struct Queued {
 struct HubInner {
     queue: VecDeque<Queued>,
     inflight: HashMap<u32, SyncSender<Result<Vec<u8>, String>>>,
-    dial: HashMap<u32, Vec<u8>>,
+    dial: HashMap<u32, Outbound>,
+    jobs: HashMap<u32, Job>,
+    /// An exchange finished. `wait` returns so the guest can pick it up.
+    io_ready: bool,
     next_id: u32,
     closed: bool,
+}
+
+enum Job {
+    Running,
+    Done(Vec<u8>),
+    Failed,
+}
+
+enum Outbound {
+    Open,
+    Running(Vec<u8>),
+    Done { request: Vec<u8>, reply: Vec<u8> },
+    Failed,
+}
+
+/// Result of a non-blocking exchange. The work runs on a host thread.
+pub(crate) enum IoReply {
+    Ready(Vec<u8>),
+    Pending,
+    Failed,
+}
+
+/// Milliseconds a WASI directory read spends on the blocking pool.
+#[no_mangle]
+pub static LACHO_WASI_BLOCK_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn clear_wasi_block() {
+    LACHO_WASI_BLOCK_MS.store(0, Ordering::Relaxed);
 }
 
 /// Shared by the guest thread, which blocks inside a host import, and the
@@ -40,49 +71,162 @@ pub(crate) struct SockHub {
     cv: Condvar,
     memory: AtomicU64,
     ops: Option<Arc<OpEnv>>,
-    /// Last sqlite reply that did not fit in the guest buffer. The retry
-    /// reads it instead of running the statement again.
-    sqlite_hold: Mutex<Option<(Vec<u8>, Vec<u8>, Vec<u8>)>>,
+    files: std::path::PathBuf,
+    delay_ms: AtomicU64,
 }
 
 impl SockHub {
-    pub(crate) fn new(ops: Option<Arc<OpEnv>>) -> Arc<Self> {
+    pub(crate) fn new(ops: Option<Arc<OpEnv>>, files: std::path::PathBuf) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(HubInner {
                 queue: VecDeque::new(),
                 inflight: HashMap::new(),
                 dial: HashMap::new(),
+                jobs: HashMap::new(),
+                io_ready: false,
                 next_id: 0,
                 closed: false,
             }),
             cv: Condvar::new(),
             memory: AtomicU64::new(0),
             ops,
-            sqlite_hold: Mutex::new(None),
+            files,
+            delay_ms: AtomicU64::new(0),
         })
     }
 
-    /// Run one sqlite `exec` and return the reply frame the shim understands.
-    pub(crate) fn sqlite_exec(&self, sql: &[u8], params: &[u8]) -> Result<Vec<u8>> {
-        if let Some((held_sql, held_params, reply)) = self
-            .sqlite_hold
-            .lock()
-            .expect("sqlite hold poisoned")
-            .take()
-        {
-            if held_sql == sql && held_params == params {
-                return Ok(reply);
-            }
-        }
-        let ops = self
-            .ops
-            .as_ref()
-            .ok_or_else(|| anyhow!("this guest has no host calls"))?;
-        crate::sqlite_door::exec(ops, sql, params)
+    pub(crate) fn set_delay(&self, delay: Duration) {
+        let ms = delay.as_millis() as u64;
+        self.delay_ms.store(ms, Ordering::Relaxed);
+        LACHO_WASI_BLOCK_MS.store(ms, Ordering::Relaxed);
     }
 
-    pub(crate) fn hold_sqlite(&self, sql: Vec<u8>, params: Vec<u8>, reply: Vec<u8>) {
-        *self.sqlite_hold.lock().expect("sqlite hold poisoned") = Some((sql, params, reply));
+    fn delay(&self) -> Duration {
+        Duration::from_millis(self.delay_ms.load(Ordering::Relaxed))
+    }
+
+    /// Starts the query on `lacho-io` and returns a job id. The guest polls it.
+    pub(crate) fn sqlite_start(self: &Arc<Self>, sql: &[u8], params: &[u8]) -> Result<u32, ()> {
+        let ops = self.ops.clone();
+        let sql = sql.to_vec();
+        let params = params.to_vec();
+        let delay = self.delay();
+        self.start_job(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let Some(ops) = ops else {
+                return Ok(error_frame("sqlite is not attached"));
+            };
+            match crate::sqlite_door::exec(&ops, &sql, &params) {
+                Ok(frame) => Ok(frame),
+                Err(err) => Ok(error_frame(&err.to_string())),
+            }
+        })
+    }
+
+    /// Starts a file operation on `lacho-io`.
+    /// `op` is 1 read, 2 write, 3 pread, 4 pwrite, 5 stat, 6 list, 7 rename, 8 remove, 9 rmdir.
+    pub(crate) fn file_start(
+        self: &Arc<Self>,
+        op: i32,
+        path: &[u8],
+        offset: i64,
+        input: &[u8],
+        read_len: usize,
+    ) -> Result<u32, ()> {
+        let allow_root = matches!(op, 5 | 6);
+        let dest = guest_file(&self.files, path, allow_root).map_err(|_| ())?;
+        let other = if op == 7 {
+            Some(guest_file(&self.files, input, false).map_err(|_| ())?)
+        } else {
+            None
+        };
+        let input = if op == 7 { Vec::new() } else { input.to_vec() };
+        let read_len = read_len.min(8 * 1024 * 1024);
+        let delay = self.delay();
+        self.start_job(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            file_work(op, &dest, other.as_deref(), offset, &input, read_len)
+        })
+    }
+
+    /// A sleep that finishes on `lacho-io` and wakes the guest through the job queue.
+    pub(crate) fn timer_start(self: &Arc<Self>, ms: u64) -> Result<u32, ()> {
+        let ms = ms.min(24 * 60 * 60 * 1000);
+        self.start_job(move || {
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    fn start_job(
+        self: &Arc<Self>,
+        work: impl FnOnce() -> Result<Vec<u8>, anyhow::Error> + Send + 'static,
+    ) -> Result<u32, ()> {
+        let id = {
+            let mut g = self.inner.lock().expect("socket hub poisoned");
+            if g.closed {
+                return Err(());
+            }
+            g.next_id = g.next_id.wrapping_add(1).max(1);
+            let id = g.next_id;
+            g.jobs.insert(id, Job::Running);
+            id
+        };
+        let hub = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name("lacho-io".into())
+            .spawn(move || hub.finish_job(id, work()))
+            .is_err()
+        {
+            self.finish_job(id, Err(anyhow!("io thread failed")));
+            return Err(());
+        }
+        Ok(id)
+    }
+
+    fn finish_job(&self, id: u32, result: Result<Vec<u8>, anyhow::Error>) {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        if !matches!(g.jobs.get(&id), Some(Job::Running)) {
+            return;
+        }
+        g.jobs.insert(
+            id,
+            match result {
+                Ok(bytes) => Job::Done(bytes),
+                Err(_) => Job::Failed,
+            },
+        );
+        g.io_ready = true;
+        drop(g);
+        self.cv.notify_all();
+    }
+
+    /// `cap` is the guest buffer. A finished job that does not fit stays queued.
+    pub(crate) fn poll_job(&self, id: u32, cap: Option<usize>) -> PollJob {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        match g.jobs.get(&id) {
+            Some(Job::Running) => PollJob::Pending,
+            Some(Job::Failed) => {
+                g.jobs.remove(&id);
+                PollJob::Failed
+            }
+            Some(Job::Done(bytes)) => {
+                if cap.is_some_and(|limit| bytes.len() > limit) {
+                    PollJob::Need(bytes.len())
+                } else {
+                    let bytes = bytes.clone();
+                    g.jobs.remove(&id);
+                    PollJob::Ready(bytes)
+                }
+            }
+            None => PollJob::Failed,
+        }
     }
 
     pub(crate) fn memory_bytes(&self) -> u64 {
@@ -91,7 +235,9 @@ impl SockHub {
 
     pub(crate) fn busy(&self) -> bool {
         let g = self.inner.lock().expect("socket hub poisoned");
-        !g.queue.is_empty() || !g.inflight.is_empty()
+        !g.queue.is_empty()
+            || !g.inflight.is_empty()
+            || g.jobs.values().any(|job| matches!(job, Job::Running))
     }
 
     pub(crate) fn set_memory(&self, bytes: u64) {
@@ -112,12 +258,21 @@ impl SockHub {
         Ok(rx)
     }
 
+    /// A WASI stream finished on the blocking pool. `wait` returns so the guest
+    /// can poll it and run whatever else is ready.
+    pub(crate) fn poke(&self) {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        g.io_ready = true;
+        self.cv.notify_all();
+    }
+
     /// Block until a request is queued or the app stops. `true` when there is work.
     pub(crate) fn wait(&self) -> bool {
         let mut g = self.inner.lock().expect("socket hub poisoned");
-        while g.queue.is_empty() && !g.closed {
+        while g.queue.is_empty() && !g.closed && !g.io_ready {
             g = self.cv.wait(g).expect("socket hub poisoned");
         }
+        g.io_ready = false;
         !g.closed
     }
 
@@ -160,34 +315,93 @@ impl SockHub {
         }
         g.next_id = g.next_id.wrapping_add(1).max(1);
         let id = g.next_id;
-        g.dial.insert(id, Vec::new());
+        g.dial.insert(id, Outbound::Open);
         Ok(id)
     }
 
-    /// Run a classified outbound write once and remember the bytes for a short buffer.
-    pub(crate) fn exchange(&self, id: u32, class: i32, request: &[u8]) -> Result<Vec<u8>> {
+    /// Start the addon or fetch on a host thread and return.
+    /// A later call with the same bytes collects the reply.
+    pub(crate) fn exchange(self: &Arc<Self>, id: u32, class: i32, request: &[u8]) -> IoReply {
         {
-            let g = self.inner.lock().expect("socket hub poisoned");
+            let mut g = self.inner.lock().expect("socket hub poisoned");
             if g.closed {
-                bail!("app stopped");
+                return IoReply::Failed;
             }
-            if let Some(cached) = g.dial.get(&id) {
-                if !cached.is_empty() {
-                    return Ok(cached.clone());
+            match g.dial.get(&id) {
+                // The guest polls by repeating the same bytes. Delivering the
+                // reply consumes it, so the next message on this dial — even
+                // the same bytes — runs again.
+                Some(Outbound::Done {
+                    request: prev,
+                    reply,
+                }) if prev.as_slice() == request => {
+                    let reply = reply.clone();
+                    g.dial.insert(id, Outbound::Open);
+                    return IoReply::Ready(reply);
                 }
+                Some(Outbound::Running(prev)) if prev.as_slice() == request => {
+                    return IoReply::Pending;
+                }
+                Some(Outbound::Running(_)) => return IoReply::Pending,
+                Some(Outbound::Failed) => return IoReply::Failed,
+                _ => {}
+            }
+            g.dial.insert(id, Outbound::Running(request.to_vec()));
+        }
+        let hub = Arc::clone(self);
+        let owned = request.to_vec();
+        let spawned = std::thread::Builder::new()
+            .name("lacho-io".into())
+            .spawn(move || hub.finish_exchange(id, class, owned));
+        if spawned.is_err() {
+            self.store_exchange(id, request.to_vec(), Err(anyhow!("io thread failed")));
+            return IoReply::Failed;
+        }
+        IoReply::Pending
+    }
+
+    /// Block until `id`'s exchange has finished. `false` when the app has stopped.
+    pub(crate) fn wait_dial(&self, id: u32) -> bool {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        loop {
+            if g.closed {
+                return false;
+            }
+            match g.dial.get(&id) {
+                Some(Outbound::Running(_)) => g = self.cv.wait(g).expect("socket hub poisoned"),
+                _ => return true,
             }
         }
-        let ops = self
-            .ops
-            .as_ref()
-            .ok_or_else(|| anyhow!("this guest has no host calls"))?;
-        let bytes = dispatch(ops, class, request)?;
-        self.inner
-            .lock()
-            .expect("socket hub poisoned")
-            .dial
-            .insert(id, bytes.clone());
-        Ok(bytes)
+    }
+
+    fn finish_exchange(self: Arc<Self>, id: u32, class: i32, request: Vec<u8>) {
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match self.ops.as_ref() {
+                Some(ops) => dispatch(ops, class, &request),
+                None => Err(anyhow!("this guest has no host calls")),
+            }
+        })) {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("exchange panicked")),
+        };
+        self.store_exchange(id, request, result);
+    }
+
+    fn store_exchange(&self, id: u32, request: Vec<u8>, result: Result<Vec<u8>>) {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        if !matches!(g.dial.get(&id), Some(Outbound::Running(_))) {
+            return;
+        }
+        g.dial.insert(
+            id,
+            match result {
+                Ok(reply) => Outbound::Done { request, reply },
+                Err(_) => Outbound::Failed,
+            },
+        );
+        g.io_ready = true;
+        drop(g);
+        self.cv.notify_all();
     }
 
     pub(crate) fn shutdown(&self) {
@@ -203,6 +417,7 @@ impl SockHub {
             let _ = done.send(Err("app stopped".into()));
         }
         g.dial.clear();
+        g.jobs.clear();
         self.cv.notify_all();
     }
 
@@ -216,6 +431,137 @@ impl SockHub {
             Err(e) => Err(e),
         }
     }
+}
+
+fn error_frame(message: &str) -> Vec<u8> {
+    let mut out = vec![1];
+    out.extend_from_slice(&(message.len() as u32).to_le_bytes());
+    out.extend_from_slice(message.as_bytes());
+    out
+}
+
+pub(crate) enum PollJob {
+    Pending,
+    Failed,
+    Ready(Vec<u8>),
+    Need(usize),
+}
+
+fn guest_file(
+    root: &std::path::Path,
+    raw: &[u8],
+    allow_root: bool,
+) -> Result<std::path::PathBuf, String> {
+    let text = std::str::from_utf8(raw).map_err(|_| "path is not utf-8".to_string())?;
+    let text = if text == "/data" || text == "/data/" || text == "." || text == "./" {
+        ""
+    } else {
+        text.trim_start_matches("/data/").trim_start_matches('/')
+    };
+    if text.is_empty() {
+        if allow_root {
+            return Ok(root.to_path_buf());
+        }
+        return Err("path is outside the app files".into());
+    }
+    if text.split('/').any(|part| part == ".." || part.is_empty()) {
+        return Err("path is outside the app files".into());
+    }
+    Ok(root.join(text))
+}
+
+fn file_work(
+    op: i32,
+    dest: &std::path::Path,
+    other: Option<&std::path::Path>,
+    offset: i64,
+    input: &[u8],
+    read_len: usize,
+) -> Result<Vec<u8>, anyhow::Error> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    match op {
+        1 | 3 => {
+            let mut file = std::fs::File::open(dest)?;
+            if offset > 0 {
+                file.seek(SeekFrom::Start(offset as u64))?;
+            }
+            let mut buf = vec![0u8; read_len];
+            let n = file.read(&mut buf)?;
+            buf.truncate(n);
+            Ok(buf)
+        }
+        2 | 4 => {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .read(true)
+                .open(dest)?;
+            file.seek(SeekFrom::Start(offset.max(0) as u64))?;
+            file.write_all(input)?;
+            Ok(Vec::new())
+        }
+        5 => Ok(stat_bytes(dest)?),
+        6 => Ok(list_bytes(dest)?),
+        7 => {
+            let Some(to) = other else {
+                return Err(anyhow::anyhow!("rename needs a destination"));
+            };
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(dest, to)?;
+            Ok(Vec::new())
+        }
+        8 => {
+            std::fs::remove_file(dest)?;
+            Ok(Vec::new())
+        }
+        9 => {
+            std::fs::remove_dir(dest)?;
+            Ok(Vec::new())
+        }
+        _ => Err(anyhow::anyhow!("unknown file op")),
+    }
+}
+
+fn stat_bytes(dest: &std::path::Path) -> Result<Vec<u8>, anyhow::Error> {
+    let meta = std::fs::metadata(dest)?;
+    let kind = if meta.is_dir() { 2u8 } else { 1u8 };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut out = vec![kind];
+    out.extend_from_slice(&meta.len().to_le_bytes());
+    out.extend_from_slice(&mtime.to_le_bytes());
+    Ok(out)
+}
+
+fn list_bytes(dest: &std::path::Path) -> Result<Vec<u8>, anyhow::Error> {
+    let mut out = Vec::new();
+    for ent in std::fs::read_dir(dest)? {
+        let ent = ent?;
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        let bytes = name.as_bytes();
+        if bytes.len() > u16::MAX as usize {
+            continue;
+        }
+        out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(bytes);
+        let kind = if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            2u8
+        } else {
+            1u8
+        };
+        out.push(kind);
+    }
+    Ok(out)
 }
 
 pub(crate) enum Take {

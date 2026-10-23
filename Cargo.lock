@@ -2918,6 +2918,7 @@ dependencies = [
  "lacho-config",
  "lacho-core",
  "lacho-edge",
+ "lacho-go",
  "lacho-runtime",
  "rand 0.8.8",
  "reqwest",
@@ -3036,6 +3037,19 @@ dependencies = [
  "tracing",
  "uuid",
  "wat",
+]
+
+[[package]]
+name = "lacho-go"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "lacho-builder",
+ "lacho-core",
+ "lacho-runtime",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -8234,8 +8248,6 @@ dependencies = [
 [[package]]
 name = "wasmtime-wasi"
 version = "49.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "284555904d42017e049fd57c05810b7975075c322481c045f99b07385fb7a5ba"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",

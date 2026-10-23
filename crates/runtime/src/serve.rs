@@ -110,6 +110,20 @@ impl Runtime {
         }
     }
 
+    /// Holds background sqlite and file work for this long before it runs.
+    /// Production stays at zero. Tests use it to prove a slow call does not
+    /// block the next request.
+    pub fn set_background_io_delay(&self, app_id: &str, delay: Duration) {
+        let map = self.inner.warm.lock().expect("warm poisoned");
+        let Some(slot) = map.get(app_id) else {
+            return;
+        };
+        let warm = slot.warm.lock().expect("warm slot poisoned");
+        if let Some(hub) = warm.socket_hub() {
+            hub.set_delay(delay);
+        }
+    }
+
     /// Serve one HTTP request in the app's guest.
     pub fn serve(&self, app_id: &str, req: Request) -> Result<Reply, ServeError> {
         let started = Instant::now();
@@ -120,13 +134,11 @@ impl Runtime {
             if !lease.slot.has_guest {
                 return Err(ServeError::NotDeployed);
             }
-            if let Some(hub) = lease
-                .slot
-                .warm
-                .lock()
-                .expect("warm slot poisoned")
-                .socket_hub()
-            {
+            let hub = {
+                let warm = lease.slot.warm.lock().expect("warm slot poisoned");
+                warm.socket_hub()
+            };
+            if let Some(hub) = hub {
                 return self.serve_socket(app_id, started, &lease, hub, &req);
             }
             let headers: Vec<(String, String)> = req

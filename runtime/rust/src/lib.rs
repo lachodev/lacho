@@ -1,19 +1,23 @@
-//! The Rust language runtime.
+//! The Rust language runtime, and the registry that runs a build.
 //!
 //! The host runs a WebAssembly guest and does not know which language
-//! produced it. This crate compiles a Rust guest. The browser UI is built
-//! by `lacho-web`: this crate reads an output path out of the Rust source
-//! when the program names one, and `lacho-web` builds that folder. A Go
-//! runtime does the same with its own source.
+//! produced it. Each language implements [`Language`] and is registered on
+//! [`SourceBuilder`]. This crate registers Rust. The browser UI is built by
+//! `lacho-web` for whichever language claimed the server: this crate reads
+//! an output path out of the Rust source when the program names one, and
+//! `lacho-web` builds that folder.
 
 mod rust;
 mod spa;
 
-use std::{path::PathBuf, time::Instant};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use anyhow::bail;
 use async_trait::async_trait;
-use lacho_core::builder::{BuildOutput, BuildRequest, Builder, PrebuiltBuilder, ProjectFile};
+use lacho_core::builder::{
+    BuildOutput, BuildRequest, Builder, CompileRequest, Language, PrebuiltBuilder, ProjectFile,
+    UiPaths,
+};
 use lacho_runtime::DeployOptions;
 use lacho_web::UiProject;
 
@@ -26,23 +30,86 @@ const SITE_SKIP: &[&str] = &[".git", "lacho.json", "node_modules", "target"];
 pub struct SourceBuilder {
     cache: PathBuf,
     npm: lacho_web::Npm,
-    rust: Option<RustConfig>,
+    /// First match claims a server directory.
+    languages: Vec<Arc<dyn Language>>,
+}
+
+struct RustLanguage {
+    cache: PathBuf,
+    cfg: Option<RustConfig>,
 }
 
 impl SourceBuilder {
     pub fn new(cache: PathBuf) -> Self {
+        let rust = Arc::new(RustLanguage {
+            cache: cache.clone(),
+            cfg: None,
+        });
         Self {
             npm: lacho_web::Npm::new(&cache),
             cache,
-            rust: None,
+            languages: vec![rust],
         }
     }
 
     /// Allow `Cargo.toml` projects. Cargo runs build scripts and proc
     /// macros from the project, so this is off unless configured.
-    pub fn with_rust(mut self, cfg: RustConfig) -> Self {
-        self.rust = Some(cfg);
+    pub fn with_rust(self, cfg: RustConfig) -> Self {
+        let cache = self.cache.clone();
+        self.language(Arc::new(RustLanguage {
+            cache,
+            cfg: Some(cfg),
+        }))
+    }
+
+    /// Register a language. The same `id` replaces the earlier one and
+    /// keeps its place. A new id is asked after the ones already registered.
+    pub fn language(mut self, language: Arc<dyn Language>) -> Self {
+        let id = language.id();
+        if let Some(slot) = self.languages.iter().position(|lang| lang.id() == id) {
+            self.languages[slot] = language;
+        } else {
+            self.languages.push(language);
+        }
         self
+    }
+}
+
+#[async_trait]
+impl Language for RustLanguage {
+    fn id(&self) -> &'static str {
+        "rust"
+    }
+
+    fn claims(&self, dir: &std::path::Path) -> bool {
+        dir.join("Cargo.toml").is_file()
+    }
+
+    fn locate_ui(&self, project: &std::path::Path) -> Option<UiPaths> {
+        spa::locate(project).map(|ui| UiPaths {
+            root: ui.root,
+            output: ui.output,
+        })
+    }
+
+    fn ui_output(
+        &self,
+        project: &std::path::Path,
+        server: &std::path::Path,
+        ui_root: &std::path::Path,
+    ) -> Option<PathBuf> {
+        spa::output_beside(project, server, ui_root)
+    }
+
+    async fn compile(&self, req: CompileRequest<'_>) -> anyhow::Result<()> {
+        let Some(cfg) = &self.cfg else {
+            bail!(
+                "this server does not build Rust guests; deploy a compiled guest.wasm (lacho.json \"guest\")"
+            );
+        };
+        let target = self.cache.join("rust").join(req.app_id);
+        tokio::fs::create_dir_all(&target).await?;
+        rust::build(cfg, &target, req.dir, req.stage, req.log, req.on_log).await
     }
 }
 
@@ -58,14 +125,18 @@ impl Builder for SourceBuilder {
         }
         let html = root.join("index.html").is_file();
         let node = root.join("package.json").is_file();
-        let cargo = root.join("Cargo.toml").is_file();
-        // A root `index.html` is the UI. Otherwise only a directory the
-        // program already names (ServeDir, rust_embed) is the UI.
-        let ui = if html { None } else { spa::locate(root) };
+        let server = self.which(root);
+        // A root `index.html` is the UI. Otherwise a registered language
+        // may name a directory (ServeDir, rust_embed).
+        let ui = if html {
+            None
+        } else {
+            self.languages.iter().find_map(|lang| lang.locate_ui(root))
+        };
         if ui.is_none()
             && node
             && !html
-            && !cargo
+            && server.is_none()
             && project.guest.is_none()
             && project.static_dir.is_none()
         {
@@ -81,7 +152,7 @@ impl Builder for SourceBuilder {
         }
         if project.guest.is_some()
             || project.static_dir.is_some()
-            || (ui.is_none() && !html && !cargo)
+            || (ui.is_none() && !html && server.is_none())
         {
             return PrebuiltBuilder.build(req).await;
         }
@@ -96,27 +167,30 @@ impl Builder for SourceBuilder {
         } else if html {
             copy_site(root, &static_dir).await?;
             log.push_str("static: ./\n");
-        } else if let Some(ui) = &ui {
+        } else if let Some(ui) = ui {
             built_ui = self
-                .build_ui(root, ui, &static_dir, req.env, cargo, &mut log)
+                .build_ui(
+                    root,
+                    &ui_project(ui),
+                    &static_dir,
+                    req.env,
+                    server.is_some(),
+                    &mut log,
+                )
                 .await?;
         } else if root.join("public").is_dir() {
             lacho_core::builder::copy_dir(&root.join("public"), &static_dir).await?;
             log.push_str("static: public/\n");
         }
 
-        if cargo {
-            let Some(cfg) = &self.rust else {
-                bail!("this server does not build Rust guests; deploy a compiled guest.wasm (lacho.json \"guest\")");
-            };
-            let target = self.cache.join("rust").join(req.app_id);
-            tokio::fs::create_dir_all(&target).await?;
-            rust::build(cfg, &target, root, req.stage, &mut log, req.on_log).await?;
+        if let Some(idx) = server {
+            self.compile(idx, root, req.stage, req.app_id, &mut log, req.on_log)
+                .await?;
         }
 
         Ok(BuildOutput {
             options: DeployOptions {
-                spa: project.spa.unwrap_or(built_ui && !cargo),
+                spa: project.spa.unwrap_or(built_ui && server.is_none()),
                 static_prefixes: project.static_prefixes,
                 guest_prefixes: project.guest_prefixes,
                 not_found: project.not_found,
@@ -124,6 +198,13 @@ impl Builder for SourceBuilder {
             cdn: project.cdn.unwrap_or(true),
             log,
         })
+    }
+}
+
+fn ui_project(ui: UiPaths) -> UiProject {
+    UiProject {
+        root: ui.root,
+        output: ui.output,
     }
 }
 
@@ -161,22 +242,22 @@ impl SourceBuilder {
         ui_rel: Option<&str>,
     ) -> anyhow::Result<BuildOutput> {
         let root = req.project_root;
-        let server_dir = match server_rel {
+        let server = match server_rel {
             Some(rel) => {
                 let dir = lacho_core::builder::inside(root, rel)?;
-                if !dir.join("Cargo.toml").is_file() {
-                    bail!("{rel} has no Cargo.toml");
-                }
-                Some(dir)
+                let idx = self
+                    .which(&dir)
+                    .ok_or_else(|| anyhow::anyhow!("{rel} has no server this host can build"))?;
+                Some((dir, idx))
             }
             None => None,
         };
         let ui_project = match ui_rel {
             Some(rel) => {
                 let ui_root = lacho_core::builder::inside(root, rel)?;
-                let output = server_dir
+                let output = server
                     .as_ref()
-                    .and_then(|crate_dir| spa::output_beside(root, crate_dir, &ui_root))
+                    .and_then(|(dir, idx)| self.languages[*idx].ui_output(root, dir, &ui_root))
                     .unwrap_or_else(|| default_ui_output(&ui_root));
                 Some(UiProject {
                     root: ui_root,
@@ -190,27 +271,17 @@ impl SourceBuilder {
         let mut built_ui = false;
         if let Some(ui) = &ui_project {
             built_ui = self
-                .build_ui(
-                    root,
-                    ui,
-                    &static_dir,
-                    req.env,
-                    server_dir.is_some(),
-                    &mut log,
-                )
+                .build_ui(root, ui, &static_dir, req.env, server.is_some(), &mut log)
                 .await?;
         }
-        if let Some(dir) = &server_dir {
-            let Some(cfg) = &self.rust else {
-                bail!("this server does not build Rust guests; deploy a compiled guest.wasm (lacho.json \"guest\")");
-            };
-            let target = self.cache.join("rust").join(req.app_id);
-            tokio::fs::create_dir_all(&target).await?;
-            rust::build(cfg, &target, dir, req.stage, &mut log, req.on_log).await?;
+        let has_server = server.is_some();
+        if let Some((dir, idx)) = server {
+            self.compile(idx, &dir, req.stage, req.app_id, &mut log, req.on_log)
+                .await?;
         }
         Ok(BuildOutput {
             options: DeployOptions {
-                spa: project.spa.unwrap_or(built_ui && server_dir.is_none()),
+                spa: project.spa.unwrap_or(built_ui && !has_server),
                 static_prefixes: project.static_prefixes.clone(),
                 guest_prefixes: project.guest_prefixes.clone(),
                 not_found: project.not_found.clone(),
@@ -221,14 +292,15 @@ impl SourceBuilder {
     }
 
     /// Write the UI into the directory the program names, then copy it to
-    /// the stage. Cargo runs after this, so an embed sees the built files.
+    /// the stage. The language compile runs after this, so an embed sees
+    /// the built files.
     async fn build_ui(
         &self,
         project: &std::path::Path,
         ui: &UiProject,
         static_dir: &std::path::Path,
         env: &std::collections::HashMap<String, String>,
-        cargo: bool,
+        server: bool,
         log: &mut String,
     ) -> anyhow::Result<bool> {
         let rel_root = lacho_core::builder::rel(project, &ui.root);
@@ -244,11 +316,35 @@ impl SourceBuilder {
             log.push_str(&format!("ui: {rel_root}/ (already built)\n"));
             return Ok(true);
         }
-        if cargo {
+        if server {
             log.push_str(&format!("ui: {rel_root}/ has no index.html\n"));
             return Ok(false);
         }
         bail!("{rel_root}/ has no index.html");
+    }
+
+    fn which(&self, dir: &std::path::Path) -> Option<usize> {
+        self.languages.iter().position(|lang| lang.claims(dir))
+    }
+
+    async fn compile(
+        &self,
+        idx: usize,
+        dir: &std::path::Path,
+        stage: &std::path::Path,
+        app_id: &str,
+        log: &mut String,
+        on_log: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> anyhow::Result<()> {
+        self.languages[idx]
+            .compile(CompileRequest {
+                app_id,
+                dir,
+                stage,
+                log,
+                on_log,
+            })
+            .await
     }
 }
 

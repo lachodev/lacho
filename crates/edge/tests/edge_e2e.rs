@@ -45,7 +45,7 @@ fn engine_dir() -> PathBuf {
 }
 
 fn addon_wasm() -> HashMap<String, PathBuf> {
-    ["sqlite", "valkey"]
+    ["sqlite", "valkey", "postgres"]
         .into_iter()
         .map(|kind| {
             (

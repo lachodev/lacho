@@ -52,9 +52,9 @@ impl Builder {
         self
     }
 
-    pub fn build(&mut self) -> io::Result<tokio_real::runtime::Runtime> {
+    pub fn build(&mut self) -> io::Result<crate::exec::Runtime> {
         #[cfg(feature = "time")]
         self.inner.enable_time();
-        self.inner.build()
+        self.inner.build().map(crate::exec::Runtime::new)
     }
 }

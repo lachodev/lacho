@@ -343,7 +343,7 @@ async fn rust_guests_need_opt_in_and_build_to_wasm() {
         server: None,
 
         ui: None,
-            on_log: None,
+        on_log: None,
     };
 
     let err = SourceBuilder::new(tmp("rust-off"))
@@ -385,7 +385,7 @@ async fn a_normal_axum_bin_binds_and_serves() {
         server: None,
 
         ui: None,
-            on_log: None,
+        on_log: None,
     })
     .await
     .unwrap();
@@ -466,6 +466,308 @@ async fn a_normal_axum_bin_binds_and_serves() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_rust_fetch_does_not_block_the_next_request() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/axum-bin");
+    let stage = tmp("axum-slow-stage");
+    let env = HashMap::new();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-axum-bin");
+    let b = SourceBuilder::new(cache).with_rust(lacho_builder::RustConfig::default());
+    b.build(BuildRequest {
+        org_id: "o",
+        app_id: "axum-slow",
+        deploy_id: "d",
+        project_root: &fixture,
+        stage: &stage,
+        env: &env,
+        server: None,
+        ui: None,
+        on_log: None,
+    })
+    .await
+    .unwrap();
+    let root = tmp("axum-slow-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap();
+    rt.bind_app("axum-slow", "org").unwrap();
+    rt.deploy(
+        "axum-slow",
+        "d1",
+        &stage,
+        &lacho_runtime::DeployOptions::default(),
+    )
+    .unwrap();
+    rt.register_origin(
+        ["slow.test"],
+        Arc::new(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Ok((
+                200,
+                r#"{"content-type":"text/plain"}"#.into(),
+                b"slow".to_vec(),
+            ))
+        }),
+    );
+    let hit = |rt: &lacho_runtime::Runtime, path: &str| {
+        rt.serve(
+            "axum-slow",
+            lacho_runtime::Request {
+                method: "GET".into(),
+                path: path.into(),
+                query: String::new(),
+                headers: vec![("host".into(), "axum-slow.test".into())],
+                body: vec![],
+            },
+        )
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let warm = hit(&rt, "/fast");
+    assert_eq!(warm.body, b"ok");
+    let slow_rt = rt.clone();
+    let slow = std::thread::spawn(move || hit(&slow_rt, "/slow"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let fast = hit(&rt, "/fast");
+    let waited = started.elapsed();
+    assert_eq!(fast.body, b"ok", "{}", String::from_utf8_lossy(&fast.body));
+    assert!(
+        waited < std::time::Duration::from_millis(200),
+        "fast request waited {waited:?} behind the slow fetch"
+    );
+    let slow = slow.join().unwrap();
+    assert!(
+        slow.body.windows(4).any(|w| w == b"slow"),
+        "{}",
+        String::from_utf8_lossy(&slow.body)
+    );
+    rt.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_rust_file_does_not_block_the_next_request() {
+    rust_overlap("axum-file", "/file", b"slow-file", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_rust_sqlite_does_not_block_the_next_request() {
+    rust_overlap("axum-db", "/db", b"step ", false).await;
+}
+
+async fn rust_overlap(app_id: &str, path: &str, want: &[u8], write_file: bool) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/axum-bin");
+    let stage = tmp(&format!("{app_id}-stage"));
+    let env = HashMap::new();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-axum-bin");
+    let b = SourceBuilder::new(cache).with_rust(lacho_builder::RustConfig::default());
+    b.build(BuildRequest {
+        org_id: "o",
+        app_id,
+        deploy_id: "d",
+        project_root: &fixture,
+        stage: &stage,
+        env: &env,
+        server: None,
+        ui: None,
+        on_log: None,
+    })
+    .await
+    .unwrap();
+    let root = tmp(&format!("{app_id}-run"));
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap();
+    rt.bind_app(app_id, "org").unwrap();
+    rt.deploy(
+        app_id,
+        "d1",
+        &stage,
+        &lacho_runtime::DeployOptions::default(),
+    )
+    .unwrap();
+    let app = app_id.to_string();
+    let hit = |rt: &lacho_runtime::Runtime, app_id: &str, path: &str| {
+        rt.serve(
+            app_id,
+            lacho_runtime::Request {
+                method: "GET".into(),
+                path: path.into(),
+                query: String::new(),
+                headers: vec![("host".into(), format!("{app_id}.test"))],
+                body: vec![],
+            },
+        )
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let warm = hit(&rt, &app, "/fast");
+    assert_eq!(warm.body, b"ok", "{}", String::from_utf8_lossy(&warm.body));
+    if write_file {
+        let files = root.join(format!("data/org/{app_id}/files"));
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("slow.txt"), b"slow-file").unwrap();
+    }
+    rt.set_background_io_delay(app_id, std::time::Duration::from_millis(400));
+    let slow_rt = rt.clone();
+    let slow_app = app.clone();
+    let slow_path = path.to_string();
+    let started = std::time::Instant::now();
+    let slow = std::thread::spawn(move || hit(&slow_rt, &slow_app, &slow_path));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let fast_at = std::time::Instant::now();
+    let fast = hit(&rt, &app, "/fast");
+    let waited = fast_at.elapsed();
+    assert_eq!(fast.body, b"ok", "{}", String::from_utf8_lossy(&fast.body));
+    assert!(
+        waited < std::time::Duration::from_millis(200),
+        "fast request waited {waited:?} behind {path}"
+    );
+    let slow = slow.join().unwrap();
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(300),
+        "slow call returned in {:?} body {}",
+        started.elapsed(),
+        String::from_utf8_lossy(&slow.body)
+    );
+    assert!(
+        slow.body.windows(want.len()).any(|w| w == want),
+        "{}",
+        String::from_utf8_lossy(&slow.body)
+    );
+    rt.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_rust_metadata_sleep_and_a_second_message_do_not_block() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/axum-bin");
+    let stage = tmp("axum-meta-stage");
+    let env = HashMap::new();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-axum-bin");
+    let b = SourceBuilder::new(cache).with_rust(lacho_builder::RustConfig::default());
+    b.build(BuildRequest {
+        org_id: "o",
+        app_id: "axum-meta",
+        deploy_id: "d",
+        project_root: &fixture,
+        stage: &stage,
+        env: &env,
+        server: None,
+        ui: None,
+        on_log: None,
+    })
+    .await
+    .unwrap();
+    let root = tmp("axum-meta-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap();
+    rt.bind_app("axum-meta", "org").unwrap();
+    rt.deploy(
+        "axum-meta",
+        "d1",
+        &stage,
+        &lacho_runtime::DeployOptions::default(),
+    )
+    .unwrap();
+    rt.register_origin(
+        ["one.test", "two.test"],
+        Arc::new(|req| Ok((200, "{}".into(), req.url.clone().into_bytes()))),
+    );
+    let files = root.join("data/org/axum-meta/files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("slow.txt"), b"slow-file").unwrap();
+    let hit = |path: &str| {
+        rt.serve(
+            "axum-meta",
+            lacho_runtime::Request {
+                method: "GET".into(),
+                path: path.into(),
+                query: String::new(),
+                headers: vec![("host".into(), "axum-meta.test".into())],
+                body: vec![],
+            },
+        )
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    assert_eq!(hit("/fast").body, b"ok");
+    rt.set_background_io_delay("axum-meta", std::time::Duration::from_millis(400));
+    for (path, want) in [
+        ("/stat", &b"file"[..]),
+        ("/at", b"file"),
+        ("/dir", b"listed"),
+        ("/ren", b"renamed"),
+        ("/del", b"removed"),
+        ("/sleep", b"slept"),
+    ] {
+        let started = std::time::Instant::now();
+        let slow_rt = rt.clone();
+        let slow_path = path.to_string();
+        let slow = std::thread::spawn(move || {
+            slow_rt
+                .serve(
+                    "axum-meta",
+                    lacho_runtime::Request {
+                        method: "GET".into(),
+                        path: slow_path,
+                        query: String::new(),
+                        headers: vec![("host".into(), "axum-meta.test".into())],
+                        body: vec![],
+                    },
+                )
+                .unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let fast_at = std::time::Instant::now();
+        let fast = hit("/fast");
+        assert_eq!(fast.body, b"ok", "{path}");
+        assert!(
+            fast_at.elapsed() < std::time::Duration::from_millis(200),
+            "{path} blocked the next request for {:?}",
+            fast_at.elapsed()
+        );
+        let slow = slow.join().unwrap();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(300),
+            "{path} returned in {:?} body {}",
+            started.elapsed(),
+            String::from_utf8_lossy(&slow.body)
+        );
+        assert_eq!(slow.body, want, "{path}: {}", String::from_utf8_lossy(&slow.body));
+    }
+    let twice = hit("/twice");
+    let body = String::from_utf8_lossy(&twice.body);
+    let (first, second) = body.split_once("\n--\n").unwrap_or(("", &body));
+    assert!(
+        twice.status == 200 && first.contains("one.test") && second.contains("two.test"),
+        "status {} body {body}",
+        twice.status
+    );
+    rt.shutdown();
+}
+
 #[tokio::test]
 async fn dashboard_calls_v1_over_a_normal_socket() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dashboard");
@@ -483,7 +785,7 @@ async fn dashboard_calls_v1_over_a_normal_socket() {
         server: None,
 
         ui: None,
-            on_log: None,
+        on_log: None,
     })
     .await
     .unwrap();
@@ -628,6 +930,122 @@ async fn a_node_server_is_rejected() {
     assert!(err.to_string().contains("does not run Node"), "{err}");
 }
 
+/// A language registered beside Rust claims its own tree, compiles the
+/// guest, and still gets the shared static copy.
+#[tokio::test]
+async fn a_registered_language_compiles_its_server() {
+    let root = tmp("go-app");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/app\n"),
+            ("index.html", "<h1>hi</h1>"),
+            ("css/s.css", "h1{}"),
+            ("cmd/go.mod", "module example.com/cmd\n"),
+            ("lacho.json", r#"{"server":"cmd"}"#),
+        ],
+    );
+    let stage = root.with_extension("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let env = HashMap::new();
+    let b = SourceBuilder::new(tmp("cache-go")).language(Arc::new(GoLanguage));
+    let out = b
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "go-app",
+            deploy_id: "d",
+            project_root: &root,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap();
+    assert!(out.log.contains("go: cmd"), "{out:?}");
+    assert_eq!(std::fs::read(stage.join("guest.wasm")).unwrap(), b"guest");
+    assert!(!stage.join("static/index.html").exists());
+
+    let site = tmp("go-site");
+    write(
+        &site,
+        &[
+            ("go.mod", "module example.com/site\n"),
+            ("index.html", "<h1>hi</h1>"),
+            ("note.txt", "n"),
+        ],
+    );
+    let site_stage = site.with_extension("stage");
+    std::fs::create_dir_all(&site_stage).unwrap();
+    let out = b
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "go-site",
+            deploy_id: "d",
+            project_root: &site,
+            stage: &site_stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap();
+    assert!(out.log.contains("go:"), "{out:?}");
+    assert!(out.log.contains("static: ./"), "{out:?}");
+    assert!(site_stage.join("static/index.html").is_file());
+    assert!(site_stage.join("static/note.txt").is_file());
+    assert_eq!(
+        std::fs::read(site_stage.join("guest.wasm")).unwrap(),
+        b"guest"
+    );
+    assert!(!out.options.spa);
+
+    let rust_only = tmp("still-rust");
+    write(&rust_only, &[("Cargo.toml", "[package]\nname = \"x\"\n")]);
+    let rust_stage = rust_only.with_extension("stage");
+    std::fs::create_dir_all(&rust_stage).unwrap();
+    let err = b
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "still-rust",
+            deploy_id: "d",
+            project_root: &rust_only,
+            stage: &rust_stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("does not build Rust guests"),
+        "{err}"
+    );
+}
+
+struct GoLanguage;
+
+#[async_trait::async_trait]
+impl lacho_core::builder::Language for GoLanguage {
+    fn id(&self) -> &'static str {
+        "go"
+    }
+
+    fn claims(&self, dir: &Path) -> bool {
+        dir.join("go.mod").is_file()
+    }
+
+    async fn compile(&self, req: lacho_core::builder::CompileRequest<'_>) -> anyhow::Result<()> {
+        let name = req.dir.file_name().and_then(|n| n.to_str()).unwrap_or(".");
+        req.log.push_str(&format!("go: {name}\n"));
+        tokio::fs::write(req.stage.join("guest.wasm"), b"guest").await?;
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn a_frontend_folder_next_to_the_crate_is_the_ui() {
     let root = tmp("beside");
@@ -733,7 +1151,7 @@ fn hyper_style(
         env: &env,
         server: None,
         ui: None,
-            on_log: None,
+        on_log: None,
     })
     .await
     .unwrap();
@@ -892,7 +1310,7 @@ async fn build_guest(root: &Path, app_id: &str) -> PathBuf {
         env: &env,
         server: None,
         ui: None,
-            on_log: None,
+        on_log: None,
     })
     .await
     .unwrap();
@@ -1094,8 +1512,7 @@ async fn rusqlite_reaches_the_sqlite_addon() {
 }
 
 fn run_rusqlite(stage: &Path) {
-    let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.toolchain/lacho-sqlite.wasm");
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain/lacho-sqlite.wasm");
     assert!(wasm.is_file(), "missing {}", wasm.display());
     let root = tmp("rusqlite-run");
     let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
@@ -1235,8 +1652,7 @@ async fn diesel_reaches_the_sqlite_addon() {
 }
 
 fn run_sqlite_app(stage: &Path, app: &str, expect: &str) {
-    let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.toolchain/lacho-sqlite.wasm");
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain/lacho-sqlite.wasm");
     assert!(wasm.is_file(), "missing {}", wasm.display());
     let root = tmp(&format!("{app}-run"));
     let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
@@ -1550,4 +1966,3 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 "#;
-

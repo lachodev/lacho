@@ -14,7 +14,7 @@ edge/dist/
 runtime/js/node_modules/
 runtime/js/**/node_modules/
 apps/dashboard/node_modules/
-dashboard/node_modules/
+dashboard/node_modules
 apps/dashboard/.nuxt/
 apps/dashboard/.output/
 apps/dashboard/data/
@@ -31,13 +31,13 @@ runtime/js/test/node-compat/.javy-work/
 runtime/js/test/fixtures/**/out/
 
 # Local toolchain downloads (re-fetch with BUILD.md steps)
-.toolchain/
+/.toolchain
 
 # Local e2e / control-api scratch state
 .e2e-control-api/
 
 # Runtime state (created by lacho-host during dev/bench)
-data/
+/data
 
 # Environment / secrets
 .env

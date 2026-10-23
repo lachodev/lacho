@@ -136,7 +136,8 @@ impl TcpSocket {
                 outgoing: Vec::new(),
                 incoming: Vec::new(),
                 read_at: 0,
-                started: false,
+                sent: 0,
+                round: 0,
             },
         })
     }
@@ -204,7 +205,10 @@ enum Mode {
         outgoing: Vec<u8>,
         incoming: Vec<u8>,
         read_at: usize,
-        started: bool,
+        /// Bytes of `outgoing` already handed to the host.
+        sent: usize,
+        /// Length of the message currently in flight. Zero when idle.
+        round: usize,
     },
 }
 
@@ -253,7 +257,8 @@ impl TcpStream {
                 outgoing: Vec::new(),
                 incoming: Vec::new(),
                 read_at: 0,
-                started: false,
+                sent: 0,
+                round: 0,
             },
         })
     }
@@ -315,19 +320,28 @@ impl AsyncRead for TcpStream {
     ) -> Poll<io::Result<()>> {
         let dial = match &self.mode {
             Mode::Dial {
-                started, outgoing, ..
-            } => Some((*started, outbound_ready(outgoing))),
+                sent,
+                round,
+                outgoing,
+                ..
+            } => {
+                let pending = if *round > 0 {
+                    true
+                } else {
+                    outgoing.len() > *sent && outbound_ready(&outgoing[*sent..])
+                };
+                Some(pending)
+            }
             Mode::Accepted { .. } => None,
         };
-        if let Some((started, ready)) = dial {
-            if !started && !ready {
-                park::register(cx.waker());
-                return Poll::Pending;
-            }
-            if !started && ready {
-                if let Err(e) = self.exchange() {
-                    return Poll::Ready(Err(e));
+        if dial == Some(true) {
+            match self.exchange() {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    park::register(cx.waker());
+                    return Poll::Pending;
                 }
+                Err(e) => return Poll::Ready(Err(e)),
+                Ok(()) => {}
             }
         }
         let waiting_for_response = matches!(self.mode, Mode::Accepted { sent: false, .. });
@@ -388,9 +402,13 @@ impl AsyncWrite for TcpStream {
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if matches!(&self.mode, Mode::Dial { .. }) {
             if let Err(e) = self.exchange() {
+                if e.kind() == ErrorKind::WouldBlock {
+                    park::register(cx.waker());
+                    return Poll::Pending;
+                }
                 return Poll::Ready(Err(e));
             }
         }
@@ -401,6 +419,10 @@ impl AsyncWrite for TcpStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if matches!(&self.mode, Mode::Dial { .. }) {
             if let Err(e) = self.exchange() {
+                if e.kind() == ErrorKind::WouldBlock {
+                    park::register(cx.waker());
+                    return Poll::Pending;
+                }
                 return Poll::Ready(Err(e));
             }
         }
@@ -416,16 +438,21 @@ impl TcpStream {
             id,
             outgoing,
             incoming,
-            started,
             read_at,
+            sent,
+            round,
         } = &mut self.mode
         else {
             return Ok(());
         };
-        if *started || outgoing.is_empty() || !outbound_ready(outgoing) {
-            return Ok(());
+        if *round == 0 {
+            if outgoing.len() <= *sent || !outbound_ready(&outgoing[*sent..]) {
+                return Ok(());
+            }
+            *round = outgoing.len() - *sent;
         }
-        let class = match classify(outgoing) {
+        let payload = &outgoing[*sent..*sent + *round];
+        let class = match classify(payload) {
             Class::Postgres => CLASS_POSTGRES,
             Class::Valkey => CLASS_VALKEY,
             Class::Http => CLASS_HTTP,
@@ -437,10 +464,23 @@ impl TcpStream {
                 ));
             }
         };
-        *incoming = host::lacho_exchange(*id as i32, class, outgoing)
-            .map_err(|_| io::Error::other("connection failed"))?;
-        *read_at = 0;
-        *started = true;
+        match host::lacho_exchange(*id as i32, class, payload)
+            .map_err(|_| io::Error::other("connection failed"))?
+        {
+            lacho_platform_host::Exchange::Pending => {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "pending"));
+            }
+            lacho_platform_host::Exchange::Ready(bytes) => {
+                if *read_at >= incoming.len() {
+                    *incoming = bytes;
+                    *read_at = 0;
+                } else {
+                    incoming.extend_from_slice(&bytes);
+                }
+                *sent += *round;
+                *round = 0;
+            }
+        }
         Ok(())
     }
 }
