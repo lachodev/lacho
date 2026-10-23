@@ -301,8 +301,9 @@ fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
             let request = guest_bytes(&mut c, ptr, len)?;
             let hub = c.data().hub.clone();
             let bytes = match hub.exchange(id as u32, class, &request) {
-                Ok(bytes) => bytes,
-                Err(_) => return Ok(-1),
+                crate::sock::IoReply::Pending => return Ok(3),
+                crate::sock::IoReply::Failed => return Ok(-1),
+                crate::sock::IoReply::Ready(bytes) => bytes,
             };
             if bytes.len() > out_cap as usize {
                 write_i32(&mut c, n_out, bytes.len() as i32)?;
@@ -315,13 +316,20 @@ fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
     )?;
     linker.func_wrap(
         "lacho_host",
+        "wait_dial",
+        |c: Caller<'_, HostState>, id: i32| -> wasmtime::Result<i32> {
+            Ok(if c.data().hub.wait_dial(id as u32) { 0 } else { 1 })
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
         "sqlite_exec",
         |mut c: Caller<'_, HostState>,
          sql_ptr: i32,
          sql_len: i32,
          params_ptr: i32,
          params_len: i32,
-         out_ptr: i32,
+         _out_ptr: i32,
          out_cap: i32,
          n_out: i32|
          -> wasmtime::Result<i32> {
@@ -331,24 +339,82 @@ fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
             let sql = guest_bytes(&mut c, sql_ptr, sql_len)?;
             let params = guest_bytes(&mut c, params_ptr, params_len)?;
             let hub = c.data().hub.clone();
-            let reply = match hub.sqlite_exec(&sql, &params) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    let message = e.to_string();
-                    let mut frame = vec![1];
-                    frame.extend_from_slice(&(message.len() as u32).to_le_bytes());
-                    frame.extend_from_slice(message.as_bytes());
-                    frame
+            match hub.sqlite_start(&sql, &params) {
+                Ok(id) => {
+                    write_i32(&mut c, n_out, id as i32)?;
+                    Ok(3)
                 }
-            };
-            if reply.len() > out_cap as usize {
-                hub.hold_sqlite(sql, params, reply.clone());
-                write_i32(&mut c, n_out, reply.len() as i32)?;
-                return Ok(2);
+                Err(()) => Ok(-1),
             }
-            write_guest(&mut c, out_ptr, &reply)?;
-            write_i32(&mut c, n_out, reply.len() as i32)?;
-            Ok(0)
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "io_poll",
+        |mut c: Caller<'_, HostState>, id: i32, out_ptr: i32, out_cap: i32, n_out: i32| -> wasmtime::Result<i32> {
+            if out_cap < 0 {
+                return Err(wasmtime::Error::msg("negative length"));
+            }
+            let hub = c.data().hub.clone();
+            match hub.poll_job(id as u32, Some(out_cap as usize)) {
+                crate::sock::PollJob::Pending => Ok(3),
+                crate::sock::PollJob::Failed => Ok(-1),
+                crate::sock::PollJob::Need(n) => {
+                    write_i32(&mut c, n_out, n as i32)?;
+                    Ok(2)
+                }
+                crate::sock::PollJob::Ready(bytes) => {
+                    write_guest(&mut c, out_ptr, &bytes)?;
+                    write_i32(&mut c, n_out, bytes.len() as i32)?;
+                    Ok(0)
+                }
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "file_io",
+        |mut c: Caller<'_, HostState>,
+         op: i32,
+         path_ptr: i32,
+         path_len: i32,
+         offset: i64,
+         in_ptr: i32,
+         in_len: i32,
+         read_len: i32,
+         n_out: i32|
+         -> wasmtime::Result<i32> {
+            if path_len < 0 || in_len < 0 || read_len < 0 {
+                return Err(wasmtime::Error::msg("negative length"));
+            }
+            let path = guest_bytes(&mut c, path_ptr, path_len)?;
+            let input = if in_len == 0 {
+                Vec::new()
+            } else {
+                guest_bytes(&mut c, in_ptr, in_len)?
+            };
+            let hub = c.data().hub.clone();
+            match hub.file_start(op, &path, offset, &input, read_len as usize) {
+                Ok(id) => {
+                    write_i32(&mut c, n_out, id as i32)?;
+                    Ok(3)
+                }
+                Err(()) => Ok(-1),
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "timer",
+        |mut c: Caller<'_, HostState>, ms: i64, n_out: i32| -> wasmtime::Result<i32> {
+            let hub = c.data().hub.clone();
+            match hub.timer_start(ms.max(0) as u64) {
+                Ok(id) => {
+                    write_i32(&mut c, n_out, id as i32)?;
+                    Ok(3)
+                }
+                Err(()) => Ok(-1),
+            }
         },
     )?;
     Ok(())
@@ -962,7 +1028,7 @@ impl GuestInstance {
                 next_op: 0,
                 max_output: 16 * 1024 * 1024,
                 turn: Turn::default(),
-                hub: crate::sock::SockHub::new(Some(Arc::clone(ops))),
+                hub: crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files")),
                 logs: logs.clone(),
                 app_id: app_id.to_string(),
                 durable_dir: durable_dir.to_path_buf(),
@@ -1186,7 +1252,7 @@ fn spawn_command_guest(
     ops: &Arc<OpEnv>,
 ) -> Result<GuestInstance> {
     let logs = LogCapture::default();
-    let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)));
+    let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files"));
     let durable = durable_dir.to_path_buf();
     let app = app_id.to_string();
     let hub_thread = Arc::clone(&hub);
@@ -1227,7 +1293,7 @@ fn spawn_socket_guest(
     ops: &Arc<OpEnv>,
 ) -> Result<GuestInstance> {
     let logs = LogCapture::default();
-    let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)));
+    let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files"));
     let durable = durable_dir.to_path_buf();
     let app = app_id.to_string();
     let hub_thread = Arc::clone(&hub);

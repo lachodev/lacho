@@ -18,7 +18,7 @@ type HostStatus = {
   org_creation?: string;
   tls?: string;
   listen?: { api?: string | null; http?: string | null; https?: string | null; redirect_https?: boolean };
-  builder?: { rust?: boolean };
+  builder?: { rust?: boolean; runtimes?: { id?: string; enabled?: boolean }[] };
   github_app?: { configured?: boolean; slug?: string | null };
   plugins?: string[];
   ui?: { slot?: string; source?: string }[];
@@ -31,7 +31,7 @@ type HostStatus = {
 type HostCtx = { status: HostStatus | null; error: string };
 
 const GROUPS = [
-  ["Host", [["", "Overview"], ["plugins", "Plugins"]]],
+  ["Host", [["", "Overview"], ["runtimes", "Runtimes"], ["plugins", "Plugins"]]],
   ["Server", [["config", "Config"], ["backups", "Backups"]]],
 ] as const;
 
@@ -166,6 +166,34 @@ export function HostPlugins() {
   );
 }
 
+export function HostRuntimes() {
+  const { status, error } = useOutletContext<HostCtx>();
+  const runtimes = status?.builder?.runtimes ?? [];
+  return (
+    <div className="space-y-4">
+      {error && <p className="text-sm text-destructive">{error}</p>}
+      <Card>
+        <CardHeader>
+          <CardTitle>Runtimes</CardTitle>
+          <CardDescription>Compilers this process can run. `[builder]` in lacho.toml turns one on. A restart applies the file.</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3 text-sm">
+          {runtimes.length ? (
+            runtimes.map((runtime) => (
+              <div key={runtime.id} className="flex items-center justify-between rounded-md border px-3 py-2">
+                <span className="font-mono text-xs">{runtime.id}</span>
+                <span className="text-xs text-muted-foreground">{runtime.enabled ? "On" : "Off"}</span>
+              </div>
+            ))
+          ) : (
+            <p className="text-muted-foreground">{status ? "None." : "—"}</p>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
 export function HostConfig() {
   const { status, error } = useOutletContext<HostCtx>();
   const listen = status?.listen;
@@ -188,7 +216,6 @@ export function HostConfig() {
           <Row label="HTTPS" value={listen?.https ?? ""} />
           <Row label="Redirect to HTTPS" value={listen ? (listen.redirect_https ? "Yes" : "No") : ""} />
           <Row label="TLS" value={status?.tls ?? ""} />
-          <Row label="Rust builder" value={status?.builder ? (status.builder.rust ? "On" : "Off") : ""} />
           <Row label="Addons" value={(status?.addons ?? []).join(", ")} />
           <Row label="Upload limit" value={status ? bytes(status.upload_max_bytes ?? 0) : ""} />
           <Row label="Sign in" value={status?.sign_in ?? ""} />

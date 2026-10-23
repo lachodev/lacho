@@ -1,0 +1,6 @@
+{
+  "server": ".",
+  "ui": "web",
+  "spa": true,
+  "guest_prefixes": ["/api"]
+}

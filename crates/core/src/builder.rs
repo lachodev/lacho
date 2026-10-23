@@ -38,6 +38,50 @@ pub trait Builder: Send + Sync {
     async fn build(&self, req: BuildRequest<'_>) -> anyhow::Result<BuildOutput>;
 }
 
+/// A directory the program already names as its browser UI, and the
+/// directory the built files are written to.
+#[derive(Debug, Clone)]
+pub struct UiPaths {
+    pub root: PathBuf,
+    pub output: PathBuf,
+}
+
+/// One language compile. `dir` is the server program. `stage` receives
+/// `guest.wasm`.
+pub struct CompileRequest<'a> {
+    pub app_id: &'a str,
+    pub dir: &'a Path,
+    pub stage: &'a Path,
+    pub log: &'a mut String,
+    pub on_log: Option<&'a (dyn Fn(&str) + Send + Sync)>,
+}
+
+/// A language that compiles a server program to `guest.wasm`.
+///
+/// The host registers these in order. The first one whose `claims` matches
+/// a directory compiles it. The web builder is not a language: the host
+/// calls it for the UI directory, then calls `compile` when a language
+/// claimed the server.
+#[async_trait]
+pub trait Language: Send + Sync {
+    fn id(&self) -> &'static str;
+
+    /// `dir` is a server program in this language.
+    fn claims(&self, dir: &Path) -> bool;
+
+    /// A UI directory named in this language's source, if any.
+    fn locate_ui(&self, _project: &Path) -> Option<UiPaths> {
+        None
+    }
+
+    /// Output directory this server source names beside `ui_root`.
+    fn ui_output(&self, _project: &Path, _server: &Path, _ui_root: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    async fn compile(&self, req: CompileRequest<'_>) -> anyhow::Result<()>;
+}
+
 /// Static directories tried in order when `lacho.json` names none.
 pub const ASSET_DIR_CANDIDATES: &[&str] = &["dist", "build", "out", "public"];
 

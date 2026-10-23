@@ -139,7 +139,7 @@ function useCrumbs() {
   }, [appId]);
 
   if (parts[0] === "settings") {
-    const section = parts[1] === "plugins" ? "Plugins" : parts[1] === "config" ? "Config" : parts[1] === "backups" ? "Backups" : "";
+    const section = parts[1] === "plugins" ? "Plugins" : parts[1] === "runtimes" ? "Runtimes" : parts[1] === "config" ? "Config" : parts[1] === "backups" ? "Backups" : "";
     const crumbs = [{ label: "Host", to: section ? "/settings" : "" }];
     if (section) crumbs.push({ label: section, to: "" });
     return crumbs;

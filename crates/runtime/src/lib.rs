@@ -134,10 +134,13 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     config.memory_guard_size(64 * 1024);
 
     let mut pool = PoolingAllocationConfig::default();
-    pool.total_core_instances(max_instances);
+    // A guest component is several core modules. `max_instances` is how many
+    // guests run at once. Memory slots stay at that count: each one reserves 4GiB.
+    let modules = max_instances.saturating_mul(4);
+    pool.total_core_instances(modules);
     pool.total_memories(max_instances);
-    pool.total_tables(max_instances);
-    pool.total_gc_heaps(max_instances);
+    pool.total_tables(modules);
+    pool.total_gc_heaps(modules);
     pool.max_memory_size(WASM32_MAX_LINEAR_MEMORY as usize);
     pool.max_unused_warm_slots(max_instances);
     config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
@@ -407,6 +410,7 @@ impl Runtime {
     pub fn shutdown(&self) {
         self.snapshot_all();
         self.inner.orgs.flush();
+        sock::clear_wasi_block();
     }
 }
 

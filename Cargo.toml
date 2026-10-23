@@ -4,6 +4,7 @@ members = [
     "crates/addon-abi",
     "crates/addon-env",
     "runtime/rust",
+    "runtime/go",
     "runtime/rust/shims",
     "runtime/web",
     "crates/config",
@@ -15,7 +16,7 @@ members = [
     "sdk",
     "bin",
 ]
-exclude = ["addons", "bench", "dashboard", "test/fixtures"]
+exclude = ["addons", "bench", "dashboard", "test/fixtures", "third_party"]
 
 [workspace.package]
 version = "0.2.0"
@@ -55,6 +56,7 @@ wasmtime-wasi = "49.0.3"
 lacho-addon-env = { path = "crates/addon-env" }
 lacho-addon-protocol = { path = "crates/addon-abi" }
 lacho-builder = { path = "runtime/rust" }
+lacho-go = { path = "runtime/go" }
 lacho-web = { path = "runtime/web" }
 lacho-shims = { path = "runtime/rust/shims" }
 lacho-config = { path = "crates/config" }
@@ -74,3 +76,6 @@ codegen-units = 4
 [profile.release.build-override]
 opt-level = 0
 strip = "none"
+
+[patch.crates-io]
+wasmtime-wasi = { path = "third_party/wasmtime-wasi" }

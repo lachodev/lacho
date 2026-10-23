@@ -59,6 +59,7 @@ pub struct HostInfo {
     pub listen_https: Option<String>,
     pub redirect_https: bool,
     pub rust: bool,
+    pub go: bool,
 }
 
 impl Core {

@@ -24,7 +24,11 @@ wasmtime::component::bindgen!({
             respond: func(id: s32, bytes: list<u8>) -> s32;
             dial: func() -> s32;
             exchange: func(id: s32, class: s32, bytes: list<u8>) -> tuple<s32, list<u8>>;
-            sqlite-exec: func(sql: list<u8>, params: list<u8>) -> tuple<s32, list<u8>>;
+            wait-dial: func(id: s32) -> s32;
+            sqlite-exec: func(sql: list<u8>, params: list<u8>) -> tuple<s32, s32, list<u8>>;
+            io-poll: func(id: s32) -> tuple<s32, list<u8>>;
+            file-io: func(op: s32, path: list<u8>, offset: s64, input: list<u8>, read-len: s32) -> tuple<s32, s32, list<u8>>;
+            timer: func(ms: s64) -> tuple<s32, s32>;
         }
 
         world app {
@@ -111,21 +115,50 @@ impl lacho::platform::host::Host for CommandState {
 
     fn exchange(&mut self, id: i32, class: i32, bytes: Vec<u8>) -> (i32, Vec<u8>) {
         match self.hub.exchange(id as u32, class, &bytes) {
-            Ok(reply) => (0, reply),
-            Err(_) => (-1, Vec::new()),
+            crate::sock::IoReply::Ready(reply) => (0, reply),
+            crate::sock::IoReply::Pending => (3, Vec::new()),
+            crate::sock::IoReply::Failed => (-1, Vec::new()),
         }
     }
 
-    fn sqlite_exec(&mut self, sql: Vec<u8>, params: Vec<u8>) -> (i32, Vec<u8>) {
-        match self.hub.sqlite_exec(&sql, &params) {
-            Ok(reply) => (0, reply),
-            Err(e) => {
-                let message = e.to_string();
-                let mut frame = vec![1];
-                frame.extend_from_slice(&(message.len() as u32).to_le_bytes());
-                frame.extend_from_slice(message.as_bytes());
-                (0, frame)
-            }
+    fn wait_dial(&mut self, id: i32) -> i32 {
+        if self.hub.wait_dial(id as u32) { 0 } else { 1 }
+    }
+
+    fn sqlite_exec(&mut self, sql: Vec<u8>, params: Vec<u8>) -> (i32, i32, Vec<u8>) {
+        match self.hub.sqlite_start(&sql, &params) {
+            Ok(id) => (3, id as i32, Vec::new()),
+            Err(()) => (-1, 0, Vec::new()),
+        }
+    }
+
+    fn io_poll(&mut self, id: i32) -> (i32, Vec<u8>) {
+        match self.hub.poll_job(id as u32, None) {
+            crate::sock::PollJob::Pending => (3, Vec::new()),
+            crate::sock::PollJob::Failed => (-1, Vec::new()),
+            crate::sock::PollJob::Need(_) => (2, Vec::new()),
+            crate::sock::PollJob::Ready(bytes) => (0, bytes),
+        }
+    }
+
+    fn file_io(
+        &mut self,
+        op: i32,
+        path: Vec<u8>,
+        offset: i64,
+        input: Vec<u8>,
+        read_len: i32,
+    ) -> (i32, i32, Vec<u8>) {
+        match self.hub.file_start(op, &path, offset, &input, read_len.max(0) as usize) {
+            Ok(id) => (3, id as i32, Vec::new()),
+            Err(()) => (-1, 0, Vec::new()),
+        }
+    }
+
+    fn timer(&mut self, ms: i64) -> (i32, i32) {
+        match self.hub.timer_start(ms.max(0) as u64) {
+            Ok(id) => (3, id as i32),
+            Err(()) => (-1, 0),
         }
     }
 }
@@ -151,6 +184,7 @@ pub(crate) fn run(
         .wt()
         .with_context(|| format!("preopen {} as /data", files.display()))?;
     let engine = component.engine().clone();
+    let wake = hub.clone();
     let mut linker = Linker::new(&engine);
     link(&mut linker)?;
     let mut store = Store::new(
@@ -171,8 +205,9 @@ pub(crate) fn run(
     store.set_epoch_deadline(u64::MAX / 4);
     // Drive the component without entering a Tokio runtime. The sqlite addon
     // blocks on Wasmtime's own runtime, and a current Tokio handle makes that
-    // nested `block_on` panic.
-    block_on(async move {
+    // nested `block_on` panic. WASI filesystem work uses wasmtime's own
+    // blocking pool, started only for the spawn.
+    block_on(wake, async move {
         let command = Command::instantiate_async(&mut store, &component, &linker)
             .await
             .wt()
@@ -191,19 +226,26 @@ pub(crate) fn run(
     })
 }
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+fn block_on<F: std::future::Future>(hub: Arc<crate::sock::SockHub>, future: F) -> F::Output {
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake};
 
-    struct ThreadWaker(std::thread::Thread);
+    struct ThreadWaker {
+        thread: std::thread::Thread,
+        hub: Arc<crate::sock::SockHub>,
+    }
     impl Wake for ThreadWaker {
         fn wake(self: Arc<Self>) {
-            self.0.unpark();
+            self.hub.poke();
+            self.thread.unpark();
         }
     }
 
     let mut future = std::pin::pin!(future);
-    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let waker = std::task::Waker::from(Arc::new(ThreadWaker {
+        thread: std::thread::current(),
+        hub,
+    }));
     let mut cx = Context::from_waker(&waker);
     loop {
         match future.as_mut().poll(&mut cx) {

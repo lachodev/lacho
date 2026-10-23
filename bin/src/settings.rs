@@ -39,6 +39,8 @@ pub struct Builder {
     pub cache: PathBuf,
     /// Set when `[builder] rust = true`.
     pub rust: Option<lacho_builder::RustConfig>,
+    /// Set when `[builder] go = true`.
+    pub go: Option<lacho_go::GoConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -209,6 +211,13 @@ struct BuilderFile {
     sdk: Option<PathBuf>,
     /// Per-build limit for cargo, e.g. `"10m"`.
     rust_timeout: Option<String>,
+    /// Build `go.mod` projects.
+    #[serde(default)]
+    go: bool,
+    /// Go binary; default `go` on `PATH`.
+    go_bin: Option<PathBuf>,
+    /// Per-build limit for `go build`, e.g. `"10m"`.
+    go_timeout: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -485,9 +494,28 @@ impl Settings {
         } else {
             None
         };
+        let go = if b.go {
+            let mut cfg = lacho_go::GoConfig::default();
+            if let Some(bin) = &b.go_bin {
+                cfg.go = if bin.components().count() > 1 {
+                    at(bin)
+                } else {
+                    bin.clone()
+                };
+            }
+            if let Some(t) = &b.go_timeout {
+                cfg.timeout = std::time::Duration::from_millis(
+                    parse_duration_ms(t).context("[builder].go_timeout")?,
+                );
+            }
+            Some(cfg)
+        } else {
+            None
+        };
         let builder = Builder {
             cache: data_dir.join("cache").join("builder"),
             rust,
+            go,
         };
         Ok(Self {
             path: PathBuf::new(),
@@ -603,6 +631,10 @@ memory = "8gb"
 [runtime.egress]
 additional_block = "a.test, b.test"
 
+[builder]
+rust = true
+go = false
+
 [defaults.http]
 request_size = "4mb"
 
@@ -638,6 +670,8 @@ source = "dashboard"
             Some(Path::new("/etc/lacho/dashboard"))
         );
         assert!(s.listen.redirect_https);
+        assert!(s.builder.rust.is_some());
+        assert!(s.builder.go.is_none());
         assert_eq!(s.core.backup_dir(), Some(Path::new("/var/backups/lacho")));
     }
 
