@@ -11,9 +11,9 @@
 //! Guests reach an addon with `OP_ADDON`; the host runs the packet off the
 //! guest, under the addon's lock.
 //!
-//! The host preopens `{durable}/{kind}` as `/data` and meters fuel. SQLite
-//! save/restores `image/{kind}.snap`. PGlite is file-backed PGDATA only
-//! (CHECKPOINT, no heap snap). The host does not interpret SQL.
+//! The host preopens `{durable}/{kind}` as `/data` and meters fuel. Idle saves
+//! `image/{kind}.snap`. Postgres also saves the WASI file table in that image.
+//! The host does not interpret SQL.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -97,9 +97,11 @@ impl AddonInstance {
 
         let mut builder = WasiCtxBuilder::new();
         builder.inherit_stderr();
+        let mount = format!("/{kind}");
         builder
-            .preopened_dir(&data_dir, "/data", FsPerms::ReadWrite)
-            .wt().with_context(|| format!("preopen {} as /data", data_dir.display()))?;
+            .preopened_dir(&data_dir, &mount, FsPerms::ReadWrite)
+            .wt()
+            .with_context(|| format!("preopen {} as {mount}", data_dir.display()))?;
 
         let mut store = Store::new(
             engine,
@@ -193,15 +195,14 @@ impl AddonInstance {
         prefix_dir: Option<&Path>,
         memory_budget: AppMemoryBudget,
     ) -> Result<Self> {
+        let _ = deploy_id;
         if pglite::module_is_pglite(module) {
-            // File-backed PGDATA only. Heap restore leaves dead WASI fds
-            // (silent `.in`). Wake is a new instantiate + open.
-            let _ = std::fs::remove_file(snap_path);
-            return Self::wake(
+            return Self::wake_pglite_from_snapshot(
                 engine,
                 module,
                 kind,
                 data_dir,
+                snap_path,
                 runtime_id,
                 prefix_dir,
                 memory_budget,
@@ -218,12 +219,8 @@ impl AddonInstance {
         )?;
         let meta = crate::snapshot::restore(&mut svc.store, &svc.instance, snap_path)
             .with_context(|| format!("restore addon memory kind={kind}"))?;
-        if !deploy_id.is_empty() && !meta.deploy_id.is_empty() && meta.deploy_id != deploy_id {
-            bail!(
-                "addon snapshot deploy_id mismatch kind={kind} (have={}, want={deploy_id})",
-                meta.deploy_id
-            );
-        }
+        // App deploys change guest wasm, not the addon. A sqlite/valkey heap
+        // from deploy A is still the same database for deploy B.
         if !runtime_id.is_empty() && meta.runtime_id != runtime_id {
             bail!("addon snapshot runtime_id mismatch kind={kind} (addon wasm rebuilt?)");
         }
@@ -324,34 +321,124 @@ impl AddonInstance {
         let _ = pglite::shutdown(&mut self.store, pgl);
     }
 
+    fn wake_pglite_from_snapshot(
+        engine: &Engine,
+        module: &Module,
+        kind: &str,
+        data_dir: PathBuf,
+        snap_path: &Path,
+        runtime_id: &str,
+        prefix_dir: Option<&Path>,
+        memory_budget: AppMemoryBudget,
+    ) -> Result<Self> {
+        let mut svc = Self::instantiate(
+            engine,
+            module,
+            kind,
+            data_dir.clone(),
+            runtime_id,
+            prefix_dir,
+            memory_budget.fork(),
+        )?;
+        let meta = match crate::snapshot::restore(&mut svc.store, &svc.instance, snap_path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                tracing::warn!(
+                    "postgres heap restore failed ({e:#}); cold-opening {}",
+                    data_dir.display()
+                );
+                return Self::wake(
+                    engine,
+                    module,
+                    kind,
+                    data_dir,
+                    runtime_id,
+                    prefix_dir,
+                    memory_budget,
+                );
+            }
+        };
+        if !runtime_id.is_empty() && meta.runtime_id != runtime_id {
+            tracing::warn!("postgres snapshot runtime_id mismatch; cold-opening");
+            return Self::wake(
+                engine,
+                module,
+                kind,
+                data_dir,
+                runtime_id,
+                prefix_dir,
+                memory_budget,
+            );
+        }
+        if meta.file_table.is_empty() {
+            tracing::warn!("postgres snapshot has no file table; cold-opening");
+            return Self::wake(
+                engine,
+                module,
+                kind,
+                data_dir,
+                runtime_id,
+                prefix_dir,
+                memory_budget,
+            );
+        }
+        let saved: Vec<_> = meta.file_table.iter().map(|fd| fd.to_wasi()).collect();
+        if let Err(e) = svc.store.data_mut().wasi.restore_file_table(&saved) {
+            tracing::warn!("postgres file-table restore failed ({e}); cold-opening");
+            return Self::wake(
+                engine,
+                module,
+                kind,
+                data_dir,
+                runtime_id,
+                prefix_dir,
+                memory_budget,
+            );
+        }
+        svc.call_open(true)?;
+        Ok(svc)
+    }
+
     pub fn dump_image(
         &mut self,
         durable_dir: &Path,
         deploy_id: &str,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<crate::snapshot::DumpResult> {
-        if let AddonAbi::Pglite(pgl) = &self.abi {
-            pglite::checkpoint(&mut self.store, pgl).ok();
-            // Rows live in `{durable}/postgres/`. Never write a 161 MB heap snap.
-            let stale = crate::snapshot::image_path(durable_dir, &self.kind);
-            let _ = std::fs::remove_file(&stale);
-            return Ok(crate::snapshot::DumpResult::Bytes(Vec::new()));
-        }
+        let _ = durable_dir;
+        let file_table = if matches!(self.abi, AddonAbi::Pglite(_)) {
+            if let AddonAbi::Pglite(pgl) = &self.abi {
+                pglite::checkpoint(&mut self.store, pgl).ok();
+            }
+            self.store
+                .data_mut()
+                .wasi
+                .save_file_table()
+                .context("save postgres file table")?
+                .into_iter()
+                .map(crate::snapshot::SavedFd::from_wasi)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let meta = crate::snapshot::SnapshotMeta {
             deploy_id: deploy_id.to_string(),
             runtime_id: self.runtime_id.clone(),
             labels: Default::default(),
+            file_table,
         };
         crate::snapshot::dump(&mut self.store, &self.instance, &meta, cancel)
     }
 
     pub fn call_packet(&mut self, request: &[u8], fuel_budget: u64) -> (Result<Vec<u8>>, u64) {
-        if let Err(error) = self.store.set_fuel(fuel_budget) {
-            return (Err(anyhow::Error::from(error)), 0);
-        }
+        let metered = self.store.set_fuel(fuel_budget).is_ok();
         let result = self.call_packet_inner(request);
-        let remaining = self.store.get_fuel().unwrap_or(0);
-        (result, fuel_budget.saturating_sub(remaining))
+        let used = if metered {
+            fuel_budget.saturating_sub(self.store.get_fuel().unwrap_or(0))
+        } else {
+            0
+        };
+        (result, used)
     }
 
     fn call_packet_inner(&mut self, request: &[u8]) -> Result<Vec<u8>> {

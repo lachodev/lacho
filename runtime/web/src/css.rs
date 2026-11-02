@@ -187,10 +187,38 @@ fn compile_file(
     Ok(inlined)
 }
 
+const TAILWIND_POSTCSS: &str = r#"
+import { readFileSync, writeFileSync } from "node:fs";
+import postcss from "postcss";
+import tailwind from "@tailwindcss/postcss";
+const input = process.argv[1];
+const output = process.argv[2];
+const result = await postcss([tailwind()]).process(readFileSync(input, "utf8"), { from: input });
+writeFileSync(output, result.css);
+"#;
+
 fn is_tailwind_entry(source: &str) -> bool {
     source.contains("@tailwind ")
         || source.contains("@import \"tailwindcss")
         || source.contains("@import 'tailwindcss")
+}
+
+/// Node prints the stack frame first. The sentence that names the failure
+/// is the `Error:` line further down.
+fn tailwind_detail(stderr: &str, stdout: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.contains("Browserslist"))
+        .collect();
+    lines
+        .iter()
+        .copied()
+        .find(|line| line.starts_with("Error:") || line.contains("Cannot find module"))
+        .or_else(|| lines.first().copied())
+        .unwrap_or("tailwindcss failed")
+        .to_string()
 }
 
 /// Run the lockfile's Tailwind compiler. The stylesheet is not CSS until then.
@@ -201,21 +229,34 @@ fn tailwind(input: &Path, root: &Path, filename: &str) -> anyhow::Result<String>
         root.join("node_modules/tailwindcss/dist/cli.mjs"),
     ]
     .into_iter()
-    .find(|path| path.is_file())
-    .ok_or_else(|| {
-        anyhow!(
-            "{filename} uses Tailwind, and the lockfile has no tailwindcss compiler"
-        )
-    })?;
+    .find(|path| path.is_file());
     let out = std::env::temp_dir().join(format!("lacho-tw-{}", uuid::Uuid::new_v4()));
-    let result = std::process::Command::new("node")
-        .arg(&cli)
-        .arg("--input")
-        .arg(input)
-        .arg("--output")
-        .arg(&out)
-        .current_dir(root)
-        .output();
+    let result = if let Some(cli) = cli {
+        std::process::Command::new("node")
+            .arg(&cli)
+            .arg("--input")
+            .arg(input)
+            .arg("--output")
+            .arg(&out)
+            .current_dir(root)
+            .output()
+    } else if root.join("node_modules/postcss/package.json").is_file()
+        && root
+            .join("node_modules/@tailwindcss/postcss/package.json")
+            .is_file()
+    {
+        // Tailwind 4 projects ship the PostCSS plugin instead of a CLI.
+        std::process::Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(TAILWIND_POSTCSS)
+            .arg(input)
+            .arg(&out)
+            .current_dir(root)
+            .output()
+    } else {
+        bail!("{filename} uses Tailwind, and the lockfile has no tailwindcss compiler")
+    };
     let result = match result {
         Ok(result) => result,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -228,13 +269,7 @@ fn tailwind(input: &Path, root: &Path, filename: &str) -> anyhow::Result<String>
     if !result.status.success() {
         let stderr = String::from_utf8_lossy(&result.stderr);
         let stdout = String::from_utf8_lossy(&result.stdout);
-        let detail = stderr
-            .lines()
-            .chain(stdout.lines())
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.contains("Browserslist"))
-            .unwrap_or("tailwindcss failed");
-        bail!("{filename}: {detail}");
+        bail!("{filename}: {}", tailwind_detail(&stderr, &stdout));
     }
     css.with_context(|| format!("{filename}: tailwindcss wrote no css"))
 }
@@ -316,6 +351,15 @@ impl<'i> Visitor<'i> for UrlRewriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tailwind_detail_prefers_the_error_line() {
+        let stderr = "node:internal/modules/cjs/loader:1591\n  const err = new Error(message);\nError: Cannot find module '../lightningcss.darwin-arm64.node'\n";
+        assert_eq!(
+            tailwind_detail(stderr, ""),
+            "Error: Cannot find module '../lightningcss.darwin-arm64.node'"
+        );
+    }
 
     #[test]
     fn inlines_imports_rewrites_urls_and_exports_modules() {

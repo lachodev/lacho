@@ -20,8 +20,11 @@ use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
 use super::instance::AddonStoreState;
 use crate::memory_budget::AppMemoryBudget;
 
+/// Pool size baked into a Postgres module when the addon does not set one.
+pub const DEFAULT_SHARED_BUFFERS: &str = "16MB";
+
 const LOW_GUC: &str = "\
-shared_buffers = 8MB
+shared_buffers = 16MB
 work_mem = 1MB
 temp_buffers = 1MB
 maintenance_work_mem = 16MB
@@ -45,15 +48,9 @@ pub struct PgliteAbi {
     pub shutdown: Option<TypedFunc<(), ()>>,
 }
 
-pub fn instantiate(
-    engine: &Engine,
-    module: &Module,
-    kind: &str,
-    data_dir: PathBuf,
-    prefix_dir: Option<&Path>,
-    memory_budget: AppMemoryBudget,
-) -> Result<(Store<AddonStoreState>, Instance, Memory, PgliteAbi)> {
-    fs::create_dir_all(&data_dir)
+/// Seed PGDATA / prefix / urandom under `data_dir` (host paths for WASI mounts).
+pub fn prepare_data_dir(data_dir: &Path, prefix_dir: Option<&Path>) -> Result<()> {
+    fs::create_dir_all(data_dir)
         .with_context(|| format!("create postgres data dir {}", data_dir.display()))?;
     if let Some(prefix) = prefix_dir {
         let dest = data_dir.join("pglite");
@@ -62,13 +59,14 @@ pub fn instantiate(
         ensure_sql_extensions(prefix, &dest)?;
     }
     write_urandom(&data_dir.join("dev"))?;
+    fs::create_dir_all(data_dir.join("pglite").join("base")).context("create PGDATA")?;
+    Ok(())
+}
 
+/// Mounts and env Postgres expects. Guest and sibling addon share this layout.
+pub fn apply_wasi(builder: &mut WasiCtxBuilder, data_dir: &Path) -> Result<()> {
     let pgdata = data_dir.join("pglite").join("base");
-    fs::create_dir_all(&pgdata).context("create PGDATA")?;
     let dev_dir = data_dir.join("dev");
-
-    let mut builder = WasiCtxBuilder::new();
-    builder.inherit_stderr();
     // Electric's first `pgl_backend` after initdb hardcodes `template1`
     // (`async_restart`). Resume uses `PGDATABASE`. They must match or
     // rows land in template1 and vanish on reopen into `postgres`.
@@ -88,21 +86,37 @@ pub fn instantiate(
         ("PGSSLMODE", "disable"),
     ]);
     builder
-        .preopened_dir(&data_dir, "/tmp", FsPerms::ReadWrite)
-        .wt().with_context(|| format!("preopen {} as /tmp", data_dir.display()))?;
+        .preopened_dir(data_dir, "/tmp", FsPerms::ReadWrite)
+        .wt()
+        .with_context(|| format!("preopen {} as /tmp", data_dir.display()))?;
     builder
-        .preopened_dir(
-            &pgdata,
-            "/tmp/pglite/base",
-            FsPerms::ReadWrite,
-        )
-        .wt().context("preopen PGDATA")?;
+        .preopened_dir(&pgdata, "/tmp/pglite/base", FsPerms::ReadWrite)
+        .wt()
+        .context("preopen PGDATA")?;
     builder
         .preopened_dir(&dev_dir, "/dev", FsPerms::ReadWrite)
-        .wt().context("preopen /dev")?;
+        .wt()
+        .context("preopen /dev")?;
+    Ok(())
+}
+
+pub fn instantiate(
+    engine: &Engine,
+    module: &Module,
+    kind: &str,
+    data_dir: PathBuf,
+    prefix_dir: Option<&Path>,
+    memory_budget: AppMemoryBudget,
+) -> Result<(Store<AddonStoreState>, Instance, Memory, PgliteAbi)> {
+    prepare_data_dir(&data_dir, prefix_dir)?;
+
+    let mut builder = WasiCtxBuilder::new();
+    builder.inherit_stderr();
+    apply_wasi(&mut builder, &data_dir)?;
     builder
         .preopened_dir(&data_dir, "/data", FsPerms::ReadWrite)
-        .wt().context("preopen /data")?;
+        .wt()
+        .context("preopen /data")?;
 
     let mut store = Store::new(
         engine,
@@ -130,6 +144,7 @@ pub fn instantiate(
         .get_typed_func::<(), ()>(&mut store, "interactive_one")
         .wt().context("pglite missing interactive_one")?;
 
+    let pgdata = data_dir.join("pglite").join("base");
     let abi = PgliteAbi {
         io_base: pgdata.join(".s.PGSQL.5432"),
         interactive_one,
@@ -153,8 +168,8 @@ pub fn instantiate(
     Ok((store, instance, memory, abi))
 }
 
-pub fn open(
-    store: &mut Store<AddonStoreState>,
+pub fn open<T>(
+    store: &mut Store<T>,
     instance: &Instance,
     data_dir: &Path,
     after_restore: bool,
@@ -191,8 +206,8 @@ pub fn open(
     Ok(())
 }
 
-fn set_public_search_path(
-    store: &mut Store<AddonStoreState>,
+fn set_public_search_path<T>(
+    store: &mut Store<T>,
     instance: &Instance,
     pgdata: &Path,
 ) -> Result<()> {
@@ -229,8 +244,8 @@ fn set_public_search_path(
     Ok(())
 }
 
-fn run_wasm_init(
-    store: &mut Store<AddonStoreState>,
+fn run_wasm_init<T>(
+    store: &mut Store<T>,
     instance: &Instance,
     cluster_exists: bool,
 ) -> Result<()> {
@@ -265,7 +280,7 @@ fn clear_stale_backend_files(pgdata: &Path) {
 
 /// Flush dirty pages onto file-backed PGDATA. Does not stop the backend
 /// (idle dump can still abort and keep the slot warm).
-pub fn checkpoint(store: &mut Store<AddonStoreState>, abi: &PgliteAbi) -> Result<()> {
+pub fn checkpoint<T>(store: &mut Store<T>, abi: &PgliteAbi) -> Result<()> {
     let req = encode_call(&Call {
         method: "sql".into(),
         args: Value::Map(vec![("sql".into(), Value::Text(b"CHECKPOINT".to_vec()))]),
@@ -275,7 +290,7 @@ pub fn checkpoint(store: &mut Store<AddonStoreState>, abi: &PgliteAbi) -> Result
     Ok(())
 }
 
-pub fn shutdown(store: &mut Store<AddonStoreState>, abi: &PgliteAbi) -> Result<()> {
+pub fn shutdown<T>(store: &mut Store<T>, abi: &PgliteAbi) -> Result<()> {
     if let Some(stop) = &abi.shutdown {
         stop.call(&mut *store, ()).wt().context("pgl_shutdown")?;
         tracing::info!("[lacho-postgres] pgl_shutdown");
@@ -283,8 +298,8 @@ pub fn shutdown(store: &mut Store<AddonStoreState>, abi: &PgliteAbi) -> Result<(
     Ok(())
 }
 
-pub fn handle_call(
-    store: &mut Store<AddonStoreState>,
+pub fn handle_call<T>(
+    store: &mut Store<T>,
     abi: &PgliteAbi,
     request: &[u8],
 ) -> Result<Vec<u8>> {
@@ -318,8 +333,8 @@ pub fn handle_call(
     encode_reply(&reply).context("encode postgres reply")
 }
 
-fn forward_wire(
-    store: &mut Store<AddonStoreState>,
+fn forward_wire<T>(
+    store: &mut Store<T>,
     abi: &PgliteAbi,
     payload: &[u8],
 ) -> Result<Vec<u8>> {
@@ -423,7 +438,7 @@ fn value_bytes(value: &Value) -> Option<&[u8]> {
     }
 }
 
-fn call_i32(store: &mut Store<AddonStoreState>, instance: &Instance, name: &str) -> Result<i32> {
+fn call_i32<T>(store: &mut Store<T>, instance: &Instance, name: &str) -> Result<i32> {
     if let Ok(f) = instance.get_typed_func::<(), i32>(&mut *store, name) {
         return f.call(&mut *store, ()).wt().with_context(|| name.to_string());
     }
@@ -434,9 +449,48 @@ fn call_i32(store: &mut Store<AddonStoreState>, instance: &Instance, name: &str)
     bail!("pglite missing {name}");
 }
 
+/// `shared_buffers` from the addon spec. Missing or empty uses [`DEFAULT_SHARED_BUFFERS`].
+pub fn shared_buffers_of(spec: &crate::limits::AddonSpec) -> String {
+    spec.options
+        .get("shared_buffers")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SHARED_BUFFERS)
+        .to_string()
+}
+
+/// Replace the startup `shared_buffers=128MB` in Electric's WASI binary.
+/// The value has to fit that slot (`128MB` is 5 characters).
+pub fn patch_shared_buffers(wasm: &[u8], size: &str) -> Result<Vec<u8>> {
+    let size = size.trim();
+    if size.is_empty()
+        || !size
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric())
+    {
+        bail!("shared_buffers `{size}` must be a size like 16MB");
+    }
+    let needle = b"shared_buffers=128MB";
+    let replacement = format!("shared_buffers={size}");
+    if replacement.len() > needle.len() {
+        bail!("shared_buffers `{size}` is longer than the 128MB startup slot");
+    }
+    let pos = wasm
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .context("postgres wasm has no shared_buffers=128MB startup setting")?;
+    let mut out = wasm.to_vec();
+    out[pos..pos + replacement.len()].copy_from_slice(replacement.as_bytes());
+    if replacement.len() < needle.len() {
+        out[pos + replacement.len()] = 0;
+    }
+    Ok(out)
+}
+
 fn append_low_gucs(path: &Path) -> Result<()> {
     let existing = fs::read_to_string(path).unwrap_or_default();
-    if existing.contains("shared_buffers = 8MB") {
+    if existing.contains("shared_buffers = 16MB") {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
@@ -536,10 +590,14 @@ mod tests {
     use wasmtime::{Config, Engine, Module, Store};
 
     fn toolchain_postgres() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.toolchain");
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = ["../.toolchain", "../../.toolchain"]
+            .into_iter()
+            .map(|rel| manifest.join(rel))
+            .find(|dir| dir.join("lacho-postgres.wasm").is_file() && dir.join("pglite-prefix").is_dir())?;
         let wasm = root.join("lacho-postgres.wasm");
         let prefix = root.join("pglite-prefix");
-        (wasm.is_file() && prefix.is_dir()).then_some((wasm, prefix))
+        Some((wasm, prefix))
     }
 
     #[test]
@@ -804,22 +862,37 @@ mod tests {
         );
         assert_eq!(decoded["ok"], true, "insert failed: {decoded}");
 
+        let idle_started = std::time::Instant::now();
         let dumped = bundle
             .dump_all(&data_dir, "dep-1", crate::snapshot::never_cancel())
             .expect("dump_all")
             .unwrap_or_default();
+        let dump_ms = idle_started.elapsed().as_secs_f64() * 1000.0;
         assert!(
-            dumped.is_empty(),
-            "PGlite should not generate snap bytes, got: {:?}",
-            dumped.iter().map(|(p, _)| p).collect::<Vec<_>>()
+            !dumped.is_empty(),
+            "postgres idle should write a heap image with its file table"
         );
+        for (path, bytes) in &dumped {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("snap dir");
+            }
+            fs::write(path, bytes).expect("write snap");
+        }
+        let drop_started = std::time::Instant::now();
         bundle.prepare_drop();
+        let drop_ms = drop_started.elapsed().as_secs_f64() * 1000.0;
         drop(bundle);
+        eprintln!(
+            "pglite idle without heap snap: dump={dump_ms:.1}ms prepare_drop={drop_ms:.1}ms"
+        );
 
+        let hot_started = std::time::Instant::now();
         let wake_bundle = crate::addons::AddonBundle::wake_all(
-            &engine, &modules, &data_dir, "test-app", "dep-1", &specs, &budget, false,
+            &engine, &modules, &data_dir, "test-app", "dep-1", &specs, &budget, true,
         )
         .expect("wake_all after idle drop");
+        let hot_ms = hot_started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("pglite hot without heap snap: wake={hot_ms:.1}ms");
 
         let reopened = wake_bundle
             .get("postgres")
@@ -1232,6 +1305,147 @@ CREATE TABLE "Insight" (
                 || !text.is_empty(),
             "expected portal/statement hazard or lucky success, got: {text}"
         );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn pglite_heap_restore_speed() {
+        let Some((wasm, prefix)) = toolchain_postgres() else {
+            eprintln!("skip: .toolchain/lacho-postgres.wasm not built");
+            return;
+        };
+        let mut config = Config::new();
+        config.consume_fuel(false);
+        let engine = Engine::new(&config).expect("engine");
+        let raw = fs::read(&wasm).expect("read pglite");
+        let patched = patch_shared_buffers(&raw, DEFAULT_SHARED_BUFFERS).expect("patch buffers");
+        let (module, runtime_id) =
+            crate::snapshot::module_from_bytes(&engine, &patched).expect("compile pglite");
+        let data_dir = std::env::temp_dir().join(format!(
+            "lacho-pglite-heap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let _ = fs::remove_dir_all(&data_dir);
+        let (mut store, instance, memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("open");
+        let _ = sql_call(
+            &mut store,
+            &abi,
+            "CREATE TABLE heap_t (id int); INSERT INTO heap_t VALUES (7); CHECKPOINT",
+        );
+        let bytes = memory.data_size(&store);
+        let file_table = store
+            .data_mut()
+            .wasi
+            .save_file_table()
+            .expect("save fds")
+            .into_iter()
+            .map(crate::snapshot::SavedFd::from_wasi)
+            .collect();
+        let meta = crate::snapshot::SnapshotMeta {
+            deploy_id: "heap-speed".into(),
+            runtime_id,
+            labels: Default::default(),
+            file_table,
+        };
+        let dump_started = std::time::Instant::now();
+        let image = match crate::snapshot::dump(
+            &mut store,
+            &instance,
+            &meta,
+            crate::snapshot::never_cancel(),
+        )
+        .expect("dump")
+        {
+            crate::snapshot::DumpResult::Bytes(bytes) => bytes,
+            crate::snapshot::DumpResult::Cancelled => panic!("dump cancelled"),
+        };
+        let dump_ms = dump_started.elapsed().as_secs_f64() * 1000.0;
+        let snap = data_dir.join("heap.snap");
+        let write_started = std::time::Instant::now();
+        fs::write(&snap, &image).expect("write snap");
+        let write_ms = write_started.elapsed().as_secs_f64() * 1000.0;
+        let image_bytes = image.len();
+        drop(image);
+        drop(store);
+        let _ = instance;
+        eprintln!(
+            "pglite heap dump: memory={:.1}MB image={:.1}MB dump={dump_ms:.1}ms write={write_ms:.1}ms",
+            bytes as f64 / 1024.0 / 1024.0,
+            image_bytes as f64 / 1024.0 / 1024.0
+        );
+
+        let inst_started = std::time::Instant::now();
+        let (mut store, instance, memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("re-instantiate");
+        let inst_ms = inst_started.elapsed().as_secs_f64() * 1000.0;
+        let restore_started = std::time::Instant::now();
+        let meta = crate::snapshot::restore(&mut store, &instance, &snap).expect("restore");
+        let saved: Vec<_> = meta.file_table.iter().map(|fd| fd.to_wasi()).collect();
+        store
+            .data_mut()
+            .wasi
+            .restore_file_table(&saved)
+            .expect("restore fds");
+        let restore_ms = restore_started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "pglite heap restore: instantiate={inst_ms:.1}ms restore={restore_ms:.1}ms fds={}",
+            saved.len()
+        );
+        let open_started = std::time::Instant::now();
+        open(&mut store, &instance, &data_dir, true).expect("open after restore");
+        let open_ms = open_started.elapsed().as_secs_f64() * 1000.0;
+        let restored = sql_call(&mut store, &abi, "SELECT id FROM heap_t");
+        let decoded = crate::addons::decode_postgres_simple(&restored).expect("decode");
+        eprintln!(
+            "pglite heap: memory={:.1}MB image={:.1}MB dump={dump_ms:.1}ms write={write_ms:.1}ms instantiate={inst_ms:.1}ms restore={restore_ms:.1}ms open_after={open_ms:.1}ms query={decoded}",
+            bytes as f64 / 1024.0 / 1024.0,
+            fs::metadata(&snap).expect("meta").len() as f64 / 1024.0 / 1024.0,
+        );
+        assert!(
+            (8 * 1024 * 1024..96 * 1024 * 1024).contains(&bytes),
+            "16MB buffer pool should stay under 96MB, heap was {bytes} bytes"
+        );
+        assert_eq!(decoded["rows"][0][0], 7, "{decoded}");
+        assert_eq!(memory.data_size(&store), bytes);
+        drop(store);
+        let _ = instance;
+
+        let cold_started = std::time::Instant::now();
+        let (mut store, instance, _memory, abi) = instantiate(
+            &engine,
+            &module,
+            "postgres",
+            data_dir.clone(),
+            Some(&prefix),
+            AppMemoryBudget::new(512 * 1024 * 1024),
+        )
+        .expect("cold instantiate");
+        open(&mut store, &instance, &data_dir, false).expect("cold open");
+        let cold_ms = cold_started.elapsed().as_secs_f64() * 1000.0;
+        let cold = sql_call(&mut store, &abi, "SELECT id FROM heap_t");
+        let cold_decoded = crate::addons::decode_postgres_simple(&cold).expect("decode cold");
+        eprintln!("pglite cold reopen: {cold_ms:.1}ms rows={}", cold_decoded["rows"]);
+        assert_eq!(cold_decoded["rows"][0][0], 7, "{cold_decoded}");
         let _ = fs::remove_dir_all(&data_dir);
     }
 }

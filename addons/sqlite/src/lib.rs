@@ -21,7 +21,7 @@ use lacho_addon_protocol::{decode_call, encode_reply, Call, Reply, Value};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params_from_iter, Connection};
 
-const DB_PATH: &str = "/data/db.sqlite";
+const DB_PATH: &str = "/sqlite/db.sqlite";
 
 static DB: Mutex<Option<Connection>> = Mutex::new(None);
 
@@ -64,12 +64,14 @@ fn open_db() -> Result<()> {
 
     let mode: String = conn
         .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
-        .unwrap_or_else(|_| "delete".into());
-    let _: String = conn
+        .context("journal_mode")?;
+    let _lock: String = conn
         .query_row("PRAGMA locking_mode=EXCLUSIVE", [], |r| r.get(0))
-        .unwrap_or_else(|_| "normal".into());
-    let _ = conn.pragma_update(None, "synchronous", "FULL");
-    let _ = conn.execute_batch("BEGIN IMMEDIATE; COMMIT;");
+        .context("locking_mode")?;
+    conn.pragma_update(None, "synchronous", "FULL")
+        .context("synchronous")?;
+    conn.execute_batch("BEGIN IMMEDIATE; COMMIT;")
+        .context("begin")?;
 
     eprintln!("[lacho-sqlite] open {DB_PATH} journal_mode={mode}");
     *guard = Some(conn);
@@ -253,6 +255,201 @@ pub extern "C" fn lacho_addon_call(
             &encode_error(format!("encode reply: {e}")),
         ),
     }
+}
+
+/// Guest frame in, guest frame out. Pointers are this module's memory.
+/// Returns 0, 2 when `out_cap` is short (`*n_out` = needed), or -1.
+#[no_mangle]
+pub unsafe extern "C" fn lacho_sqlite_query(
+    sql_ptr: i32,
+    sql_len: i32,
+    params_ptr: i32,
+    params_len: i32,
+    out_ptr: i32,
+    out_cap: i32,
+    n_out: i32,
+) -> i32 {
+    if sql_ptr < 0 || sql_len <= 0 || out_ptr < 0 || out_cap < 0 || n_out < 0 {
+        return -1;
+    }
+    if open_db().is_err() {
+        return write_frame(out_ptr, out_cap, n_out, &error_frame("open failed"));
+    }
+    let sql_bytes = guest_bytes(sql_ptr, sql_len);
+    let sql = match std::str::from_utf8(&sql_bytes) {
+        Ok(sql) => sql,
+        Err(_) => return write_frame(out_ptr, out_cap, n_out, &error_frame("sql is not utf-8")),
+    };
+    let params = if params_len <= 0 || params_ptr < 0 {
+        Vec::new()
+    } else {
+        let bytes = guest_bytes(params_ptr, params_len);
+        match decode_params(&bytes) {
+            Ok(params) => params,
+            Err(message) => return write_frame(out_ptr, out_cap, n_out, &error_frame(message)),
+        }
+    };
+    let frame = match exec_sql(sql, &params) {
+        Ok(value) => ok_frame(&value),
+        Err(e) => error_frame(&format!("{e:#}")),
+    };
+    write_frame(out_ptr, out_cap, n_out, &frame)
+}
+
+fn guest_bytes(ptr: i32, len: i32) -> Vec<u8> {
+    let len = len as usize;
+    let mut out = vec![0u8; len];
+    unsafe {
+        // Wasm address 0 is a real byte. slice::from_raw_parts treats it as null
+        // and the query then reaches SQLite as a null statement.
+        let src = std::hint::black_box(ptr as u32) as *const u8;
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = std::ptr::read_volatile(src.add(i));
+        }
+    }
+    out
+}
+
+fn exec_sql(sql: &str, params: &[Value]) -> Result<Value> {
+    let guard = DB.lock().map_err(|_| anyhow!("db lock poisoned"))?;
+    let conn = guard.as_ref().ok_or_else(|| anyhow!("sqlite is not open"))?;
+    run_stmt(conn, sql, params)
+}
+
+fn write_frame(out_ptr: i32, out_cap: i32, n_out: i32, frame: &[u8]) -> i32 {
+    guest_write(n_out, &(frame.len() as i32).to_le_bytes());
+    if frame.len() > out_cap as usize {
+        return 2;
+    }
+    guest_write(out_ptr, frame);
+    0
+}
+
+fn guest_write(ptr: i32, bytes: &[u8]) {
+    unsafe {
+        let dst = std::hint::black_box(ptr as u32) as *mut u8;
+        for (i, byte) in bytes.iter().enumerate() {
+            std::ptr::write_volatile(dst.add(i), *byte);
+        }
+    }
+}
+
+fn error_frame(message: &str) -> Vec<u8> {
+    let mut out = vec![1];
+    put_bytes(&mut out, message.as_bytes());
+    out
+}
+
+fn ok_frame(value: &Value) -> Vec<u8> {
+    let columns = value.map_get("columns").and_then(Value::as_list);
+    let rows = value.map_get("rows").and_then(Value::as_list);
+    let changes = value.map_get("changes").and_then(Value::as_i64).unwrap_or(0);
+    let rowid = value
+        .map_get("last_insert_rowid")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let mut out = vec![0];
+    out.extend_from_slice(&changes.to_le_bytes());
+    out.extend_from_slice(&rowid.to_le_bytes());
+    let cols = columns.unwrap_or(&[]);
+    put_u32(&mut out, cols.len());
+    for col in cols {
+        put_bytes(&mut out, col.as_text_str().unwrap_or_default().as_bytes());
+    }
+    let rows = rows.unwrap_or(&[]);
+    put_u32(&mut out, rows.len());
+    for row in rows {
+        let cells = row.as_list().unwrap_or(&[]);
+        for cell in cells {
+            put_cell(&mut out, cell);
+        }
+        for _ in cells.len()..cols.len() {
+            out.push(0);
+        }
+    }
+    out
+}
+
+fn put_cell(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null | Value::List(_) | Value::Map(_) => out.push(0),
+        Value::Bool(value) => {
+            out.push(1);
+            out.extend_from_slice(&i64::from(*value).to_le_bytes());
+        }
+        Value::Integer(value) => {
+            out.push(1);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Value::Real(value) => {
+            out.push(2);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Value::Text(value) => {
+            out.push(3);
+            put_bytes(out, value);
+        }
+        Value::Bytes(value) => {
+            out.push(4);
+            put_bytes(out, value);
+        }
+    }
+}
+
+fn put_u32(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u32(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn decode_params(bytes: &[u8]) -> Result<Vec<Value>, &'static str> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut i = 0usize;
+    let n = read_u32(bytes, &mut i)? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let kind = *bytes.get(i).ok_or("truncated param")?;
+        i += 1;
+        out.push(match kind {
+            0 => Value::Null,
+            1 => Value::Integer(read_i64(bytes, &mut i)?),
+            2 => Value::Real(f64::from_le_bytes(read_n::<8>(bytes, &mut i)?)),
+            3 => Value::Text(read_blob(bytes, &mut i)?),
+            4 => Value::Bytes(read_blob(bytes, &mut i)?),
+            _ => return Err("unknown param"),
+        });
+    }
+    Ok(out)
+}
+
+fn read_u32(bytes: &[u8], i: &mut usize) -> Result<u32, &'static str> {
+    Ok(u32::from_le_bytes(read_n::<4>(bytes, i)?))
+}
+
+fn read_i64(bytes: &[u8], i: &mut usize) -> Result<i64, &'static str> {
+    Ok(i64::from_le_bytes(read_n::<8>(bytes, i)?))
+}
+
+fn read_blob(bytes: &[u8], i: &mut usize) -> Result<Vec<u8>, &'static str> {
+    let n = read_u32(bytes, i)? as usize;
+    let end = i.checked_add(n).ok_or("truncated blob")?;
+    let bytes = bytes.get(*i..end).ok_or("truncated blob")?.to_vec();
+    *i = end;
+    Ok(bytes)
+}
+
+fn read_n<const N: usize>(bytes: &[u8], i: &mut usize) -> Result<[u8; N], &'static str> {
+    let end = i.checked_add(N).ok_or("truncated")?;
+    let chunk = bytes.get(*i..end).ok_or("truncated")?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(chunk);
+    *i = end;
+    Ok(out)
 }
 
 #[no_mangle]

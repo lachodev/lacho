@@ -1,9 +1,9 @@
 //! Lacho's execution layer: warm Wasmtime guests with addons, idle snapshots,
 //! and usage metering.
 //!
-//! Every method on [`Runtime`] blocks until its own result is ready; other
-//! requests to the same app run meanwhile. Async callers run them on
-//! `spawn_blocking`; dropping a guest store on a Tokio worker panics.
+//! A socket guest is a future on the wasm executor. Waiting costs the
+//! instance's memory. [`Runtime::serve`] still blocks for callers that are
+//! not async; the edge uses [`Runtime::serve_async`].
 
 mod addons;
 mod app_id;
@@ -14,6 +14,9 @@ mod component_guest;
 mod egress;
 mod env_crypto;
 mod guest;
+mod guest_exec;
+mod link;
+mod merge;
 pub mod limits;
 mod memory_budget;
 mod ops;
@@ -104,7 +107,10 @@ pub struct Runtime {
 pub(crate) struct Inner {
     pub cfg: RuntimeConfig,
     pub engine: Engine,
+    /// Turn-style SDK guests. Host imports return before the call unwinds.
     pub linker: Linker<HostState>,
+    /// Socket guests. `wait` and WASI polls are futures on this linker.
+    pub guest_linker: Linker<HostState>,
     pub addon_modules: addons::AddonModules,
     pub egress: Arc<egress::EgressGate>,
     pub orgs: Arc<orgs::OrgTable>,
@@ -125,7 +131,9 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     config.wasm_component_model_threading(true);
     config.wasm_component_model_map(true);
     config.wasm_component_model_implements(true);
-    config.consume_fuel(true);
+    // Epoch ticks bound a request. Per-instruction fuel made a warm page
+    // hundreds of milliseconds; CPU is metered from wall time instead.
+    config.consume_fuel(false);
     config.epoch_interruption(true);
     config.memory_init_cow(true);
     config.max_wasm_stack(8 * 1024 * 1024);
@@ -151,6 +159,7 @@ impl Runtime {
     pub fn new(cfg: RuntimeConfig) -> Result<Self> {
         let engine = build_engine(cfg.max_instances)?;
         let linker = guest::build_linker(&engine)?;
+        let guest_linker = guest::build_socket_linker(&engine)?;
         let cache = cfg
             .module_cache
             .clone()
@@ -168,6 +177,7 @@ impl Runtime {
                 cfg,
                 engine,
                 linker,
+                guest_linker,
                 addon_modules,
                 egress,
                 orgs,
@@ -175,7 +185,7 @@ impl Runtime {
                 gates: Mutex::new(HashMap::new()),
                 guests: Mutex::new(HashMap::new()),
                 metrics: pool::Metrics::default(),
-                workers: workers::Workers::new(),
+                workers: workers::Workers::shared(),
             }),
         };
         rt.spawn_epoch_ticker();
@@ -287,7 +297,7 @@ impl Runtime {
         let dir = self.app_dir(app_id)?;
         let manifest = artifacts::install(
             &self.inner.engine,
-            &self.inner.linker,
+            &self.inner.guest_linker,
             &dir,
             deploy_id,
             stage,
@@ -299,6 +309,11 @@ impl Runtime {
             .expect("guests poisoned")
             .remove(app_id);
         self.evict(app_id);
+        if manifest.guest.is_some() {
+            self.prepare_boot(app_id).with_context(|| {
+                format!("{app_id}: first boot after deploy {deploy_id}")
+            })?;
+        }
         let _ = app_logs::append(&dir, "info", "host", &format!("deployed {deploy_id}"));
         Ok(manifest)
     }

@@ -393,15 +393,20 @@ impl Core {
         let Some(manifest) = self.runtime.manifest(app_id).ok().flatten() else {
             return Site::default();
         };
+        let guest = manifest.guest.is_some();
         let static_dir = self
             .runtime
             .current_release(app_id)
             .map(|r| r.join("static"))
             .filter(|_| manifest.static_dir);
+        let files = match &static_dir {
+            Some(dir) if guest => crate::assets::guest_static_files(dir, files),
+            _ => files.into_iter().collect(),
+        };
         Site {
             static_dir,
-            files: files.into_iter().collect(),
-            guest: manifest.guest.is_some(),
+            files,
+            guest,
             spa: manifest.spa,
             static_prefixes: manifest.static_prefixes,
             guest_prefixes: manifest.guest_prefixes,

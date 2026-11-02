@@ -1021,7 +1021,7 @@ export function Settings() {
             <div className="space-y-2">
               <Label htmlFor="server-dir">Server</Label>
               <Input id="server-dir" className="font-mono text-xs" placeholder="server" value={serverDir} onChange={(e) => setServerDir(e.target.value)} />
-              <p className="text-xs text-muted-foreground">The Rust program. Empty when the app is only pages.</p>
+              <p className="text-xs text-muted-foreground">The guest program (Rust or Go). Empty when the app is only pages.</p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="ui-dir">Web</Label>

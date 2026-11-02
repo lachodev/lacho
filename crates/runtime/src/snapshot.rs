@@ -30,7 +30,10 @@ use crate::WasmtimeResult;
 /// Copy this many bytes then re-check cancel so a large dump cannot sit on a request.
 const DUMP_CHUNK: usize = 256 * 1024;
 use serde::{Deserialize, Serialize};
-use wasmtime::{Engine, Extern, Global, Instance, Memory, Module, Mutability, Store, Val};
+use wasmtime::{
+    AsContext, AsContextMut, Engine, Extern, Func, Global, Instance, Memory, Module, Mutability,
+    Ref, Store, Table, Val,
+};
 
 const MAGIC: &[u8; 8] = b"LCHSNAP2";
 
@@ -45,6 +48,114 @@ pub struct SnapshotMeta {
     pub runtime_id: String,
     #[serde(default)]
     pub labels: HashMap<String, i64>,
+    /// WASI files that were open when this image was taken. Empty for guests
+    /// and for addons whose files are rebound by `lacho_addon_open`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_table: Vec<SavedFd>,
+}
+
+/// One WASI file-table entry stored beside a heap image.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedFd {
+    pub number: u32,
+    #[serde(flatten)]
+    pub kind: SavedFdKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedFdKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    Directory {
+        host_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest_path: Option<String>,
+        read: bool,
+        write: bool,
+    },
+    File {
+        host_path: String,
+        offset: u64,
+        read: bool,
+        write: bool,
+        append: bool,
+    },
+}
+
+impl SavedFd {
+    pub fn from_wasi(fd: wasmtime_wasi::p1::SavedFd) -> Self {
+        let kind = match fd.kind {
+            wasmtime_wasi::p1::SavedFdKind::Stdin => SavedFdKind::Stdin,
+            wasmtime_wasi::p1::SavedFdKind::Stdout => SavedFdKind::Stdout,
+            wasmtime_wasi::p1::SavedFdKind::Stderr => SavedFdKind::Stderr,
+            wasmtime_wasi::p1::SavedFdKind::Directory {
+                host_path,
+                guest_path,
+                read,
+                write,
+            } => SavedFdKind::Directory {
+                host_path: host_path.display().to_string(),
+                guest_path,
+                read,
+                write,
+            },
+            wasmtime_wasi::p1::SavedFdKind::File {
+                host_path,
+                offset,
+                read,
+                write,
+                append,
+            } => SavedFdKind::File {
+                host_path: host_path.display().to_string(),
+                offset,
+                read,
+                write,
+                append,
+            },
+        };
+        Self {
+            number: fd.number,
+            kind,
+        }
+    }
+
+    pub fn to_wasi(&self) -> wasmtime_wasi::p1::SavedFd {
+        let kind = match &self.kind {
+            SavedFdKind::Stdin => wasmtime_wasi::p1::SavedFdKind::Stdin,
+            SavedFdKind::Stdout => wasmtime_wasi::p1::SavedFdKind::Stdout,
+            SavedFdKind::Stderr => wasmtime_wasi::p1::SavedFdKind::Stderr,
+            SavedFdKind::Directory {
+                host_path,
+                guest_path,
+                read,
+                write,
+            } => wasmtime_wasi::p1::SavedFdKind::Directory {
+                host_path: host_path.into(),
+                guest_path: guest_path.clone(),
+                read: *read,
+                write: *write,
+            },
+            SavedFdKind::File {
+                host_path,
+                offset,
+                read,
+                write,
+                append,
+            } => wasmtime_wasi::p1::SavedFdKind::File {
+                host_path: host_path.into(),
+                offset: *offset,
+                read: *read,
+                write: *write,
+                append: *append,
+            },
+        };
+        wasmtime_wasi::p1::SavedFd {
+            number: self.number,
+            kind,
+        }
+    }
 }
 
 impl SnapshotMeta {
@@ -131,6 +242,23 @@ pub fn with_snapshot_exports(wasm: &[u8]) -> Result<Vec<u8>> {
             extras.push((format!("__lacho_global_{idx}"), 3, *idx));
         }
     }
+    if let Some(idx) = resume_func_index(wasm) {
+        if idx < function_count(wasm) && !existing.values().any(|n| n == "lacho_resume") {
+            extras.push(("lacho_resume".to_string(), 0, idx));
+        }
+    }
+    if let Some(idx) = func_index_named(wasm, "net.ioPoller") {
+        if idx < function_count(wasm) && !existing.values().any(|n| n == "lacho_poller") {
+            extras.push(("lacho_poller".to_string(), 0, idx));
+        }
+    }
+    let nfuncs = function_count(wasm);
+    for i in 0..nfuncs {
+        let name = format!("__lacho_fn_{i}");
+        if !existing.values().any(|n| n == &name) {
+            extras.push((name, 0, i));
+        }
+    }
     if extras.is_empty() {
         return Ok(wasm.to_vec());
     }
@@ -188,6 +316,100 @@ pub fn with_snapshot_exports(wasm: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Go's scheduler loop. A restored `_start` guest continues here instead of `main`.
+fn resume_func_index(wasm: &[u8]) -> Option<u32> {
+    func_index_named(wasm, "wasm_pc_f_loop")
+}
+
+fn func_index_named(wasm: &[u8], want: &str) -> Option<u32> {
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        let Ok(payload) = payload else { return None };
+        let wasmparser::Payload::CustomSection(section) = payload else {
+            continue;
+        };
+        if section.name() != "name" {
+            continue;
+        }
+        let reader = wasmparser::BinaryReader::new(section.data(), section.data_offset());
+        let names = wasmparser::NameSectionReader::new(reader);
+        for part in names {
+            let Ok(wasmparser::Name::Function(map)) = part else {
+                continue;
+            };
+            for naming in map {
+                let Ok(naming) = naming else { continue };
+                if naming.name == want {
+                    return Some(naming.index);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Point Go's `wasm_pc_f_loop` at `net.ioPoller` so a restored guest can wait
+/// again. Pause leaves a PC that is not a live table slot.
+pub fn patch_go_resume_pc<T>(store: &mut Store<T>, instance: &Instance) -> Result<()> {
+    let Some(poller) = instance.get_func(&mut *store, "lacho_poller") else {
+        return Ok(());
+    };
+    let Some(table) = instance.get_table(&mut *store, "__indirect_function_table") else {
+        return Ok(());
+    };
+    let Some(spg) = instance.get_global(&mut *store, "__lacho_global_0") else {
+        return Ok(());
+    };
+    let raw = poller.to_raw(&mut *store) as usize;
+    let size = table.size(&store.as_context());
+    let mut pc_f = None;
+    for i in 0..size {
+        if let Some(Ref::Func(Some(f))) = table.get(&mut *store, i) {
+            if f.to_raw(&mut *store) as usize == raw {
+                pc_f = Some(i as u32);
+                break;
+            }
+        }
+    }
+    let Some(pc_f) = pc_f else {
+        bail!("ioPoller is not in the funcref table");
+    };
+    let Val::I32(sp) = spg.get(&mut *store) else {
+        return Ok(());
+    };
+    let addr = (sp as u32).saturating_sub(8) as usize;
+    let mem = instance
+        .get_memory(&mut *store, "memory")
+        .context("guest memory")?;
+    let data = mem.data_mut(&mut *store);
+    if addr + 6 > data.len() {
+        bail!("SP-8 is outside guest memory");
+    }
+    data[addr..addr + 2].copy_from_slice(&0u16.to_le_bytes());
+    data[addr + 2..addr + 6].copy_from_slice(&pc_f.to_le_bytes());
+    Ok(())
+}
+
+fn function_count(wasm: &[u8]) -> u32 {
+    let mut n = 0u32;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        let Ok(payload) = payload else { return n };
+        match payload {
+            wasmparser::Payload::ImportSection(reader) => {
+                for imp in reader.into_iter().flatten() {
+                    if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
+                        n += 1;
+                    }
+                }
+            }
+            wasmparser::Payload::FunctionSection(reader) => {
+                n = n.saturating_add(reader.count());
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let dig = Sha256::digest(bytes);
@@ -198,11 +420,55 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Returns `(module, runtime_id)` where `runtime_id` is SHA-256 of prepared bytes.
 pub fn module_from_file(engine: &Engine, path: &Path) -> Result<(Module, String)> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let prepared = with_snapshot_exports(&bytes)
-        .with_context(|| format!("inject snapshot exports into {}", path.display()))?;
+    module_from_bytes(engine, &bytes)
+        .with_context(|| format!("compile wasm module {}", path.display()))
+}
+
+/// Compile `bytes` after injecting snapshot exports. `runtime_id` is the hash
+/// of the prepared module, so a patched Postgres image does not match a snap
+/// taken from a different `shared_buffers`.
+pub fn module_from_bytes(engine: &Engine, bytes: &[u8]) -> Result<(Module, String)> {
+    let prepared = with_snapshot_exports(bytes).context("inject snapshot exports")?;
     let runtime_id = sha256_hex(&prepared);
     let module = Module::from_binary(engine, &prepared)
-        .wt().with_context(|| format!("compile wasm module {}", path.display()))?;
+        .wt()
+        .context("compile wasm module")?;
+    Ok((module, runtime_id))
+}
+
+pub fn module_from_bytes_cached(
+    engine: &Engine,
+    bytes: &[u8],
+    cache: Option<&Path>,
+) -> Result<(Module, String)> {
+    let Some(cache) = cache else {
+        return module_from_bytes(engine, bytes);
+    };
+    let engine_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        engine.precompile_compatibility_hash().hash(&mut h);
+        h.finish()
+    };
+    const PREPARE_GEN: u32 = 2;
+    let stem = format!("{}-{engine_key:016x}-p{PREPARE_GEN}", sha256_hex(bytes));
+    let cwasm = cache.join(format!("{stem}.cwasm"));
+    let id_file = cache.join(format!("{stem}.id"));
+    if let (Ok(id), true) = (fs::read_to_string(&id_file), cwasm.is_file()) {
+        if let Ok(module) = unsafe { Module::deserialize_file(engine, &cwasm) } {
+            return Ok((module, id.trim().to_string()));
+        }
+    }
+    let (module, runtime_id) = module_from_bytes(engine, bytes)?;
+    if fs::create_dir_all(cache).is_ok() {
+        if let Ok(serialized) = module.serialize() {
+            let tmp = cache.join(format!("{stem}.{}.tmp", std::process::id()));
+            if fs::write(&tmp, serialized).is_ok() && fs::rename(&tmp, &cwasm).is_ok() {
+                let _ = fs::write(&id_file, &runtime_id);
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    }
     Ok((module, runtime_id))
 }
 
@@ -223,7 +489,9 @@ pub fn module_from_file_cached(
         engine.precompile_compatibility_hash().hash(&mut h);
         h.finish()
     };
-    let stem = format!("{}-{engine_key:016x}", sha256_hex(&bytes));
+    // Bump when `with_snapshot_exports` changes so old `.cwasm` is not reused.
+    const PREPARE_GEN: u32 = 2;
+    let stem = format!("{}-{engine_key:016x}-p{PREPARE_GEN}", sha256_hex(&bytes));
     let cwasm = cache.join(format!("{stem}.cwasm"));
     let id_file = cache.join(format!("{stem}.id"));
     if let (Ok(id), true) = (fs::read_to_string(&id_file), cwasm.is_file()) {
@@ -263,8 +531,8 @@ fn cancelled(flag: &AtomicBool) -> bool {
 
 /// Copy exported memories + mutable globals into a buffer. Does not touch disk.
 /// Checks `cancel` between chunks so inbound traffic can abort.
-pub fn dump<T>(
-    store: &mut Store<T>,
+pub fn dump<T: 'static>(
+    store: &mut impl AsContextMut<Data = T>,
     instance: &Instance,
     meta: &SnapshotMeta,
     cancel: &AtomicBool,
@@ -281,6 +549,8 @@ pub fn dump<T>(
 
     let mut memories: Vec<(String, Memory)> = Vec::new();
     let mut globals: Vec<(String, Global)> = Vec::new();
+    let mut tables: Vec<(String, Table)> = Vec::new();
+    let mut funcs: Vec<(String, Func)> = Vec::new();
     let exports: Vec<(String, Extern)> = instance
         .exports(&mut *store)
         .map(|e| (e.name().to_string(), e.into_extern()))
@@ -288,11 +558,27 @@ pub fn dump<T>(
     for (name, ext) in exports {
         match ext {
             Extern::Memory(m) => memories.push((name, m)),
-            Extern::Global(g) if g.ty(&*store).mutability() == Mutability::Var => {
+            Extern::Table(t) => {
+                let ty = t.ty(&store.as_context());
+                let ht = ty.element().heap_type();
+                if ht.is_func() || ht.is_concrete_func() || ht.is_no_func() {
+                    tables.push((name, t));
+                }
+            }
+            Extern::Func(f) => funcs.push((name, f)),
+            Extern::Global(g) if g.ty(&store.as_context()).mutability() == Mutability::Var => {
                 globals.push((name, g));
             }
             _ => {}
         }
+    }
+    let mut func_raw = HashMap::new();
+    for (name, f) in &funcs {
+        let Some(idx) = name.strip_prefix("__lacho_fn_") else {
+            continue;
+        };
+        let Ok(idx) = idx.parse::<u32>() else { continue };
+        func_raw.insert(f.to_raw(&mut *store) as usize, idx);
     }
 
     out.extend_from_slice(&(memories.len() as u32).to_le_bytes());
@@ -301,8 +587,8 @@ pub fn dump<T>(
             return Ok(DumpResult::Cancelled);
         }
         append_str(&mut out, name);
-        let pages = mem.size(&*store);
-        let data = mem.data(&*store);
+        let pages = mem.size(&store.as_context());
+        let data = mem.data(&store.as_context()).to_vec();
         out.extend_from_slice(&pages.to_le_bytes());
         out.extend_from_slice(&(data.len() as u64).to_le_bytes());
         let mut offset = 0usize;
@@ -323,6 +609,27 @@ pub fn dump<T>(
         }
         append_str(&mut out, name);
         append_val(&mut out, &g.get(&mut *store))?;
+    }
+
+    out.extend_from_slice(&(tables.len() as u32).to_le_bytes());
+    for (name, table) in &tables {
+        if cancelled(cancel) {
+            return Ok(DumpResult::Cancelled);
+        }
+        append_str(&mut out, name);
+        let size = table.size(&store.as_context());
+        out.extend_from_slice(&size.to_le_bytes());
+        for i in 0..size {
+            let slot = match table.get(&mut *store, i) {
+                Some(Ref::Func(None)) | None => u32::MAX,
+                Some(Ref::Func(Some(f))) => func_raw
+                    .get(&(f.to_raw(&mut *store) as usize))
+                    .copied()
+                    .unwrap_or(u32::MAX),
+                Some(_) => u32::MAX,
+            };
+            out.extend_from_slice(&slot.to_le_bytes());
+        }
     }
 
     Ok(DumpResult::Bytes(out))
@@ -439,6 +746,45 @@ pub fn restore<T>(store: &mut Store<T>, instance: &Instance, path: &Path) -> Res
             .with_context(|| format!("snapshot global `{name}` missing on instance"))?;
         g.set(&mut *store, val)
             .wt().with_context(|| format!("set global `{name}`"))?;
+    }
+
+    let mut table_len = [0u8; 4];
+    match f.read_exact(&mut table_len) {
+        Ok(()) => {
+            let table_count = u32::from_le_bytes(table_len) as usize;
+            for _ in 0..table_count {
+                let name = read_str(&mut f)?;
+                let size = read_u64(&mut f)?;
+                let table = instance
+                    .get_table(&mut *store, &name)
+                    .with_context(|| format!("snapshot table `{name}` missing on instance"))?;
+                let cur = table.size(&*store);
+                if size > cur {
+                    table
+                        .grow(&mut *store, size - cur, Ref::Func(None))
+                        .wt()
+                        .with_context(|| format!("grow table `{name}` to {size}"))?;
+                }
+                for i in 0..size {
+                    let idx = read_u32(&mut f)?;
+                    let val = if idx == u32::MAX {
+                        Ref::Func(None)
+                    } else {
+                        let fname = format!("__lacho_fn_{idx}");
+                        let f = instance.get_func(&mut *store, &fname).with_context(|| {
+                            format!("snapshot function `{fname}` missing on instance")
+                        })?;
+                        Ref::Func(Some(f))
+                    };
+                    table
+                        .set(&mut *store, i, val)
+                        .wt()
+                        .with_context(|| format!("set table `{name}`[{i}]"))?;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        Err(e) => return Err(e).context("read snapshot tables"),
     }
 
     Ok(meta)
@@ -617,6 +963,25 @@ mod tests {
     use super::*;
     use wasmtime::{Config, Engine, Linker, Store};
 
+    #[test]
+    fn a_go_name_section_names_the_scheduler_loop() {
+        let wasm = std::env::var_os("LACHO_GO_WASM");
+        let Some(path) = wasm else { return };
+        let bytes = fs::read(path).unwrap();
+        let idx = resume_func_index(&bytes).expect("wasm_pc_f_loop");
+        assert!(idx < function_count(&bytes), "{idx}");
+        let prepared = with_snapshot_exports(&bytes).unwrap();
+        assert!(
+            prepared.windows(b"lacho_resume".len()).any(|w| w == b"lacho_resume"),
+            "idx={idx} funcs={}",
+            function_count(&bytes)
+        );
+        assert!(
+            prepared.windows(b"lacho_poller".len()).any(|w| w == b"lacho_poller"),
+            "net.ioPoller must be exported for idle resume"
+        );
+    }
+
     fn save<T>(store: &mut Store<T>, instance: &Instance, path: &Path, meta: &SnapshotMeta) {
         match dump(store, instance, meta, never_cancel()).unwrap() {
             DumpResult::Cancelled => unreachable!("never_cancel"),
@@ -647,7 +1012,59 @@ mod tests {
         assert!(module
             .exports()
             .any(|e| e.name() == "__indirect_function_table" && e.ty().table().is_some()));
+        assert!(module.exports().any(|e| e.name() == "__lacho_fn_0"));
         assert_eq!(with_snapshot_exports(&prepared).unwrap(), prepared);
+    }
+
+    #[test]
+    fn save_restore_includes_funcref_table() {
+        let raw = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (table 2 funcref)
+                (global (mut i32) (i32.const 0))
+                (func $a)
+                (func $b)
+                (elem (i32.const 0) $a))"#,
+        )
+        .unwrap();
+        let wasm = with_snapshot_exports(&raw).unwrap();
+        let engine = Engine::new(&Config::new()).unwrap();
+        let module = Module::from_binary(&engine, &wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let table = instance
+            .get_table(&mut store, "__indirect_function_table")
+            .expect("table");
+        let b = instance.get_func(&mut store, "__lacho_fn_1").unwrap();
+        table
+            .set(&mut store, 1, Ref::Func(Some(b)))
+            .unwrap();
+        let dir = tempfile_dir();
+        let path = dir.join("table.snap");
+        save(&mut store, &instance, &path, &SnapshotMeta::default());
+
+        let mut store2 = Store::new(&engine, ());
+        let instance2 = Linker::new(&engine)
+            .instantiate(&mut store2, &module)
+            .unwrap();
+        restore(&mut store2, &instance2, &path).unwrap();
+        let table2 = instance2
+            .get_table(&mut store2, "__indirect_function_table")
+            .unwrap();
+        let want = instance2
+            .get_func(&mut store2, "__lacho_fn_1")
+            .unwrap()
+            .to_raw(&mut store2) as usize;
+        match table2.get(&mut store2, 1) {
+            Some(Ref::Func(Some(f))) => {
+                assert_eq!(f.to_raw(&mut store2) as usize, want)
+            }
+            other => panic!("slot 1: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -712,6 +1129,7 @@ mod tests {
             deploy_id: "dep-1".into(),
             runtime_id: "abc123runtime".into(),
             labels: Default::default(),
+            file_table: Vec::new(),
         };
         save(&mut store, &instance, &path, &meta);
         let peeked = peek_meta(&path).unwrap();

@@ -56,7 +56,7 @@ pub fn exchange(id: i32, class: i32, bytes: &[u8]) -> Result<Exchange, ()> {
     let (rc, reply) = lacho::platform::host::exchange(id, class, bytes);
     match rc {
         0 => Ok(Exchange::Ready(reply)),
-        3 => Ok(Exchange::Pending),
+        1 | 3 => Ok(Exchange::Pending),
         _ => Err(()),
     }
 }

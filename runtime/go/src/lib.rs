@@ -1,9 +1,15 @@
 //! The Go language runtime.
 //!
 //! A module with `go.mod` compiles to `guest.wasm` (`GOOS=wasip1`). The
-//! build replaces Go's in-process `net` stand-in, so `net.Listen` and
-//! `net.Dial` call the host. The host runs `_start` the same way it runs
-//! any other socket guest.
+//! program is the module root when that package is `main`, and
+//! `./cmd/<module>` otherwise. `server` may name one command; the module
+//! root is the directory above it that holds `go.mod`. The build replaces
+//! Go's in-process `net` stand-in, so `net.Listen` and `net.Dial` call the
+//! host. The host runs `_start` the same way it runs any other socket guest.
+//! WASI has no zoneinfo files, so the build embeds the timezone database
+//! and `time.LoadLocation` can name a zone.
+//! WASI has no zoneinfo files, so the build embeds the timezone database
+//! and `time.LoadLocation` can name a zone.
 
 use std::{
     path::{Path, PathBuf},
@@ -14,6 +20,8 @@ use std::{
 use anyhow::{bail, Context};
 use async_trait::async_trait;
 use lacho_core::builder::{CompileRequest, Language};
+
+mod embed;
 
 const SHIM: &str = include_str!("../shim/net_fake.go");
 const KEEP_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
@@ -51,7 +59,7 @@ impl Language for GoLanguage {
     }
 
     fn claims(&self, dir: &Path) -> bool {
-        dir.join("go.mod").is_file()
+        module_root(dir).is_some() && (dir.join("go.mod").is_file() || has_go_files(dir))
     }
 
     async fn compile(&self, req: CompileRequest<'_>) -> anyhow::Result<()> {
@@ -60,6 +68,9 @@ impl Language for GoLanguage {
                 "this server does not build Go guests; deploy a compiled guest.wasm (lacho.json \"guest\")"
             );
         };
+        let module = module_root(req.dir).context("Go source is not in a module")?;
+        let pkg = main_package(&module, req.dir)?;
+        embed::prepare(&module, &self.cache, req.log).await?;
         let t = Instant::now();
         let goroot = goroot(&cfg.go).await?;
         let shim_dir = self.cache.join("go").join("shim");
@@ -71,7 +82,9 @@ impl Language for GoLanguage {
         let fd_unix = shim_dir.join("fd_unix.go");
         let fd_wasi = shim_dir.join("fd_wasip1.go");
         let fs_wasi = shim_dir.join("fs_wasip1.go");
+        let stubs_wasm = shim_dir.join("stubs_wasm.go");
         write_poll_overlay(&goroot, &fd_unix, &fd_wasi, &fs_wasi)?;
+        write_stubs_overlay(&goroot, &stubs_wasm)?;
         let overlay = shim_dir.join("overlay.json");
         let body = serde_json::json!({
             "Replace": {
@@ -79,6 +92,7 @@ impl Language for GoLanguage {
                 goroot.join("src/internal/poll/fd_unix.go").display().to_string(): fd_unix.display().to_string(),
                 goroot.join("src/internal/poll/fd_wasip1.go").display().to_string(): fd_wasi.display().to_string(),
                 goroot.join("src/syscall/fs_wasip1.go").display().to_string(): fs_wasi.display().to_string(),
+                goroot.join("src/runtime/stubs_wasm.go").display().to_string(): stubs_wasm.display().to_string(),
             }
         });
         tokio::fs::write(&overlay, serde_json::to_vec_pretty(&body)?).await?;
@@ -93,6 +107,7 @@ impl Language for GoLanguage {
         let log_file = std::fs::File::create(&log_path)
             .with_context(|| format!("create {}", log_path.display()))?;
         let guest = req.stage.join("guest.wasm");
+        let sqlite_mod = sqlite_modfile(&module, &self.cache, req.app_id)?;
         let mut cmd = tokio::process::Command::new(&cfg.go);
         cmd.env_clear();
         for key in KEEP_ENV {
@@ -107,13 +122,18 @@ impl Language for GoLanguage {
             .env("GOCACHE", self.cache.join("go/build"))
             .env("GOMODCACHE", self.cache.join("go/mod"))
             .env("GOFLAGS", "-buildvcs=false")
-            .current_dir(req.dir)
+            .current_dir(&module)
             .arg("build")
+            .arg("-tags")
+            .arg("timetzdata")
             .arg("-overlay")
-            .arg(&overlay)
-            .arg("-o")
+            .arg(&overlay);
+        if let Some(modfile) = &sqlite_mod {
+            cmd.arg("-modfile").arg(modfile);
+        }
+        cmd.arg("-o")
             .arg(&guest)
-            .arg(".")
+            .arg(&pkg)
             .stdout(Stdio::from(log_file.try_clone()?))
             .stderr(Stdio::from(log_file));
         let mut child = cmd.spawn().with_context(|| {
@@ -140,12 +160,224 @@ impl Language for GoLanguage {
             .with_context(|| format!("go build wrote no {}", guest.display()))?
             .len();
         req.log.push_str(&format!(
-            "go: guest.wasm ({} KiB) in {}\n",
+            "go: guest.wasm ({pkg}, {} KiB) in {}\n",
             size / 1024,
             elapsed(t)
         ));
         Ok(())
     }
+}
+
+/// A module that imports `github.com/mattn/go-sqlite3` builds against the
+/// host driver. The program's go.mod stays as it is.
+fn sqlite_modfile(module: &Path, cache: &Path, app_id: &str) -> anyhow::Result<Option<PathBuf>> {
+    let gomod = std::fs::read_to_string(module.join("go.mod")).unwrap_or_default();
+    let gosum = std::fs::read_to_string(module.join("go.sum")).unwrap_or_default();
+    let marker = "github.com/mattn/go-sqlite3";
+    if !gomod.contains(marker) && !gosum.contains(marker) {
+        return Ok(None);
+    }
+    let shim = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shim/sqlite3");
+    let dir = cache.join("go");
+    std::fs::create_dir_all(&dir)?;
+    let mut body = gomod;
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    if !body.contains("mattn/go-sqlite3 =>") {
+        body.push_str("\nreplace github.com/mattn/go-sqlite3 => ");
+        body.push_str(&go_quote(&shim));
+        body.push('\n');
+    }
+    let modfile = dir.join(format!("{app_id}-sqlite.mod"));
+    std::fs::write(&modfile, body).with_context(|| format!("write {}", modfile.display()))?;
+    if !gosum.is_empty() {
+        let sum = dir.join(format!("{app_id}-sqlite.sum"));
+        std::fs::write(&sum, gosum).with_context(|| format!("write {}", sum.display()))?;
+    }
+    Ok(Some(modfile))
+}
+
+fn go_quote(path: &Path) -> String {
+    let text = path.display().to_string().replace('\\', "/");
+    format!("\"{text}\"")
+}
+
+/// The nearest directory that contains `go.mod`, starting at `start`.
+fn module_root(start: &Path) -> Option<PathBuf> {
+    let mut dir = start.to_path_buf();
+    loop {
+        if dir.join("go.mod").is_file() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+fn has_go_files(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|entry| is_source(&entry.file_name()))
+}
+
+fn is_source(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name.ends_with(".go") && !name.ends_with("_test.go")
+}
+
+/// `.` when the module root is `package main`, `./cmd/<module>` when that
+/// command exists, or the package `dir` names when it sits inside the module.
+fn main_package(module: &Path, dir: &Path) -> anyhow::Result<String> {
+    if dir != module {
+        if !is_main_package(dir) {
+            bail!("{} is not a Go main package", dir.display());
+        }
+        return package_path(module, dir);
+    }
+    if is_main_package(module) {
+        return Ok(".".into());
+    }
+    let name = module_name(module)?;
+    let last = name.rsplit('/').next().unwrap_or(&name);
+    let preferred = format!("cmd/{last}");
+    let commands = command_packages(module);
+    if commands.iter().any(|cmd| cmd == &preferred) {
+        return Ok(format!("./{preferred}"));
+    }
+    if commands.is_empty() {
+        bail!("Go module {name} has no main package");
+    }
+    bail!(
+        "Go module {name} has no program named {preferred}: {}. Set server to one of them",
+        commands.join(", ")
+    )
+}
+
+fn module_name(module: &Path) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(module.join("go.mod"))
+        .with_context(|| format!("read {}", module.join("go.mod").display()))?;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix("module ") {
+            let name = name.split_whitespace().next().unwrap_or("").trim();
+            if !name.is_empty() {
+                return Ok(name.to_string());
+            }
+        }
+    }
+    bail!("{} has no module path", module.join("go.mod").display());
+}
+
+fn command_packages(module: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(module.join("cmd")) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in rd.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        if !is_main_package(&entry.path()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        names.push(format!("cmd/{name}"));
+    }
+    names.sort();
+    names
+}
+
+fn is_main_package(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|entry| {
+        is_source(&entry.file_name()) && package_clause(&entry.path()).as_deref() == Some("main")
+    })
+}
+
+fn package_clause(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut block = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if block {
+            if line.contains("*/") {
+                block = false;
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with("/*") {
+            if !line.contains("*/") {
+                block = true;
+            }
+            continue;
+        }
+        let rest = line.strip_prefix("package ")?;
+        return Some(rest.split_whitespace().next()?.to_string());
+    }
+    None
+}
+
+fn package_path(module: &Path, dir: &Path) -> anyhow::Result<String> {
+    let rel = dir
+        .strip_prefix(module)
+        .with_context(|| format!("{} is outside {}", dir.display(), module.display()))?;
+    let mut out = String::from("./");
+    let mut parts = 0;
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                if parts > 0 {
+                    out.push('/');
+                }
+                out.push_str(&part.to_string_lossy());
+                parts += 1;
+            }
+            _ => bail!("{} is outside {}", dir.display(), module.display()),
+        }
+    }
+    if parts == 0 {
+        return Ok(".".into());
+    }
+    Ok(out)
+}
+
+fn write_stubs_overlay(goroot: &Path, dest: &Path) -> anyhow::Result<()> {
+    let src_path = goroot.join("src/runtime/stubs_wasm.go");
+    let src = std::fs::read_to_string(&src_path)
+        .with_context(|| format!("read {}", src_path.display()))?;
+    let patched = if src.contains("func lachoIdlePause()") {
+        src
+    } else {
+        let with_import = if src.contains("import \"internal/runtime/sys\"") {
+            src
+        } else {
+            src.replacen(
+                "package runtime\n",
+                "package runtime\n\nimport (\n\t\"internal/runtime/sys\"\n\t_ \"unsafe\"\n)\n",
+                1,
+            )
+        };
+        format!(
+            "{with_import}\n//go:linkname lachoIdlePause\nfunc lachoIdlePause() {{\n\tpause(sys.GetCallerSP() - 16)\n}}\n"
+        )
+    };
+    if std::fs::read_to_string(dest).ok().as_deref() != Some(patched.as_str()) {
+        std::fs::write(dest, patched).with_context(|| format!("write {}", dest.display()))?;
+    }
+    Ok(())
 }
 
 fn write_poll_overlay(
@@ -287,11 +519,10 @@ func lachoCall(op int32, path string, input []byte) ([]byte, error) {
 	id := n
 	buf := make([]byte, 256)
 	for {
-		ch := lachoRegister(id)
 		var got int32
 		rc = lachoIOPoll(id, &buf[0], int32(len(buf)), &got)
 		if rc == 3 {
-			<-ch
+			<-lachoRegister(id)
 			continue
 		}
 		if rc == 2 {
@@ -310,7 +541,24 @@ func lachoCall(op int32, path string, input []byte) ([]byte, error) {
 "#;
 
 fn patch_fd_unix(src: &str) -> anyhow::Result<String> {
+    let pread = if src.contains("n, err = syscall.Pread(fd.Sysfd, p, off)") {
+        (
+            "n, err = syscall.Pread(fd.Sysfd, p, off)",
+            "n, err = lachoPread(fd, p, off)",
+        )
+    } else if src.contains("return syscall.Pread(fd.Sysfd, p, off)") {
+        (
+            "return syscall.Pread(fd.Sysfd, p, off)",
+            "return lachoPread(fd, p, off)",
+        )
+    } else {
+        bail!("Go poll source has no pread call");
+    };
     let pairs = [
+        (
+            "func (fd *FD) Close() error {\n\tif !fd.fdmu.increfAndClose() {",
+            "func (fd *FD) Close() error {\n\tlachoForget(fd)\n\tif !fd.fdmu.increfAndClose() {",
+        ),
         (
             "n, err := ignoringEINTRIO(syscall.Read, fd.Sysfd, p)",
             "n, err := lachoRead(fd, p)",
@@ -323,10 +571,7 @@ fn patch_fd_unix(src: &str) -> anyhow::Result<String> {
             "return ignoringEINTRIO(syscall.Write, fd.Sysfd, p)",
             "return lachoWrite(fd, p)",
         ),
-        (
-            "n, err = syscall.Pread(fd.Sysfd, p, off)",
-            "n, err = lachoPread(fd, p, off)",
-        ),
+        pread,
         (
             "n, err := syscall.Pwrite(fd.Sysfd, p[nn:max], off+int64(nn))",
             "n, err := lachoPwrite(fd, p[nn:max], off+int64(nn))",
@@ -376,6 +621,11 @@ func lachoIOPoll(id int32, out *byte, outCap int32, nOut *int32) int32
 func lachoRegister(id int32) chan struct{}
 
 var lachoFileOff sync.Map
+
+func lachoForget(fd *FD) {
+	lachoFileOff.Delete(fd.Sysfd)
+	lachoDirs.Delete(fd.Sysfd)
+}
 
 func lachoRead(fd *FD, p []byte) (int, error) {
 	if !fd.isFile || fd.Path == "" || len(p) == 0 {
@@ -431,11 +681,10 @@ func lachoFile(fd *FD, op int32, p []byte, off int64, write bool) (int, error) {
 	id := n
 	buf := make([]byte, len(p))
 	for {
-		ch := lachoRegister(id)
 		var got int32
 		rc = lachoIOPoll(id, &buf[0], int32(len(buf)), &got)
 		if rc == 3 {
-			<-ch
+			<-lachoRegister(id)
 			continue
 		}
 		if rc == 2 {
@@ -594,11 +843,10 @@ func lachoBytes(path string, op int32, input []byte) ([]byte, error) {
 	id := n
 	buf := make([]byte, 256)
 	for {
-		ch := lachoRegister(id)
 		var got int32
 		rc = lachoIOPoll(id, &buf[0], int32(len(buf)), &got)
 		if rc == 3 {
-			<-ch
+			<-lachoRegister(id)
 			continue
 		}
 		if rc == 2 {

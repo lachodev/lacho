@@ -28,6 +28,24 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
+enum QueuedReq {
+    Done(Result<Reply, ServeError>),
+    Socket(SocketWait),
+}
+
+struct SocketWait {
+    app_id: String,
+    started: Instant,
+    lease: Lease,
+    hub: Arc<crate::sock::SockHub>,
+    req: Request,
+    timeout: Duration,
+    files0: u64,
+    sql0: u64,
+    exch0: u64,
+    rx: tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ServeMeta {
     pub wake_micros: u64,
@@ -124,8 +142,65 @@ impl Runtime {
         }
     }
 
+    /// Run `_start` (or the SDK boot), take one request, then write guest and
+    /// addon snapshots. The next HTTP restores. Call after a new deploy so
+    /// the user does not wait out `main` on the first click.
+    pub(crate) fn prepare_boot(&self, app_id: &str) -> Result<(), ServeError> {
+        let req = Request {
+            method: "GET".into(),
+            path: "/".into(),
+            query: String::new(),
+            headers: vec![("host".into(), format!("{app_id}.lacho"))],
+            body: Vec::new(),
+        };
+        self.serve_inner(app_id, req, true)?;
+        self.persist_boot(app_id);
+        Ok(())
+    }
+
     /// Serve one HTTP request in the app's guest.
     pub fn serve(&self, app_id: &str, req: Request) -> Result<Reply, ServeError> {
+        self.serve_inner(app_id, req, false)
+    }
+
+    /// Queue the request off the server runtime, then await the guest.
+    /// Checkout stays off this task: addon wasm is synchronous and panics if
+    /// it nests `block_on` on the server's runtime. The waiting guest is a
+    /// future, so this task does not hold a thread after the request is queued.
+    pub async fn serve_async(&self, app_id: &str, req: Request) -> Result<Reply, ServeError> {
+        let rt = self.clone();
+        let app_id = app_id.to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.inner.workers.spawn(Box::new(move || {
+            let _ = tx.send(rt.queue_for_async(&app_id, req));
+        }));
+        let queued = rx
+            .await
+            .map_err(|_| ServeError::Guest(GuestFailure::Stopped))??;
+        match queued {
+            QueuedReq::Done(reply) => reply,
+            QueuedReq::Socket(p) => {
+                let raw = self.raw_reply(
+                    &p.app_id,
+                    p.timeout,
+                    crate::sock::SockHub::recv_async(p.rx, p.timeout).await,
+                )?;
+                self.finish_socket(
+                    &p.app_id,
+                    p.started,
+                    &p.lease,
+                    &p.hub,
+                    &p.req,
+                    p.files0,
+                    p.sql0,
+                    p.exch0,
+                    raw,
+                )
+            }
+        }
+    }
+
+    fn queue_for_async(&self, app_id: &str, req: Request) -> Result<QueuedReq, ServeError> {
         let started = Instant::now();
         self.admit(app_id)?;
         let mut retried = false;
@@ -139,7 +214,7 @@ impl Runtime {
                 warm.socket_hub()
             };
             if let Some(hub) = hub {
-                return self.serve_socket(app_id, started, &lease, hub, &req);
+                return self.queue_socket(app_id, started, lease, hub, req);
             }
             let headers: Vec<(String, String)> = req
                 .headers
@@ -149,6 +224,100 @@ impl Runtime {
                 .collect();
             let input = encode_request(&req.method, &req.path, &req.query, &headers, &req.body);
             let timeout = lease.slot.limits.request_timeout_ms;
+            match self.run_task(app_id, &lease.slot, abi::TASK_REQUEST, &input, timeout) {
+                Err(GuestFailure::Stopped) if !retried => {
+                    retried = true;
+                    self.forget_slot(app_id, &lease.slot);
+                }
+                Err(f) => return Err(ServeError::Guest(f)),
+                Ok(bytes) => {
+                    self.inner.orgs.record_request(app_id, 0);
+                    let (status, headers, body, _) = parse_response(&bytes).map_err(|e| {
+                        ServeError::Guest(GuestFailure::BadReply(
+                            e.context("invalid guest-io response"),
+                        ))
+                    })?;
+                    return Ok(QueuedReq::Done(Ok(Reply {
+                        status,
+                        headers,
+                        body,
+                        meta: self.meta(started, lease.cold, &lease.slot),
+                    })));
+                }
+            }
+        }
+    }
+
+    fn queue_socket(
+        &self,
+        app_id: &str,
+        started: Instant,
+        lease: Lease,
+        hub: Arc<crate::sock::SockHub>,
+        req: Request,
+    ) -> Result<QueuedReq, ServeError> {
+        let headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case(REQUEST_ID_HEADER))
+            .cloned()
+            .collect();
+        let bytes = crate::sock::encode_http_request(
+            &req.method,
+            &req.path,
+            &req.query,
+            &headers,
+            &req.body,
+        );
+        let timeout = Duration::from_millis(lease.slot.limits.request_timeout_ms);
+        let (files0, sql0, exch0) = hub.op_counts();
+        let rx = hub.push(bytes).map_err(ServeError::Internal)?;
+        Ok(QueuedReq::Socket(SocketWait {
+            app_id: app_id.to_string(),
+            started,
+            lease,
+            hub,
+            req,
+            timeout,
+            files0,
+            sql0,
+            exch0,
+            rx,
+        }))
+    }
+
+    fn serve_inner(&self, app_id: &str, req: Request, boot: bool) -> Result<Reply, ServeError> {
+        let started = Instant::now();
+        self.admit(app_id)?;
+        let mut retried = false;
+        loop {
+            let lease = self.checkout(app_id, WakeMode::Full)?;
+            if !lease.slot.has_guest {
+                return Err(ServeError::NotDeployed);
+            }
+            let hub = {
+                let warm = lease.slot.warm.lock().expect("warm slot poisoned");
+                warm.socket_hub()
+            };
+            if let Some(hub) = hub {
+                return self.serve_socket(app_id, started, &lease, hub, &req, boot);
+            }
+            let headers: Vec<(String, String)> = req
+                .headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case(REQUEST_ID_HEADER))
+                .cloned()
+                .collect();
+            let input = encode_request(&req.method, &req.path, &req.query, &headers, &req.body);
+            let timeout = if boot {
+                lease
+                    .slot
+                    .limits
+                    .boot_timeout_ms
+                    .max(lease.slot.limits.request_timeout_ms)
+            } else {
+                lease.slot.limits.request_timeout_ms
+            };
             match self.run_task(app_id, &lease.slot, abi::TASK_REQUEST, &input, timeout) {
                 Err(GuestFailure::Stopped) if !retried => {
                     retried = true;
@@ -180,6 +349,7 @@ impl Runtime {
         lease: &crate::pool::Lease,
         hub: Arc<crate::sock::SockHub>,
         req: &Request,
+        boot: bool,
     ) -> Result<Reply, ServeError> {
         let headers: Vec<(String, String)> = req
             .headers
@@ -194,10 +364,30 @@ impl Runtime {
             &headers,
             &req.body,
         );
-        let timeout = Duration::from_millis(lease.slot.limits.request_timeout_ms);
+        let ms = if boot {
+            lease
+                .slot
+                .limits
+                .boot_timeout_ms
+                .max(lease.slot.limits.request_timeout_ms)
+        } else {
+            lease.slot.limits.request_timeout_ms
+        };
+        let timeout = Duration::from_millis(ms);
+        let (files0, sql0, exch0) = hub.op_counts();
         let rx = hub.push(bytes).map_err(|e| ServeError::Internal(e))?;
-        let raw = match crate::sock::SockHub::recv(&rx, timeout) {
-            Ok(bytes) => bytes,
+        let raw = self.raw_reply(app_id, timeout, crate::sock::SockHub::recv(rx, timeout))?;
+        self.finish_socket(app_id, started, lease, &hub, req, files0, sql0, exch0, raw)
+    }
+
+    fn raw_reply(
+        &self,
+        app_id: &str,
+        timeout: Duration,
+        raw: Result<Vec<u8>, RecvTimeoutError>,
+    ) -> Result<Vec<u8>, ServeError> {
+        match raw {
+            Ok(bytes) => Ok(bytes),
             Err(RecvTimeoutError::Timeout) => {
                 self.log(
                     app_id,
@@ -205,12 +395,24 @@ impl Runtime {
                     "host",
                     &format!("request timed out after {}ms", timeout.as_millis()),
                 );
-                return Err(ServeError::Guest(GuestFailure::Timeout));
+                Err(ServeError::Guest(GuestFailure::Timeout))
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(ServeError::Guest(GuestFailure::Stopped));
-            }
-        };
+            Err(RecvTimeoutError::Disconnected) => Err(ServeError::Guest(GuestFailure::Stopped)),
+        }
+    }
+
+    fn finish_socket(
+        &self,
+        app_id: &str,
+        started: Instant,
+        lease: &crate::pool::Lease,
+        hub: &crate::sock::SockHub,
+        req: &Request,
+        files0: u64,
+        sql0: u64,
+        exch0: u64,
+        raw: Vec<u8>,
+    ) -> Result<Reply, ServeError> {
         let max = lease.slot.limits.http_response.max(16 * 1024 * 1024) as usize;
         if raw.len() > max {
             return Err(ServeError::Guest(GuestFailure::BadReply(anyhow::anyhow!(
@@ -221,6 +423,19 @@ impl Runtime {
         let (status, headers, body) = crate::sock::parse_http_response(&raw).map_err(|e| {
             ServeError::Guest(GuestFailure::BadReply(e.context("invalid http response")))
         })?;
+        let (files1, sql1, exch1) = hub.op_counts();
+        let (wait_ms, handler_ms) = hub.spans_ms();
+        tracing::info!(
+            "{app_id}: {} {} {}ms wait={}ms handler={}ms files={} sql={} exch={}",
+            req.method,
+            req.path,
+            started.elapsed().as_millis(),
+            wait_ms,
+            handler_ms,
+            files1.saturating_sub(files0),
+            sql1.saturating_sub(sql0),
+            exch1.saturating_sub(exch0),
+        );
         self.inner.orgs.record_request(app_id, 0);
         Ok(Reply {
             status,

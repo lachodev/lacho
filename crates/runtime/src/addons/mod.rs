@@ -1,7 +1,8 @@
 //! In-guest WASM addons loaded beside the app instance (same hot/cold lifecycle).
 //!
 //! The host does **not** care what an addon is. On idle it memory-snapshots
-//! sqlite and valkey addons; PGlite is CHECKPOINT + file-backed PGDATA only.
+//! every addon, including Postgres. A Postgres image also stores the WASI
+//! file table so the restored heap can seek the same descriptors.
 //! Guests reach addons only through the generic `lacho_host::addon_call` import.
 //!
 //! New addons: implement the `lacho_addon_*` exports, ship a `*.wasm`, and set
@@ -9,9 +10,11 @@
 //! does not exist on this host.
 
 mod instance;
-mod pglite;
+pub(crate) mod pglite;
 mod pgwire;
 
+#[cfg(test)]
+mod sqlite_tests;
 #[cfg(test)]
 mod valkey_tests;
 
@@ -103,8 +106,7 @@ impl AddonBundle {
     }
 
     /// Wake every addon declared on the app. Restores `image/<kind>.snap`
-    /// when present (sqlite); PGlite always cold-opens the file-backed
-    /// PGDATA (no heap snap, no keep-warm pin).
+    /// when present, including Postgres when that image carries a file table.
     pub fn wake_all(
         engine: &Engine,
         modules: &AddonModules,
@@ -126,17 +128,17 @@ impl AddonBundle {
             let data_dir = AddonInstance::data_dir(durable_dir, kind);
             let snap = snapshot::image_path(durable_dir, kind);
             let prefix = loaded.prefix_dir();
-            let heap_restore =
-                restore_images && snap.exists() && !pglite::module_is_pglite(&loaded.module);
+            let resolved = resolve_addon_module(engine, loaded, spec)?;
+            let heap_restore = restore_images && snap.exists();
             let svc = if heap_restore {
                 match AddonInstance::wake_from_snapshot(
                     engine,
-                    &loaded.module,
+                    &resolved.module,
                     kind,
                     data_dir,
                     &snap,
                     deploy_id,
-                    &loaded.runtime_id,
+                    &resolved.runtime_id,
                     prefix.as_deref(),
                     memory_budget.fork(),
                 ) {
@@ -169,10 +171,10 @@ impl AddonBundle {
                         let _ = snapshot::invalidate(durable_dir);
                         AddonInstance::wake(
                             engine,
-                            &loaded.module,
+                            &resolved.module,
                             kind,
                             AddonInstance::data_dir(durable_dir, kind),
-                            &loaded.runtime_id,
+                            &resolved.runtime_id,
                             prefix.as_deref(),
                             memory_budget.fork(),
                         )
@@ -182,10 +184,10 @@ impl AddonBundle {
             } else {
                 AddonInstance::wake(
                     engine,
-                    &loaded.module,
+                    &resolved.module,
                     kind,
                     data_dir,
-                    &loaded.runtime_id,
+                    &resolved.runtime_id,
                     prefix.as_deref(),
                     memory_budget.fork(),
                 )
@@ -328,9 +330,17 @@ impl AddonModules {
                 anyhow::bail!("[addons].{kind} wasm not found at {}", path.display());
             }
             tracing::info!("loading addon `{kind}`: {}", path.display());
-            let (module, runtime_id) =
+            let (module, runtime_id) = if kind == "postgres" {
+                let raw = fs::read(path)
+                    .with_context(|| format!("read postgres wasm {}", path.display()))?;
+                let patched =
+                    pglite::patch_shared_buffers(&raw, pglite::DEFAULT_SHARED_BUFFERS)?;
+                crate::snapshot::module_from_bytes_cached(engine, &patched, cache)
+                    .with_context(|| format!("load addon `{kind}` from {}", path.display()))?
+            } else {
                 crate::snapshot::module_from_file_cached(engine, path, cache)
-                    .with_context(|| format!("load addon `{kind}` from {}", path.display()))?;
+                    .with_context(|| format!("load addon `{kind}` from {}", path.display()))?
+            };
             modules.insert(
                 kind.clone(),
                 LoadedAddon {
@@ -342,6 +352,43 @@ impl AddonModules {
         }
         Ok(Self { modules })
     }
+}
+
+struct ResolvedAddon {
+    module: Module,
+    runtime_id: String,
+}
+
+/// Postgres `shared_buffers` is chosen on the addon (`"shared_buffers": "16MB"`).
+/// Absent means [`pglite::DEFAULT_SHARED_BUFFERS`]. Other kinds use the module
+/// loaded at boot.
+fn resolve_addon_module(
+    engine: &Engine,
+    loaded: &LoadedAddon,
+    spec: &AddonSpec,
+) -> Result<ResolvedAddon> {
+    if spec.kind != "postgres" {
+        return Ok(ResolvedAddon {
+            module: loaded.module.clone(),
+            runtime_id: loaded.runtime_id.clone(),
+        });
+    }
+    let size = pglite::shared_buffers_of(spec);
+    if size == pglite::DEFAULT_SHARED_BUFFERS {
+        return Ok(ResolvedAddon {
+            module: loaded.module.clone(),
+            runtime_id: loaded.runtime_id.clone(),
+        });
+    }
+    let raw = fs::read(&loaded.wasm_path)
+        .with_context(|| format!("read {}", loaded.wasm_path.display()))?;
+    let patched = pglite::patch_shared_buffers(&raw, &size)?;
+    let (module, runtime_id) = crate::snapshot::module_from_bytes(engine, &patched)
+        .with_context(|| format!("compile postgres shared_buffers={size}"))?;
+    Ok(ResolvedAddon {
+        module,
+        runtime_id,
+    })
 }
 
 /// Inject loopback addon env when attached. Does not overwrite keys the app already set.

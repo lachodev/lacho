@@ -3048,6 +3048,7 @@ dependencies = [
  "lacho-builder",
  "lacho-core",
  "lacho-runtime",
+ "lacho-web",
  "serde_json",
  "tokio",
 ]
@@ -3082,7 +3083,9 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "wasm-encoder 0.258.3",
  "wasmparser 0.236.1",
+ "wasmparser 0.258.3",
  "wasmtime",
  "wasmtime-wasi",
  "wat",

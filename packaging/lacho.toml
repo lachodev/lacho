@@ -28,6 +28,8 @@ valkey = "/opt/lacho/addons/lacho-valkey.wasm"
 
 [builder]
 rust = true
+# go = true
+# go_bin = "/opt/lacho/go/bin/go"
 
 [backup]
 dir = "/var/backups/lacho"

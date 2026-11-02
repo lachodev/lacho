@@ -35,6 +35,7 @@ wasmtime::component::bindgen!({
             import host;
         }
     "#,
+    imports: { default: async },
 });
 
 pub(crate) fn is_component(wasm: &[u8]) -> bool {
@@ -84,14 +85,17 @@ impl WasiView for CommandState {
 }
 
 impl lacho::platform::host::Host for CommandState {
-    fn wait(&mut self) -> i32 {
+    async fn wait(&mut self) -> i32 {
         self.hub.set_memory(self.memory_budget.owned() as u64);
-        let open = self.hub.wait();
+        let open = matches!(
+            self.hub.wait_kind_async().await,
+            crate::sock::WaitKind::Ready
+        );
         self.logs.flush(&self.durable_dir, &self.app_id);
         if open { 0 } else { 1 }
     }
 
-    fn try_accept(&mut self) -> (i32, i32, Vec<u8>) {
+    async fn try_accept(&mut self) -> (i32, i32, Vec<u8>) {
         match self.hub.take(16 * 1024 * 1024) {
             crate::sock::Take::Empty => (0, 0, Vec::new()),
             crate::sock::Take::Closed => (-1, 0, Vec::new()),
@@ -100,39 +104,48 @@ impl lacho::platform::host::Host for CommandState {
         }
     }
 
-    fn respond(&mut self, id: i32, bytes: Vec<u8>) -> i32 {
+    async fn respond(&mut self, id: i32, bytes: Vec<u8>) -> i32 {
         self.hub.respond(id as u32, bytes);
         self.logs.flush(&self.durable_dir, &self.app_id);
         0
     }
 
-    fn dial(&mut self) -> i32 {
+    async fn dial(&mut self) -> i32 {
         match self.hub.dial() {
             Ok(id) => id as i32,
             Err(_) => -1,
         }
     }
 
-    fn exchange(&mut self, id: i32, class: i32, bytes: Vec<u8>) -> (i32, Vec<u8>) {
-        match self.hub.exchange(id as u32, class, &bytes) {
-            crate::sock::IoReply::Ready(reply) => (0, reply),
-            crate::sock::IoReply::Pending => (3, Vec::new()),
-            crate::sock::IoReply::Failed => (-1, Vec::new()),
+    async fn exchange(&mut self, id: i32, class: i32, bytes: Vec<u8>) -> (i32, Vec<u8>) {
+        // A pending code here used to surface as "connection failed" on guests
+        // that only treat 0 as success. Yield until the worker finishes.
+        loop {
+            match self.hub.exchange(id as u32, class, &bytes) {
+                crate::sock::IoReply::Ready(reply) => return (0, reply),
+                crate::sock::IoReply::Failed => return (-1, Vec::new()),
+                crate::sock::IoReply::Pending => {
+                    if !self.hub.wait_dial_async(id as u32).await {
+                        return (-1, Vec::new());
+                    }
+                }
+            }
         }
     }
 
-    fn wait_dial(&mut self, id: i32) -> i32 {
-        if self.hub.wait_dial(id as u32) { 0 } else { 1 }
+    async fn wait_dial(&mut self, id: i32) -> i32 {
+        if self.hub.wait_dial_async(id as u32).await { 0 } else { 1 }
     }
 
-    fn sqlite_exec(&mut self, sql: Vec<u8>, params: Vec<u8>) -> (i32, i32, Vec<u8>) {
-        match self.hub.sqlite_start(&sql, &params) {
-            Ok(id) => (3, id as i32, Vec::new()),
-            Err(()) => (-1, 0, Vec::new()),
+    async fn sqlite_exec(&mut self, sql: Vec<u8>, params: Vec<u8>) -> (i32, i32, Vec<u8>) {
+        match self.hub.sqlite_off_executor(sql, params).await {
+            crate::sock::SqliteCall::Ready(bytes) => (0, 0, bytes),
+            crate::sock::SqliteCall::Pending(id) => (3, id as i32, Vec::new()),
+            crate::sock::SqliteCall::Failed => (-1, 0, Vec::new()),
         }
     }
 
-    fn io_poll(&mut self, id: i32) -> (i32, Vec<u8>) {
+    async fn io_poll(&mut self, id: i32) -> (i32, Vec<u8>) {
         match self.hub.poll_job(id as u32, None) {
             crate::sock::PollJob::Pending => (3, Vec::new()),
             crate::sock::PollJob::Failed => (-1, Vec::new()),
@@ -141,7 +154,7 @@ impl lacho::platform::host::Host for CommandState {
         }
     }
 
-    fn file_io(
+    async fn file_io(
         &mut self,
         op: i32,
         path: Vec<u8>,
@@ -150,12 +163,17 @@ impl lacho::platform::host::Host for CommandState {
         read_len: i32,
     ) -> (i32, i32, Vec<u8>) {
         match self.hub.file_start(op, &path, offset, &input, read_len.max(0) as usize) {
-            Ok(id) => (3, id as i32, Vec::new()),
+            Ok(id) => match self.hub.poll_job(id, None) {
+                crate::sock::PollJob::Ready(bytes) => (0, 0, bytes),
+                crate::sock::PollJob::Pending => (3, id as i32, Vec::new()),
+                crate::sock::PollJob::Need(n) => (2, n as i32, Vec::new()),
+                crate::sock::PollJob::Failed => (-1, 0, Vec::new()),
+            },
             Err(()) => (-1, 0, Vec::new()),
         }
     }
 
-    fn timer(&mut self, ms: i64) -> (i32, i32) {
+    async fn timer(&mut self, ms: i64) -> (i32, i32) {
         match self.hub.timer_start(ms.max(0) as u64) {
             Ok(id) => (3, id as i32),
             Err(()) => (-1, 0),
@@ -163,7 +181,7 @@ impl lacho::platform::host::Host for CommandState {
     }
 }
 
-pub(crate) fn run(
+pub(crate) async fn run(
     component: Component,
     budget: AppMemoryBudget,
     durable: PathBuf,
@@ -174,6 +192,7 @@ pub(crate) fn run(
     let files = durable.join("files");
     std::fs::create_dir_all(&files).with_context(|| format!("create {}", files.display()))?;
     let mut builder = WasiCtxBuilder::new();
+    builder.allow_blocking_current_thread(false);
     builder.stdout(logs.clone()).stderr(logs.clone());
     builder
         .preopened_dir(&files, ".", wasmtime_wasi::FsPerms::ReadWrite)
@@ -184,7 +203,6 @@ pub(crate) fn run(
         .wt()
         .with_context(|| format!("preopen {} as /data", files.display()))?;
     let engine = component.engine().clone();
-    let wake = hub.clone();
     let mut linker = Linker::new(&engine);
     link(&mut linker)?;
     let mut store = Store::new(
@@ -200,57 +218,22 @@ pub(crate) fn run(
         },
     );
     store.limiter(|s| &mut s.memory_budget);
-    store.set_fuel(guest::CALL_FUEL).wt()?;
+    let _ = store.set_fuel(guest::CALL_FUEL);
     store.epoch_deadline_trap();
     store.set_epoch_deadline(u64::MAX / 4);
-    // Drive the component without entering a Tokio runtime. The sqlite addon
-    // blocks on Wasmtime's own runtime, and a current Tokio handle makes that
-    // nested `block_on` panic. WASI filesystem work uses wasmtime's own
-    // blocking pool, started only for the spawn.
-    block_on(wake, async move {
-        let command = Command::instantiate_async(&mut store, &component, &linker)
-            .await
-            .wt()
-            .context("instantiate guest")?;
-        let result = store
-            .run_concurrent(async move |store| command.wasi_cli_run().call_run(store).await)
-            .await
-            .wt()
-            .context("guest run")?
-            .wt()
-            .context("guest run")?;
-        match result {
-            Ok(()) => Ok(()),
-            Err(()) => Ok(()),
-        }
-    })
-}
-
-fn block_on<F: std::future::Future>(hub: Arc<crate::sock::SockHub>, future: F) -> F::Output {
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake};
-
-    struct ThreadWaker {
-        thread: std::thread::Thread,
-        hub: Arc<crate::sock::SockHub>,
-    }
-    impl Wake for ThreadWaker {
-        fn wake(self: Arc<Self>) {
-            self.hub.poke();
-            self.thread.unpark();
-        }
-    }
-
-    let mut future = std::pin::pin!(future);
-    let waker = std::task::Waker::from(Arc::new(ThreadWaker {
-        thread: std::thread::current(),
-        hub,
-    }));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::park(),
-        }
+    let command = Command::instantiate_async(&mut store, &component, &linker)
+        .await
+        .wt()
+        .context("instantiate guest")?;
+    let result = store
+        .run_concurrent(async move |store| command.wasi_cli_run().call_run(store).await)
+        .await
+        .wt()
+        .context("guest run")?
+        .wt()
+        .context("guest run")?;
+    match result {
+        Ok(()) => Ok(()),
+        Err(()) => Ok(()),
     }
 }

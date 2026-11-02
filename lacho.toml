@@ -24,6 +24,8 @@ root = "."
 
 [builder]
 rust = true
+go = true
+go_bin = ".toolchain/go1.26.10/bin/go"
 sdk = "sdk"
 
 [backup]

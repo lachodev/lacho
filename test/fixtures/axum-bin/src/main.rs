@@ -13,6 +13,7 @@ async fn main() {
         .route("/fast", get(|| async { "ok" }))
         .route("/slow", get(slow))
         .route("/file", get(file))
+        .route("/walk", get(walk))
         .route("/db", get(db))
         .route("/out", get(out))
         .route("/stat", get(stat_file))
@@ -43,6 +44,17 @@ async fn file() -> String {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(err) => err.to_string(),
     }
+}
+
+async fn walk() -> String {
+    let mut total = 0usize;
+    for i in 0..60 {
+        match std::fs::read(format!("/data/assets/f{i}.txt")) {
+            Ok(bytes) => total += bytes.len(),
+            Err(err) => return err.to_string(),
+        }
+    }
+    total.to_string()
 }
 
 async fn db() -> String {

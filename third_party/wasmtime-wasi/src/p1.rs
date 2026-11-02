@@ -463,6 +463,11 @@ impl Descriptors {
         assert!(self.used.insert(fd, desc).is_none());
         Ok(fd)
     }
+
+    fn insert_at(&mut self, fd: u32, desc: Descriptor) {
+        self.free.remove(&fd);
+        self.used.insert(fd, desc);
+    }
 }
 
 impl WasiP1Adapter {
@@ -2328,9 +2333,19 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                 if !clocksub
                     .flags
                     .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
-                    && self.wasi.filesystem.allow_blocking_current_thread
                 {
-                    std::thread::sleep(std::time::Duration::from_nanos(clocksub.timeout));
+                    // A plain sleep runs out the whole timeout. Go parks on
+                    // this clock when every goroutine is waiting, so a queued
+                    // request has to cut it short. EINTR makes the scheduler
+                    // look for that request instead of treating the timer as
+                    // fired.
+                    if guest_clock_sleep(std::time::Duration::from_nanos(clocksub.timeout), 1)
+                        .await
+                    {
+                        // Zero events, not EINTR. Go retries EINTR forever
+                        // when the poll had no deadline.
+                        return Ok(0);
+                    }
                     memory.write(
                         events,
                         types::Event {
@@ -2345,6 +2360,51 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
                     )?;
                     return Ok(1);
                 }
+            }
+        }
+
+        // Go's accept poll is a clock plus the listener fd, so it misses the
+        // single-clock path above. A queued request has to cut that wait.
+        if nsubscriptions > 1 {
+            let arr = subs.as_array(nsubscriptions);
+            let mut soonest: Option<(std::time::Duration, types::Userdata)> = None;
+            for sub in arr.iter() {
+                let sub = memory.read(sub?)?;
+                if let types::SubscriptionU::Clock(clocksub) = sub.u {
+                    if !clocksub
+                        .flags
+                        .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
+                    {
+                        let timeout = std::time::Duration::from_nanos(clocksub.timeout);
+                        let replace = soonest
+                            .as_ref()
+                            .map(|(d, _)| timeout < *d)
+                            .unwrap_or(true);
+                        if replace {
+                            soonest = Some((timeout, sub.userdata));
+                        }
+                    }
+                }
+            }
+            if let Some((timeout, userdata)) = soonest {
+                if guest_clock_sleep(timeout, nsubscriptions).await {
+                    // Zero events, not EINTR. Go retries EINTR forever
+                    // when the poll had no deadline.
+                    return Ok(0);
+                }
+                memory.write(
+                    events,
+                    types::Event {
+                        userdata,
+                        error: types::Errno::Success,
+                        type_: types::Eventtype::Clock,
+                        fd_readwrite: types::EventFdReadwrite {
+                            flags: types::Eventrwflags::empty(),
+                            nbytes: 1,
+                        },
+                    },
+                )?;
+                return Ok(1);
             }
         }
 
@@ -2696,5 +2756,267 @@ trait ResourceExt<T> {
 impl<T: 'static> ResourceExt<T> for Resource<T> {
     fn borrowed(&self) -> Resource<T> {
         Resource::new_borrow(self.rep())
+    }
+}
+
+static REQUEST_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A request is sitting in the guest accept queue. Clock sleeps return
+/// immediately until the guest takes it.
+pub fn set_request_queued(queued: bool) {
+    REQUEST_QUEUED.store(queued, std::sync::atomic::Ordering::Release);
+    if queued {
+        clock_wake().notify_waiters();
+    }
+}
+
+fn request_queued() -> bool {
+    REQUEST_QUEUED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn clock_wake() -> &'static tokio::sync::Notify {
+    static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    &WAKE
+}
+
+static CLOCK_INTERRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Wake a guest awaiting a WASI clock poll.
+pub fn interrupt_clock_sleep() {
+    CLOCK_INTERRUPT.store(true, std::sync::atomic::Ordering::Release);
+    clock_wake().notify_waiters();
+}
+
+/// `true` when a host interrupt cut the sleep short. Yields until then.
+async fn guest_clock_sleep(timeout: std::time::Duration, _nsub: types::Size) -> bool {
+    let sleep = tokio::time::sleep(timeout);
+    tokio::pin!(sleep);
+    loop {
+        let notified = clock_wake().notified();
+        tokio::pin!(notified);
+        if request_queued() {
+            return true;
+        }
+        if CLOCK_INTERRUPT.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return true;
+        }
+        tokio::select! {
+            _ = &mut sleep => return false,
+            _ = &mut notified => {}
+        }
+    }
+}
+
+/// One open WASI descriptor, so a restored heap can seek the same fd numbers.
+#[derive(Clone, Debug)]
+pub struct SavedFd {
+    pub number: u32,
+    pub kind: SavedFdKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum SavedFdKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    Directory {
+        host_path: std::path::PathBuf,
+        guest_path: Option<String>,
+        read: bool,
+        write: bool,
+    },
+    File {
+        host_path: std::path::PathBuf,
+        offset: u64,
+        read: bool,
+        write: bool,
+        append: bool,
+    },
+}
+
+impl WasiP1Ctx {
+    /// Copy the live file table. Descriptors whose path cannot be recovered
+    /// (anonymous shared memory) are omitted.
+    pub fn save_file_table(&mut self) -> std::io::Result<Vec<SavedFd>> {
+        let descriptors = if let Some(descriptors) = self.adapter.descriptors.take() {
+            descriptors
+        } else {
+            Descriptors::new(self).map_err(|e| std::io::Error::other(e.to_string()))?
+        };
+        let mut saved = Vec::with_capacity(descriptors.used.len());
+        for (number, desc) in &descriptors.used {
+            let kind = match desc {
+                Descriptor::Stdin { .. } => Some(SavedFdKind::Stdin),
+                Descriptor::Stdout { .. } => Some(SavedFdKind::Stdout),
+                Descriptor::Stderr { .. } => Some(SavedFdKind::Stderr),
+                Descriptor::Directory { fd, preopen_path } => {
+                    let host_path = match self.table.get(fd) {
+                        Ok(crate::filesystem::Descriptor::Dir(dir)) => host_path(dir.dir.as_ref()),
+                        _ => None,
+                    };
+                    host_path.map(|host_path| SavedFdKind::Directory {
+                        host_path,
+                        guest_path: preopen_path.clone(),
+                        read: true,
+                        write: true,
+                    })
+                }
+                Descriptor::File(file) => {
+                    let (host_path, read, write) = match self.table.get(&file.fd) {
+                        Ok(crate::filesystem::Descriptor::File(fs_file)) => (
+                            host_path(fs_file.file.as_ref()),
+                            fs_file
+                                .open_mode
+                                .contains(crate::filesystem::OpenMode::READ),
+                            fs_file
+                                .open_mode
+                                .contains(crate::filesystem::OpenMode::WRITE),
+                        ),
+                        _ => (None, false, false),
+                    };
+                    host_path.map(|host_path| SavedFdKind::File {
+                        host_path,
+                        offset: file.position.load(Ordering::Relaxed),
+                        read,
+                        write,
+                        append: file.append,
+                    })
+                }
+            };
+            if let Some(kind) = kind {
+                saved.push(SavedFd {
+                    number: *number,
+                    kind,
+                });
+            }
+        }
+        self.adapter.descriptors = Some(descriptors);
+        Ok(saved)
+    }
+
+    /// Reopen saved files at the same descriptor numbers. Stdio and preopens
+    /// already created for this store are left in place.
+    pub fn restore_file_table(&mut self, saved: &[SavedFd]) -> std::io::Result<()> {
+        let mut descriptors = if let Some(descriptors) = self.adapter.descriptors.take() {
+            descriptors
+        } else {
+            Descriptors::new(self).map_err(|e| std::io::Error::other(e.to_string()))?
+        };
+        for fd in saved {
+            if descriptors.used.contains_key(&fd.number) {
+                continue;
+            }
+            let desc = match &fd.kind {
+                SavedFdKind::Stdin | SavedFdKind::Stdout | SavedFdKind::Stderr => continue,
+                SavedFdKind::Directory {
+                    host_path,
+                    guest_path,
+                    read,
+                    write,
+                } => {
+                    let std_file = std::fs::File::open(host_path)?;
+                    let dir = crate::filesystem::Dir::new(
+                        std_file,
+                        crate::filesystem::FsPerms::ReadWrite,
+                        open_bits(*read, *write),
+                        true,
+                    );
+                    let resource = self
+                        .table
+                        .push(crate::filesystem::Descriptor::Dir(dir))
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    Descriptor::Directory {
+                        fd: resource,
+                        preopen_path: guest_path.clone(),
+                    }
+                }
+                SavedFdKind::File {
+                    host_path,
+                    offset,
+                    read,
+                    write,
+                    append,
+                } => {
+                    let mut opts = std::fs::OpenOptions::new();
+                    if *read {
+                        opts.read(true);
+                    }
+                    if *write {
+                        opts.write(true);
+                    }
+                    if *append {
+                        opts.append(true);
+                    }
+                    if !*read && !*write {
+                        opts.read(true);
+                    }
+                    let std_file = opts.open(host_path)?;
+                    let fs_file = crate::filesystem::File::new(
+                        std_file,
+                        crate::filesystem::FsPerms::ReadWrite,
+                        open_bits(*read, *write),
+                        true,
+                    );
+                    let resource = self
+                        .table
+                        .push(crate::filesystem::Descriptor::File(fs_file))
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    Descriptor::File(File {
+                        fd: resource,
+                        position: Arc::new(AtomicU64::new(*offset)),
+                        append: *append,
+                        blocking_mode: BlockingMode::Blocking,
+                    })
+                }
+            };
+            descriptors.insert_at(fd.number, desc);
+        }
+        self.adapter.descriptors = Some(descriptors);
+        Ok(())
+    }
+}
+
+fn open_bits(read: bool, write: bool) -> crate::filesystem::OpenMode {
+    let mut mode = crate::filesystem::OpenMode::empty();
+    if read {
+        mode |= crate::filesystem::OpenMode::READ;
+    }
+    if write {
+        mode |= crate::filesystem::OpenMode::WRITE;
+    }
+    if mode.is_empty() {
+        mode |= crate::filesystem::OpenMode::READ;
+    }
+    mode
+}
+
+fn host_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_GETPATH: i32 = 50;
+        let mut buf = vec![0u8; 4096];
+        let rc = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return None;
+        }
+        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        return Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+            &buf[..end],
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        return std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = file;
+        None
     }
 }

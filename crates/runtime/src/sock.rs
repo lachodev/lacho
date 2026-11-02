@@ -4,8 +4,8 @@
 //! guest shim; this module runs the addon or fetch those bytes ask for.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -15,6 +15,10 @@ use lacho_guest_io::abi;
 
 use crate::ops::{self, OpEnv};
 
+fn wake_guest_sleep() {
+    wasmtime_wasi::p1::interrupt_clock_sleep();
+}
+
 const CLASS_POSTGRES: i32 = 1;
 const CLASS_VALKEY: i32 = 2;
 const CLASS_HTTP: i32 = 3;
@@ -22,18 +26,32 @@ const CLASS_HTTP: i32 = 3;
 struct Queued {
     id: u32,
     bytes: Vec<u8>,
-    done: SyncSender<Result<Vec<u8>, String>>,
+    done: tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
 }
 
 struct HubInner {
     queue: VecDeque<Queued>,
-    inflight: HashMap<u32, SyncSender<Result<Vec<u8>, String>>>,
+    inflight: HashMap<u32, tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>>,
     dial: HashMap<u32, Outbound>,
     jobs: HashMap<u32, Job>,
     /// An exchange finished. `wait` returns so the guest can pick it up.
     io_ready: bool,
+    dump: DumpState,
     next_id: u32,
     closed: bool,
+}
+
+enum DumpState {
+    Idle,
+    Wanted,
+    Ready(Vec<u8>),
+    Failed,
+}
+
+pub(crate) enum WaitKind {
+    Closed,
+    Ready,
+    Dump,
 }
 
 enum Job {
@@ -69,10 +87,21 @@ pub(crate) fn clear_wasi_block() {
 pub(crate) struct SockHub {
     inner: Mutex<HubInner>,
     cv: Condvar,
+    /// Wakes futures parked in `wait_kind_async` / `wait_dial_async`.
+    ready: tokio::sync::Notify,
     memory: AtomicU64,
     ops: Option<Arc<OpEnv>>,
     files: std::path::PathBuf,
     delay_ms: AtomicU64,
+    /// Core `_start` guests dump from inside `wait`.
+    core_snapshot: AtomicBool,
+    idle_dumped: AtomicBool,
+    workers: crate::workers::Workers,
+    file_ops: AtomicU64,
+    sqlite_ops: AtomicU64,
+    exchanges: AtomicU64,
+    /// push, accept, respond. Splits queue wait from handler time.
+    marks: Mutex<(Option<std::time::Instant>, Option<std::time::Instant>, Option<std::time::Instant>)>,
 }
 
 impl SockHub {
@@ -84,15 +113,100 @@ impl SockHub {
                 dial: HashMap::new(),
                 jobs: HashMap::new(),
                 io_ready: false,
+                dump: DumpState::Idle,
                 next_id: 0,
                 closed: false,
             }),
             cv: Condvar::new(),
+            ready: tokio::sync::Notify::new(),
             memory: AtomicU64::new(0),
             ops,
             files,
             delay_ms: AtomicU64::new(0),
+            core_snapshot: AtomicBool::new(false),
+            idle_dumped: AtomicBool::new(false),
+            workers: crate::workers::Workers::shared(),
+            file_ops: AtomicU64::new(0),
+            sqlite_ops: AtomicU64::new(0),
+            exchanges: AtomicU64::new(0),
+            marks: Mutex::new((None, None, None)),
         })
+    }
+
+    pub(crate) fn enable_core_snapshot(&self) {
+        self.core_snapshot.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn core_snapshot(&self) -> bool {
+        self.core_snapshot.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn took_idle_dump(&self) -> bool {
+        self.idle_dumped.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wants_dump(&self) -> bool {
+        matches!(
+            self.inner.lock().expect("socket hub poisoned").dump,
+            DumpState::Wanted
+        )
+    }
+
+    fn wake_waiters(&self) {
+        self.cv.notify_all();
+        self.ready.notify_waiters();
+    }
+
+    pub(crate) fn request_dump(&self) {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        if matches!(g.dump, DumpState::Idle) {
+            g.dump = DumpState::Wanted;
+        }
+        drop(g);
+        self.wake_waiters();
+        wake_guest_sleep();
+    }
+
+    pub(crate) fn recv_dump(&self, cancel: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        let start = std::time::Instant::now();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                g.dump = DumpState::Failed;
+                return None;
+            }
+            match std::mem::replace(&mut g.dump, DumpState::Idle) {
+                DumpState::Ready(bytes) => {
+                    self.idle_dumped.store(true, Ordering::Release);
+                    return Some(bytes);
+                }
+                DumpState::Failed => return None,
+                other => g.dump = other,
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                g.dump = DumpState::Failed;
+                return None;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, Duration::from_millis(50))
+                .expect("socket hub poisoned");
+            g = next;
+        }
+    }
+
+    pub(crate) fn finish_dump(&self, bytes: Vec<u8>) {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        g.dump = DumpState::Ready(bytes);
+        drop(g);
+        self.wake_waiters();
+    }
+
+    pub(crate) fn fail_dump(&self) {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        g.dump = DumpState::Failed;
+        drop(g);
+        self.wake_waiters();
     }
 
     pub(crate) fn set_delay(&self, delay: Duration) {
@@ -105,16 +219,53 @@ impl SockHub {
         Duration::from_millis(self.delay_ms.load(Ordering::Relaxed))
     }
 
+    /// Start sqlite on `lacho-io` and return a job id. The guest must park
+    /// on `RegisterIo`, not `wait`, so the poller can accept other requests.
+    pub(crate) fn sqlite_call(self: &Arc<Self>, sql: &[u8], params: &[u8]) -> SqliteCall {
+        match self.sqlite_start(sql, params) {
+            Ok(id) => match self.poll_job(id, None) {
+                PollJob::Ready(bytes) => SqliteCall::Ready(bytes),
+                PollJob::Pending | PollJob::Need(_) => SqliteCall::Pending(id),
+                PollJob::Failed => SqliteCall::Failed,
+            },
+            Err(()) => SqliteCall::Failed,
+        }
+    }
+
+    /// Run the addon off the guest executor and yield until it finishes.
+    /// The addon store is synchronous and must not be entered from that executor.
+    pub(crate) async fn sqlite_off_executor(
+        self: &Arc<Self>,
+        sql: Vec<u8>,
+        params: Vec<u8>,
+    ) -> SqliteCall {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let hub = Arc::clone(self);
+        self.workers.spawn(Box::new(move || {
+            let _ = tx.send(hub.sqlite_call(&sql, &params));
+        }));
+        match rx.await {
+            Ok(call) => call,
+            Err(_) => SqliteCall::Failed,
+        }
+    }
+
+    pub(crate) fn op_counts(&self) -> (u64, u64, u64) {
+        (
+            self.file_ops.load(Ordering::Relaxed),
+            self.sqlite_ops.load(Ordering::Relaxed),
+            self.exchanges.load(Ordering::Relaxed),
+        )
+    }
+
     /// Starts the query on `lacho-io` and returns a job id. The guest polls it.
     pub(crate) fn sqlite_start(self: &Arc<Self>, sql: &[u8], params: &[u8]) -> Result<u32, ()> {
+        self.sqlite_ops.fetch_add(1, Ordering::Relaxed);
         let ops = self.ops.clone();
         let sql = sql.to_vec();
         let params = params.to_vec();
         let delay = self.delay();
-        self.start_job(move || {
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
+        self.start_job(delay, move || {
             let Some(ops) = ops else {
                 return Ok(error_frame("sqlite is not attached"));
             };
@@ -125,8 +276,9 @@ impl SockHub {
         })
     }
 
-    /// Starts a file operation on `lacho-io`.
+    /// Starts a file operation on the shared worker pool.
     /// `op` is 1 read, 2 write, 3 pread, 4 pwrite, 5 stat, 6 list, 7 rename, 8 remove, 9 rmdir.
+    /// The import returns immediately. The guest parks on `RegisterIo`.
     pub(crate) fn file_start(
         self: &Arc<Self>,
         op: i32,
@@ -144,28 +296,22 @@ impl SockHub {
         };
         let input = if op == 7 { Vec::new() } else { input.to_vec() };
         let read_len = read_len.min(8 * 1024 * 1024);
+        self.file_ops.fetch_add(1, Ordering::Relaxed);
         let delay = self.delay();
-        self.start_job(move || {
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
-            }
+        self.start_job(delay, move || {
             file_work(op, &dest, other.as_deref(), offset, &input, read_len)
         })
     }
 
-    /// A sleep that finishes on `lacho-io` and wakes the guest through the job queue.
+    /// A sleep that finishes on the timer wheel and wakes the guest through the job queue.
     pub(crate) fn timer_start(self: &Arc<Self>, ms: u64) -> Result<u32, ()> {
         let ms = ms.min(24 * 60 * 60 * 1000);
-        self.start_job(move || {
-            if ms > 0 {
-                std::thread::sleep(Duration::from_millis(ms));
-            }
-            Ok(Vec::new())
-        })
+        self.start_job(Duration::from_millis(ms), || Ok(Vec::new()))
     }
 
     fn start_job(
         self: &Arc<Self>,
+        delay: Duration,
         work: impl FnOnce() -> Result<Vec<u8>, anyhow::Error> + Send + 'static,
     ) -> Result<u32, ()> {
         let id = {
@@ -178,14 +324,18 @@ impl SockHub {
             g.jobs.insert(id, Job::Running);
             id
         };
-        let hub = Arc::clone(self);
-        if std::thread::Builder::new()
-            .name("lacho-io".into())
-            .spawn(move || hub.finish_job(id, work()))
-            .is_err()
-        {
-            self.finish_job(id, Err(anyhow!("io thread failed")));
-            return Err(());
+        if delay.is_zero() && tokio::runtime::Handle::try_current().is_err() {
+            // Off the guest executor this is a direct call. On the executor
+            // the same work is queued so the guest future can yield.
+            self.finish_job(id, work());
+        } else if delay.is_zero() {
+            let hub = Arc::clone(self);
+            self.workers
+                .spawn(Box::new(move || hub.finish_job(id, work())));
+        } else {
+            let hub = Arc::clone(self);
+            self.workers
+                .after(delay, Box::new(move || hub.finish_job(id, work())));
         }
         Ok(id)
     }
@@ -204,7 +354,8 @@ impl SockHub {
         );
         g.io_ready = true;
         drop(g);
-        self.cv.notify_all();
+        self.wake_waiters();
+        wake_guest_sleep();
     }
 
     /// `cap` is the guest buffer. A finished job that does not fit stays queued.
@@ -238,6 +389,9 @@ impl SockHub {
         !g.queue.is_empty()
             || !g.inflight.is_empty()
             || g.jobs.values().any(|job| matches!(job, Job::Running))
+            || g.dial
+                .values()
+                .any(|d| matches!(d, Outbound::Running(_)))
     }
 
     pub(crate) fn set_memory(&self, bytes: u64) {
@@ -245,8 +399,11 @@ impl SockHub {
     }
 
     /// Queue one request. The receiver completes when the guest finishes the response.
-    pub(crate) fn push(&self, bytes: Vec<u8>) -> Result<Receiver<Result<Vec<u8>, String>>> {
-        let (done, rx) = mpsc::sync_channel(1);
+    pub(crate) fn push(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>> {
+        let (done, rx) = tokio::sync::oneshot::channel();
         let mut g = self.inner.lock().expect("socket hub poisoned");
         if g.closed {
             bail!("app stopped");
@@ -254,7 +411,11 @@ impl SockHub {
         g.next_id = g.next_id.wrapping_add(1).max(1);
         let id = g.next_id;
         g.queue.push_back(Queued { id, bytes, done });
-        self.cv.notify_one();
+        drop(g);
+        *self.marks.lock().expect("marks poisoned") = (Some(std::time::Instant::now()), None, None);
+        wasmtime_wasi::p1::set_request_queued(true);
+        self.wake_waiters();
+        wake_guest_sleep();
         Ok(rx)
     }
 
@@ -263,17 +424,80 @@ impl SockHub {
     pub(crate) fn poke(&self) {
         let mut g = self.inner.lock().expect("socket hub poisoned");
         g.io_ready = true;
-        self.cv.notify_all();
+        drop(g);
+        self.wake_waiters();
+        wake_guest_sleep();
     }
 
     /// Block until a request is queued or the app stops. `true` when there is work.
     pub(crate) fn wait(&self) -> bool {
+        matches!(self.wait_kind(), WaitKind::Ready)
+    }
+
+    pub(crate) fn wait_kind(&self) -> WaitKind {
         let mut g = self.inner.lock().expect("socket hub poisoned");
-        while g.queue.is_empty() && !g.closed && !g.io_ready {
+        loop {
+            let dump = matches!(g.dump, DumpState::Wanted);
+            let jobs = g.jobs.values().any(|job| matches!(job, Job::Running));
+            let dials = g
+                .dial
+                .values()
+                .any(|d| matches!(d, Outbound::Running(_)));
+            if dump && g.queue.is_empty() && !jobs && !dials && !g.closed {
+                return WaitKind::Dump;
+            }
+            if dump && !g.queue.is_empty() {
+                g.dump = DumpState::Failed;
+                self.wake_waiters();
+            }
+            // `io_ready` is set when a job or exchange finishes. Leftover
+            // Done jobs must not keep wait() returning — that busy-loops
+            // the one wasm thread and starves accept.
+            if !g.queue.is_empty() || g.closed || g.io_ready {
+                g.io_ready = false;
+                return if g.closed {
+                    WaitKind::Closed
+                } else {
+                    WaitKind::Ready
+                };
+            }
             g = self.cv.wait(g).expect("socket hub poisoned");
         }
-        g.io_ready = false;
-        !g.closed
+    }
+
+    /// Same as [`Self::wait_kind`], but the guest future yields instead of parking a thread.
+    pub(crate) async fn wait_kind_async(&self) -> WaitKind {
+        loop {
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            {
+                let mut g = self.inner.lock().expect("socket hub poisoned");
+                let dump = matches!(g.dump, DumpState::Wanted);
+                let jobs = g.jobs.values().any(|job| matches!(job, Job::Running));
+                let dials = g
+                    .dial
+                    .values()
+                    .any(|d| matches!(d, Outbound::Running(_)));
+                if dump && g.queue.is_empty() && !jobs && !dials && !g.closed {
+                    return WaitKind::Dump;
+                }
+                if dump && !g.queue.is_empty() {
+                    g.dump = DumpState::Failed;
+                    drop(g);
+                    self.wake_waiters();
+                    continue;
+                }
+                if !g.queue.is_empty() || g.closed || g.io_ready {
+                    g.io_ready = false;
+                    return if g.closed {
+                        WaitKind::Closed
+                    } else {
+                        WaitKind::Ready
+                    };
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Copy the next request into `out` when it fits. `None` when nothing is queued.
@@ -293,7 +517,11 @@ impl SockHub {
         let id = item.id;
         let bytes = item.bytes;
         g.inflight.insert(id, item.done);
-        Take::Ready { id, bytes }
+        let queued = !g.queue.is_empty();
+        drop(g);
+        wasmtime_wasi::p1::set_request_queued(queued);
+        self.marks.lock().expect("marks poisoned").1 = Some(std::time::Instant::now());
+        return Take::Ready { id, bytes };
     }
 
     pub(crate) fn respond(&self, id: u32, bytes: Vec<u8>) {
@@ -304,8 +532,23 @@ impl SockHub {
             .inflight
             .remove(&id);
         if let Some(done) = done {
+            self.marks.lock().expect("marks poisoned").2 = Some(std::time::Instant::now());
             let _ = done.send(Ok(bytes));
         }
+    }
+
+    /// Milliseconds from queue to accept, and from accept to respond.
+    pub(crate) fn spans_ms(&self) -> (u128, u128) {
+        let (push, accept, respond) = *self.marks.lock().expect("marks poisoned");
+        let wait = match (push, accept) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_millis(),
+            _ => 0,
+        };
+        let handler = match (accept, respond) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_millis(),
+            _ => 0,
+        };
+        (wait, handler)
     }
 
     pub(crate) fn dial(&self) -> Result<u32> {
@@ -348,15 +591,11 @@ impl SockHub {
             }
             g.dial.insert(id, Outbound::Running(request.to_vec()));
         }
+        self.exchanges.fetch_add(1, Ordering::Relaxed);
         let hub = Arc::clone(self);
         let owned = request.to_vec();
-        let spawned = std::thread::Builder::new()
-            .name("lacho-io".into())
-            .spawn(move || hub.finish_exchange(id, class, owned));
-        if spawned.is_err() {
-            self.store_exchange(id, request.to_vec(), Err(anyhow!("io thread failed")));
-            return IoReply::Failed;
-        }
+        self.workers
+            .spawn(Box::new(move || hub.finish_exchange(id, class, owned)));
         IoReply::Pending
     }
 
@@ -371,6 +610,23 @@ impl SockHub {
                 Some(Outbound::Running(_)) => g = self.cv.wait(g).expect("socket hub poisoned"),
                 _ => return true,
             }
+        }
+    }
+
+    pub(crate) async fn wait_dial_async(&self, id: u32) -> bool {
+        loop {
+            let notified = self.ready.notified();
+            tokio::pin!(notified);
+            {
+                let g = self.inner.lock().expect("socket hub poisoned");
+                if g.closed {
+                    return false;
+                }
+                if !matches!(g.dial.get(&id), Some(Outbound::Running(_))) {
+                    return true;
+                }
+            }
+            notified.await;
         }
     }
 
@@ -396,12 +652,19 @@ impl SockHub {
             id,
             match result {
                 Ok(reply) => Outbound::Done { request, reply },
-                Err(_) => Outbound::Failed,
+                Err(e) => {
+                    tracing::info!("outbound connection failed: {e:#}");
+                    Outbound::Failed
+                }
             },
         );
         g.io_ready = true;
         drop(g);
-        self.cv.notify_all();
+        self.wake_waiters();
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.inner.lock().expect("socket hub poisoned").closed
     }
 
     pub(crate) fn shutdown(&self) {
@@ -418,17 +681,33 @@ impl SockHub {
         }
         g.dial.clear();
         g.jobs.clear();
-        self.cv.notify_all();
+        self.wake_waiters();
     }
 
     pub(crate) fn recv(
-        rx: &Receiver<Result<Vec<u8>, String>>,
+        rx: tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>,
         timeout: Duration,
     ) -> Result<Vec<u8>, RecvTimeoutError> {
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(_)) => Err(RecvTimeoutError::Disconnected),
-            Err(e) => Err(e),
+        let (tx, wait) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(rx.blocking_recv());
+        });
+        match wait.recv_timeout(timeout) {
+            Ok(Ok(Ok(bytes))) => Ok(bytes),
+            Ok(Ok(Err(_))) | Ok(Err(_)) => Err(RecvTimeoutError::Disconnected),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(RecvTimeoutError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+        }
+    }
+
+    pub(crate) async fn recv_async(
+        rx: tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, RecvTimeoutError> {
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(bytes))) => Ok(bytes),
+            Ok(Ok(Err(_))) | Ok(Err(_)) => Err(RecvTimeoutError::Disconnected),
+            Err(_) => Err(RecvTimeoutError::Timeout),
         }
     }
 }
@@ -440,11 +719,20 @@ fn error_frame(message: &str) -> Vec<u8> {
     out
 }
 
+#[derive(Debug)]
 pub(crate) enum PollJob {
     Pending,
     Failed,
     Ready(Vec<u8>),
     Need(usize),
+}
+
+#[derive(Debug)]
+pub(crate) enum SqliteCall {
+    #[allow(dead_code)]
+    Ready(Vec<u8>),
+    Pending(u32),
+    Failed,
 }
 
 fn guest_file(
@@ -617,7 +905,10 @@ fn http_exchange(ops: &OpEnv, raw: &[u8]) -> Result<Vec<u8>> {
     if status != abi::STATUS_OK {
         return Ok(http_error(502, &String::from_utf8_lossy(&reply)));
     }
-    let (code, headers_json, body) = lacho_guest_io::parse_fetch_response(&reply)?;
+    let (code, headers_json, body) = match lacho_guest_io::parse_fetch_response(&reply) {
+        Ok(parsed) => parsed,
+        Err(e) => return Ok(http_error(502, &e.to_string())),
+    };
     let map: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&headers_json).unwrap_or_default();
     let header_pairs: Vec<(String, String)> = map
@@ -857,6 +1148,98 @@ mod tests {
         assert_eq!(status, 201);
         assert_eq!(body, b"hello");
         assert!(headers.iter().any(|(k, _)| k == "content-type"));
+    }
+
+    #[test]
+    fn in_process_file_is_ready() {
+        let dir = std::env::temp_dir().join(format!(
+            "lacho-sock-file-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hi").unwrap();
+        let hub = SockHub::new(None, dir.clone());
+        let id = hub.file_start(5, b"a.txt", 0, &[], 0).unwrap();
+        assert!(
+            matches!(hub.poll_job(id, None), PollJob::Ready(_)),
+            "zero-delay stat must finish in the import, not as a mailbox"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delayed_file_stays_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "lacho-sock-delay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hi").unwrap();
+        let hub = SockHub::new(None, dir.clone());
+        hub.set_delay(Duration::from_millis(400));
+        let id = hub.file_start(5, b"a.txt", 0, &[], 0).unwrap();
+        assert!(
+            matches!(hub.poll_job(id, None), PollJob::Pending),
+            "a delayed file must yield so accept can run"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finished_job_does_not_keep_wait_hot() {
+        let dir = std::env::temp_dir().join(format!(
+            "lacho-sock-wait-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hi").unwrap();
+        let hub = SockHub::new(None, dir.clone());
+        let _ = hub.file_start(5, b"a.txt", 0, &[], 0).unwrap();
+        assert!(hub.wait(), "the job's io_ready poke is consumed once");
+        let parked = Arc::clone(&hub);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = parked.wait();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "leftover Done jobs must not busy-loop the wasm thread"
+        );
+        hub.poke();
+        rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn in_process_sqlite_is_ready() {
+        let dir = std::env::temp_dir().join(format!(
+            "lacho-sock-sql-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = SockHub::new(None, dir.clone());
+        match hub.sqlite_call(b"SELECT 1", &[]) {
+            SqliteCall::Ready(_) => {}
+            other => panic!("zero-delay sqlite must be a call, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

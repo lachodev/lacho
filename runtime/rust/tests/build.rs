@@ -412,6 +412,7 @@ async fn a_normal_axum_bin_binds_and_serves() {
         &lacho_runtime::DeployOptions::default(),
     )
     .unwrap();
+    let started = std::time::Instant::now();
     let reply = rt
         .serve(
             "axum-bin",
@@ -426,6 +427,11 @@ async fn a_normal_axum_bin_binds_and_serves() {
         .unwrap();
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body, b"hello");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "first request after deploy took {:?}; must restore, not _start",
+        started.elapsed()
+    );
     rt.register_origin(
         ["api.test"],
         Arc::new(|req| {
@@ -555,6 +561,81 @@ async fn a_slow_rust_fetch_does_not_block_the_next_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_rust_file_does_not_block_the_next_request() {
     rust_overlap("axum-file", "/file", b"slow-file", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rust_file_walk_does_not_park_per_stat() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/axum-bin");
+    let stage = tmp("axum-walk-stage");
+    let env = HashMap::new();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-axum-bin");
+    let b = SourceBuilder::new(cache).with_rust(lacho_builder::RustConfig::default());
+    b.build(BuildRequest {
+        org_id: "o",
+        app_id: "axum-walk",
+        deploy_id: "d",
+        project_root: &fixture,
+        stage: &stage,
+        env: &env,
+        server: None,
+        ui: None,
+        on_log: None,
+    })
+    .await
+    .unwrap();
+    let root = tmp("axum-walk-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap();
+    rt.bind_app("axum-walk", "org").unwrap();
+    rt.deploy(
+        "axum-walk",
+        "d1",
+        &stage,
+        &lacho_runtime::DeployOptions::default(),
+    )
+    .unwrap();
+    let assets = root.join("data/org/axum-walk/files/assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    let mut want = 0usize;
+    for i in 0..60 {
+        let body = format!("asset-{i}");
+        want += body.len();
+        std::fs::write(assets.join(format!("f{i}.txt")), body).unwrap();
+    }
+    let hit = || {
+        rt.serve(
+            "axum-walk",
+            lacho_runtime::Request {
+                method: "GET".into(),
+                path: "/walk".into(),
+                query: String::new(),
+                headers: vec![("host".into(), "axum-walk.test".into())],
+                body: vec![],
+            },
+        )
+        .unwrap()
+    };
+    let first = hit();
+    assert_eq!(first.status, 200, "{}", String::from_utf8_lossy(&first.body));
+    assert_eq!(first.body, want.to_string().as_bytes());
+    let started = std::time::Instant::now();
+    let second = hit();
+    let elapsed = started.elapsed();
+    rt.shutdown();
+    assert_eq!(second.body, first.body);
+    assert!(
+        elapsed < std::time::Duration::from_millis(20),
+        "warm file walk took {elapsed:?}; in-process reads must not park per file"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -807,9 +888,21 @@ async fn dashboard_calls_v1_over_a_normal_socket() {
     rt.register_origin(
         ["localhost"],
         Arc::new(|req| {
-            assert_eq!(req.url, "http://localhost/v1/status");
-            assert_eq!(req.method, "GET");
-            Ok((200, "{}".into(), br#"{"setup_needed":true}"#.to_vec()))
+            if req.url.ends_with("/v1/status") {
+                assert_eq!(req.method, "GET");
+                return Ok((200, "{}".into(), br#"{"setup_needed":true}"#.to_vec()));
+            }
+            assert!(
+                req.url.contains("/v1/auth/magic-link"),
+                "{}",
+                req.url
+            );
+            assert_eq!(req.method, "POST");
+            Ok((
+                200,
+                r#"{"content-type":"application/json"}"#.into(),
+                br#"{"email":"a@b.c","url":"http://localhost:8080/login/verify?token=t","expires_in_minutes":15}"#.to_vec(),
+            ))
         }),
     );
     rt.bind_app("dashboard", "org").unwrap();
@@ -843,6 +936,30 @@ async fn dashboard_calls_v1_over_a_normal_socket() {
     );
     let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(body["setup_needed"], true);
+    let reply = rt
+        .serve(
+            "dashboard",
+            lacho_runtime::Request {
+                method: "POST".into(),
+                path: "/api/auth/magic-link".into(),
+                query: String::new(),
+                headers: vec![
+                    ("host".into(), "localhost:8080".into()),
+                    ("x-forwarded-proto".into(), "http".into()),
+                    ("content-type".into(), "application/json".into()),
+                ],
+                body: br#"{"email":"a@b.c","signup":false}"#.to_vec(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["email"], "a@b.c");
     rt.shutdown();
     let _ = std::fs::remove_dir_all(&stage);
     let _ = std::fs::remove_dir_all(root);

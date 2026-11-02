@@ -205,7 +205,12 @@ fn compile_guest(
             wasm_bytes: raw.len() as u64,
         });
     }
-    let prepared = snapshot::with_snapshot_exports(&raw).context("prepare guest module")?;
+    let stitched = match crate::merge::find_toolchain() {
+        Some(tc) => crate::merge::stitch_with_toolchain(&raw, &tc)
+            .with_context(|| format!("stitch addons from {}", tc.display()))?,
+        None => raw,
+    };
+    let prepared = snapshot::with_snapshot_exports(&stitched).context("prepare guest module")?;
     let module = Module::from_binary(engine, &prepared).wt().context("compile guest module")?;
     guest::validate_module(linker, &module)?;
     let runtime_id = hex::encode(Sha256::digest(&prepared));

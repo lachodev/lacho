@@ -193,7 +193,6 @@ async fn status(ctx: Ctx, _: NoInput) -> Result<Reply, ApiError> {
             "redirect_https": host.redirect_https,
         },
         "builder": {
-            "rust": host.rust,
             "runtimes": [
                 { "id": "rust", "enabled": host.rust },
                 { "id": "go", "enabled": host.go },

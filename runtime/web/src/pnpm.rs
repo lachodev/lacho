@@ -66,6 +66,18 @@ struct Snapshot {
     optional_dependencies: BTreeMap<String, String>,
 }
 
+fn yaml_strings(v: &Option<serde_yaml_ng::Value>) -> Vec<String> {
+    match v {
+        None => Vec::new(),
+        Some(serde_yaml_ng::Value::String(s)) => vec![s.clone()],
+        Some(serde_yaml_ng::Value::Sequence(items)) => items
+            .iter()
+            .filter_map(|i| i.as_str().map(str::to_string))
+            .collect(),
+        Some(_) => vec!["*".into()],
+    }
+}
+
 pub(crate) fn plan(bytes: &[u8]) -> anyhow::Result<Plan> {
     let lock: Lock = serde_yaml_ng::from_slice(bytes).context("parse pnpm-lock.yaml")?;
     if !lock.lockfile_version.starts_with("9.") {
@@ -75,9 +87,15 @@ pub(crate) fn plan(bytes: &[u8]) -> anyhow::Result<Plan> {
         );
     }
     let native = |key: &str| {
-        lock.packages
-            .get(strip_peers(key))
-            .is_some_and(|m| m.os.is_some() || m.cpu.is_some())
+        lock.packages.get(strip_peers(key)).is_some_and(|m| {
+            (m.os.is_some() || m.cpu.is_some())
+                && !crate::npm::platform_matches(
+                    &yaml_strings(&m.os),
+                    &yaml_strings(&m.cpu),
+                    crate::npm::host_os(),
+                    crate::npm::host_cpu(),
+                )
+        })
     };
     let installed = |key: &str| lock.snapshots.contains_key(key) && !native(key);
 

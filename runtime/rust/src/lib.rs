@@ -242,6 +242,9 @@ impl SourceBuilder {
         ui_rel: Option<&str>,
     ) -> anyhow::Result<BuildOutput> {
         let root = req.project_root;
+        // An empty server is the project root. The language decides whether
+        // that directory is a program. A web directory does not turn it into
+        // a static site.
         let server = match server_rel {
             Some(rel) => {
                 let dir = lacho_core::builder::inside(root, rel)?;
@@ -250,7 +253,7 @@ impl SourceBuilder {
                     .ok_or_else(|| anyhow::anyhow!("{rel} has no server this host can build"))?;
                 Some((dir, idx))
             }
-            None => None,
+            None => self.which(root).map(|idx| (root.to_path_buf(), idx)),
         };
         let ui_project = match ui_rel {
             Some(rel) => {

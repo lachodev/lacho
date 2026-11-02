@@ -27,7 +27,7 @@ mod store;
 
 use store::Store;
 
-const RDB_PATH: &str = "/data/dump.rdb";
+const RDB_PATH: &str = "/valkey/dump.rdb";
 
 struct Engine {
     booted: bool,
@@ -210,6 +210,60 @@ pub extern "C" fn lacho_addon_call(
             out_cap,
             &encode_error(format!("encode reply: {e}")),
         ),
+    }
+}
+
+/// RESP in, RESP out. Pointers are this module's memory. Address 0 is valid.
+/// Returns 0, 2 when `out_cap` is short (`*n_out` = needed), or -1.
+#[no_mangle]
+pub unsafe extern "C" fn lacho_valkey_wire(
+    _id: i32,
+    in_ptr: i32,
+    in_len: i32,
+    out_ptr: i32,
+    out_cap: i32,
+    n_out: i32,
+) -> i32 {
+    if in_ptr < 0 || in_len < 0 || out_ptr < 0 || out_cap < 0 || n_out < 0 {
+        return -1;
+    }
+    if open_engine().is_err() {
+        return -1;
+    }
+    let input = if in_len == 0 {
+        Vec::new()
+    } else {
+        guest_bytes(in_ptr, in_len)
+    };
+    let reply = match wire_bytes(&input) {
+        Ok(bytes) => bytes,
+        Err(_) => return -1,
+    };
+    guest_write(n_out, &(reply.len() as i32).to_le_bytes());
+    if reply.len() > out_cap as usize {
+        return 2;
+    }
+    guest_write(out_ptr, &reply);
+    0
+}
+
+fn guest_bytes(ptr: i32, len: i32) -> Vec<u8> {
+    let mut out = vec![0u8; len as usize];
+    unsafe {
+        let src = std::hint::black_box(ptr as u32) as *const u8;
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = std::ptr::read_volatile(src.add(i));
+        }
+    }
+    out
+}
+
+fn guest_write(ptr: i32, bytes: &[u8]) {
+    unsafe {
+        let dst = std::hint::black_box(ptr as u32) as *mut u8;
+        for (i, byte) in bytes.iter().enumerate() {
+            std::ptr::write_volatile(dst.add(i), *byte);
+        }
     }
 }
 

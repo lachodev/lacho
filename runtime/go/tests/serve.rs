@@ -99,6 +99,13 @@ async fn a_go_http_server_answers_a_request() {
         &lacho_runtime::DeployOptions::default(),
     )
     .unwrap();
+    let snap = root.join("data/org/go-app/image/guest.snap");
+    assert!(
+        snap.is_file(),
+        "deploy must boot the guest and write a snapshot, missing {}",
+        snap.display()
+    );
+    let started = std::time::Instant::now();
     let reply = rt
         .serve(
             "go-app",
@@ -118,6 +125,30 @@ async fn a_go_http_server_answers_a_request() {
         String::from_utf8_lossy(&reply.body)
     );
     assert_eq!(reply.body, b"hello");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "first request after deploy took {:?}; must restore, not _start",
+        started.elapsed()
+    );
+    let started = std::time::Instant::now();
+    let reply = rt
+        .serve(
+            "go-app",
+            lacho_runtime::Request {
+                method: "GET".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: vec![("host".into(), "go-app.test".into())],
+                body: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(reply.body, b"hello");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(20),
+        "warm request took {:?}; poll_oneoff clock must not run out",
+        started.elapsed()
+    );
     rt.shutdown();
 }
 
@@ -363,6 +394,99 @@ func main() {
 }
 
 #[tokio::test]
+async fn a_go_file_walk_does_not_park_per_stat() {
+    let root = tmp("go-walk-src");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/walk\n\ngo 1.24\n"),
+            (
+                "main.go",
+				r#"package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+)
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		n := 0
+		for i := 0; i < 60; i++ {
+			b, err := os.ReadFile(fmt.Sprintf("/data/assets/f%d.txt", i))
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			n += len(b)
+		}
+		fmt.Fprintf(w, "%d", n)
+	})
+	http.ListenAndServe(":8080", nil)
+}
+"#,
+            ),
+        ],
+    );
+    let (stage, log) = build_go("go-walk", &root, None).await;
+    assert!(log.contains("go: guest.wasm"), "{log}");
+    let run = tmp("go-walk-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: run.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap();
+    rt.bind_app("go-walk", "org").unwrap();
+    rt.deploy(
+        "go-walk",
+        "d1",
+        &stage,
+        &lacho_runtime::DeployOptions::default(),
+    )
+    .unwrap();
+    let assets = run.join("data/org/go-walk/files/assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    let mut want = 0usize;
+    for i in 0..60 {
+        let body = format!("asset-{i}");
+        want += body.len();
+        std::fs::write(assets.join(format!("f{i}.txt")), body).unwrap();
+    }
+    let hit = || {
+        rt.serve(
+            "go-walk",
+            lacho_runtime::Request {
+                method: "GET".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: vec![("host".into(), "go-walk.test".into())],
+                body: vec![],
+            },
+        )
+        .unwrap()
+    };
+    let first = hit();
+    assert_eq!(first.status, 200, "{}", String::from_utf8_lossy(&first.body));
+    assert_eq!(first.body, want.to_string().as_bytes());
+    let started = std::time::Instant::now();
+    let second = hit();
+    let elapsed = started.elapsed();
+    rt.shutdown();
+    assert_eq!(second.body, first.body);
+    assert!(
+        elapsed < std::time::Duration::from_millis(20),
+        "warm file walk took {elapsed:?}; in-process reads must not park per file"
+    );
+}
+
+#[tokio::test]
 async fn a_slow_go_file_does_not_block_the_next_request() {
     overlap(
         "go-file",
@@ -425,12 +549,11 @@ func main() {
 		if rc == 3 {
 			id := n
 			for {
-				ch := net.RegisterIo(id)
 				rc = lachoIOPoll(id, &out[0], int32(len(out)), &n)
 				if rc != 3 {
 					break
 				}
-				<-ch
+				<-net.RegisterIo(id)
 			}
 		}
 		w.Write([]byte("done"))
@@ -776,4 +899,577 @@ async fn overlap(app_id: &str, main: &str, path: &str, want: &[u8], write_file: 
     );
     assert_eq!(slow.body, want, "{}", String::from_utf8_lossy(&slow.body));
     rt.shutdown();
+}
+
+fn http_main(body: &str) -> String {
+    format!(
+        "package main\n\nimport \"net/http\"\n\nfunc main() {{\n\thttp.HandleFunc(\"/\", func(w http.ResponseWriter, r *http.Request) {{\n\t\tw.Write([]byte(\"{body}\"))\n\t}})\n\thttp.ListenAndServe(\":8080\", nil)\n}}\n"
+    )
+}
+
+async fn build_go(name: &str, root: &Path, server: Option<&str>) -> (std::path::PathBuf, String) {
+    let stage = tmp(&format!("{name}-stage"));
+    let env = HashMap::new();
+    let cache = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-go-layout");
+    let out = SourceBuilder::new(cache.clone())
+        .language(Arc::new(GoLanguage::new(
+            cache,
+            Some(GoConfig::default()),
+        )))
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: name,
+            deploy_id: "d",
+            project_root: root,
+            stage: &stage,
+            env: &env,
+            server,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap();
+    (stage, out.log)
+}
+
+fn serve_body(stage: &Path, app: &str) -> Vec<u8> {
+    let root = tmp(&format!("{app}-run"));
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap();
+    rt.bind_app(app, "org").unwrap();
+    rt.deploy(app, "d1", stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    let reply = rt
+        .serve(
+            app,
+            lacho_runtime::Request {
+                method: "GET".into(),
+                path: "/".into(),
+                query: String::new(),
+                headers: vec![("host".into(), format!("{app}.test"))],
+                body: vec![],
+            },
+        )
+        .unwrap();
+    rt.shutdown();
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    reply.body
+}
+
+#[tokio::test]
+async fn a_go_sqlite_driver_uses_the_host() {
+    let root = tmp("sqlite-driver");
+    write(
+        &root,
+        &[
+            (
+                "go.mod",
+                "module example.com/sqlguest\n\ngo 1.24\n\nrequire github.com/mattn/go-sqlite3 v1.14.24\n",
+            ),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"database/sql"
+	"net/http"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		db, err := sql.Open("sqlite3", "app.db")
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		defer db.Close()
+		if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)`); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		res, err := db.Exec(`INSERT INTO notes (body) VALUES (?)`, "hi")
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		var body string
+		if err = db.QueryRow(`SELECT body FROM notes WHERE id = ?`, id).Scan(&body); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.Write([]byte(body))
+	})
+	http.ListenAndServe(":8080", nil)
+}
+"#,
+            ),
+        ],
+    );
+    let (stage, log) = build_go("sqlite-driver", &root, None).await;
+    assert!(log.contains("go: guest.wasm"), "{log}");
+    let wasm_addon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain/lacho-sqlite.wasm");
+    assert!(wasm_addon.is_file(), "missing {}", wasm_addon.display());
+    let stage = stage.clone();
+    let (first, second, elapsed) = std::thread::spawn(move || {
+        let mut addons = HashMap::new();
+        addons.insert("sqlite".to_string(), wasm_addon);
+        let run = tmp("sqlite-driver-run");
+        let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: run.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: addons,
+            module_cache: Some(
+                std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules-sqlite"),
+            ),
+        })
+        .unwrap();
+        rt.bind_app("sqlite-driver", "org").unwrap();
+        rt.deploy(
+            "sqlite-driver",
+            "d1",
+            &stage,
+            &lacho_runtime::DeployOptions::default(),
+        )
+        .unwrap();
+        rt.set_policy(
+            "sqlite-driver",
+            &lacho_runtime::AppLimits {
+                addons: Some(
+                    ["sqlite"]
+                        .into_iter()
+                        .map(lacho_runtime::AddonSpec::new)
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hit = || {
+            rt.serve(
+                "sqlite-driver",
+                lacho_runtime::Request {
+                    method: "GET".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    headers: vec![("host".into(), "sqlite-driver.test".into())],
+                    body: vec![],
+                },
+            )
+            .unwrap()
+        };
+        let first = hit();
+        let started = std::time::Instant::now();
+        let second = hit();
+        let elapsed = started.elapsed();
+        rt.shutdown();
+        (first, second, elapsed)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        first.status, 200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    assert_eq!(first.body, b"hi");
+    assert_eq!(second.body, b"hi");
+    assert!(
+        elapsed < std::time::Duration::from_millis(80),
+        "warm sqlite request took {elapsed:?}; queries must not park 150ms each"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_embed_is_named() {
+    let root = tmp("embed-miss");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/miss\n\ngo 1.24\n"),
+            (
+                "main.go",
+                "package main\n\nimport _ \"embed\"\n\n//go:embed missing.txt\nvar f string\n\nfunc main() { _ = f }\n",
+            ),
+        ],
+    );
+    let stage = tmp("embed-miss-stage");
+    let env = HashMap::new();
+    let cache = tmp("embed-miss-cache");
+    let err = SourceBuilder::new(cache.clone())
+        .language(Arc::new(GoLanguage::new(cache, Some(GoConfig::default()))))
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "embed-miss",
+            deploy_id: "d",
+            project_root: &root,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("missing.txt"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn an_embed_builds_the_web_directory_and_minifies_the_sibling() {
+    let root = tmp("embed-fill");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/embedapp\n\ngo 1.24\n"),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"net/http"
+	"strings"
+
+	"example.com/embedapp/sdk"
+	"example.com/embedapp/web"
+)
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(sdk.Source(), "{{.BaseURL}}") {
+			http.Error(w, sdk.Source(), 500)
+			return
+		}
+		if _, err := web.Dist().ReadFile("dist/.vite/manifest.json"); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.Write([]byte("packed"))
+	})
+	http.ListenAndServe(":8080", nil)
+}
+"#,
+            ),
+            (
+                "web/embed.go",
+                "package web\n\nimport \"embed\"\n\n//go:embed all:dist\nvar dist embed.FS\n\nfunc Dist() embed.FS { return dist }\n",
+            ),
+            (
+                "web/index.html",
+                "<!doctype html><html><body><script type=\"module\" src=\"/src/main.tsx\"></script></body></html>\n",
+            ),
+            (
+                "web/vite.config.ts",
+                "export default { build: { manifest: true, rollupOptions: { input: { app: path.resolve(__dirname, 'src/app.js') } } } }\n",
+            ),
+            ("web/src/app.js", "console.log(\"ok\")\n"),
+            (
+                "sdk/sdk.go",
+                "package sdk\n\nimport _ \"embed\"\n\n//go:embed sdk.min.js\nvar source string\n\nfunc Source() string { return source }\n",
+            ),
+            (
+                "sdk/sdk.js",
+                "/* drop-me */\n((window) => {\n  window.host = \"{{.BaseURL}}\";\n})(window);\n",
+            ),
+        ],
+    );
+    let (stage, log) = build_go("embed-fill", &root, None).await;
+    assert!(log.contains("go: embed web/dist"), "{log}");
+    assert!(log.contains("go: embed sdk/sdk.min.js"), "{log}");
+    assert_eq!(serve_body(&stage, "embed-fill"), b"packed");
+}
+
+#[tokio::test]
+async fn a_command_named_after_the_module_is_the_program() {
+    let root = tmp("cmd-hello");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/hello\n\ngo 1.24\n"),
+            ("cmd/hello/main.go", &http_main("from-cmd")),
+            ("cmd/tools/main.go", &http_main("tools")),
+        ],
+    );
+    let (stage, log) = build_go("cmd-hello", &root, None).await;
+    assert!(log.contains("go: guest.wasm (./cmd/hello,"), "{log}");
+    assert_eq!(serve_body(&stage, "cmd-hello"), b"from-cmd");
+}
+
+#[tokio::test]
+async fn server_points_at_one_command() {
+    let root = tmp("cmd-pick");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/multi\n\ngo 1.24\n"),
+            ("cmd/one/main.go", &http_main("one")),
+            ("cmd/two/main.go", &http_main("two")),
+        ],
+    );
+    let (stage, log) = build_go("cmd-pick", &root, Some("cmd/two")).await;
+    assert!(log.contains("go: guest.wasm (./cmd/two,"), "{log}");
+    assert_eq!(serve_body(&stage, "cmd-pick"), b"two");
+}
+
+#[tokio::test]
+async fn several_commands_without_a_module_match_are_named() {
+    let root = tmp("cmd-many");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/multi\n\ngo 1.24\n"),
+            ("cmd/one/main.go", &http_main("one")),
+            ("cmd/two/main.go", &http_main("two")),
+        ],
+    );
+    let stage = tmp("cmd-many-stage");
+    let env = HashMap::new();
+    let cache = tmp("cmd-many-cache");
+    let err = SourceBuilder::new(cache.clone())
+        .language(Arc::new(GoLanguage::new(cache, Some(GoConfig::default()))))
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "cmd-many",
+            deploy_id: "d",
+            project_root: &root,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap_err();
+    let err = err.to_string();
+    assert!(err.contains("cmd/one"), "{err}");
+    assert!(err.contains("cmd/two"), "{err}");
+    assert!(err.contains("cmd/multi"), "{err}");
+}
+
+#[tokio::test]
+async fn a_module_without_a_main_package_stops() {
+    let root = tmp("cmd-none");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/lib\n\ngo 1.24\n"),
+            ("lib.go", "package lib\n"),
+        ],
+    );
+    let stage = tmp("cmd-none-stage");
+    let env = HashMap::new();
+    let cache = tmp("cmd-none-cache");
+    let err = SourceBuilder::new(cache.clone())
+        .language(Arc::new(GoLanguage::new(cache, Some(GoConfig::default()))))
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "cmd-none",
+            deploy_id: "d",
+            project_root: &root,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("has no main package"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_web_directory_still_compiles_the_module() {
+    let root = tmp("web-and-go");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/paged\n\ngo 1.24\n"),
+            ("cmd/paged/main.go", &http_main("from-guest")),
+            ("web/index.html", "<!doctype html><title>shell</title>\n"),
+        ],
+    );
+    let stage = tmp("web-and-go-stage");
+    let env = HashMap::new();
+    let cache = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-go-layout");
+    let out = SourceBuilder::new(cache.clone())
+        .language(Arc::new(GoLanguage::new(cache, Some(GoConfig::default()))))
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "paged",
+            deploy_id: "d",
+            project_root: &root,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: Some("web"),
+            on_log: None,
+        })
+        .await
+        .unwrap();
+    assert!(out.log.contains("go: guest.wasm"), "{}", out.log);
+    assert!(!out.options.spa);
+    assert!(
+        !stage.join("static/index.html").is_file(),
+        "static index.html would hide the guest"
+    );
+    assert_eq!(serve_body(&stage, "paged"), b"from-guest");
+}
+
+#[tokio::test]
+async fn a_guest_loads_a_named_timezone() {
+    let root = tmp("tz");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/tz\n\ngo 1.24\n"),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"net/http"
+	"time"
+)
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		loc, err := time.LoadLocation("Europe/Istanbul")
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.Write([]byte(loc.String()))
+	})
+	http.ListenAndServe(":8080", nil)
+}
+"#,
+            ),
+        ],
+    );
+    let (stage, log) = build_go("tz", &root, None).await;
+    assert!(log.contains("go: guest.wasm"), "{log}");
+    assert_eq!(serve_body(&stage, "tz"), b"Europe/Istanbul");
+}
+
+#[tokio::test]
+async fn a_go_guest_keeps_heap_across_idle_sleep() {
+    let root = tmp("idle-heap");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/idleheap\n\ngo 1.24\n"),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"fmt"
+	"net/http"
+)
+
+var n int
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		n++
+		fmt.Fprintf(w, "%d", n)
+	})
+	http.ListenAndServe(":8080", nil)
+}
+"#,
+            ),
+        ],
+    );
+    let (stage, log) = build_go("idle-heap", &root, None).await;
+    assert!(log.contains("go: guest.wasm"), "{log}");
+    let stage = stage.clone();
+    let (first, second, cold) = std::thread::spawn(move || {
+        let run = tmp("idle-heap-run");
+        let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: run.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: HashMap::new(),
+            module_cache: None,
+        })
+        .unwrap();
+        rt.bind_app("idle-heap", "org").unwrap();
+        rt.deploy(
+            "idle-heap",
+            "d1",
+            &stage,
+            &lacho_runtime::DeployOptions::default(),
+        )
+        .unwrap();
+        let hit = || {
+            rt.serve(
+                "idle-heap",
+                lacho_runtime::Request {
+                    method: "GET".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    headers: vec![("host".into(), "idle-heap.test".into())],
+                    body: vec![],
+                },
+            )
+            .unwrap()
+        };
+        let first = hit();
+        rt.sleep("idle-heap");
+        let second = rt
+            .serve(
+                "idle-heap",
+                lacho_runtime::Request {
+                    method: "GET".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    headers: vec![("host".into(), "idle-heap.test".into())],
+                    body: vec![],
+                },
+            )
+            .unwrap_or_else(|e| panic!("second hit: {e}"));
+        rt.shutdown();
+        (
+            String::from_utf8(first.body).unwrap(),
+            String::from_utf8(second.body).unwrap(),
+            second.meta.cold,
+        )
+    })
+    .join()
+    .unwrap();
+    assert_eq!(first, "1", "first hit");
+    assert_eq!(second, "2", "idle restore must keep the counter");
+    assert!(cold, "sleep must drop the warm slot");
 }
