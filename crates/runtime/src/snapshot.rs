@@ -544,6 +544,19 @@ pub fn dump<T: 'static>(
     meta: &SnapshotMeta,
     cancel: &AtomicBool,
 ) -> Result<DumpResult> {
+    dump_parts(store, instance, meta, cancel, true)
+}
+
+/// [`dump`], optionally without memories: an engine on the app's shared
+/// memory keeps only its globals, tables and fds; the bytes are in the app's
+/// image.
+pub fn dump_parts<T: 'static>(
+    store: &mut impl AsContextMut<Data = T>,
+    instance: &Instance,
+    meta: &SnapshotMeta,
+    cancel: &AtomicBool,
+    with_memory: bool,
+) -> Result<DumpResult> {
     if cancelled(cancel) {
         return Ok(DumpResult::Cancelled);
     }
@@ -555,6 +568,7 @@ pub fn dump<T: 'static>(
     out.extend_from_slice(&meta_bytes);
 
     let mut memories: Vec<(String, Memory)> = Vec::new();
+    let mut shared: Vec<(String, wasmtime::SharedMemory)> = Vec::new();
     let mut globals: Vec<(String, Global)> = Vec::new();
     let mut tables: Vec<(String, Table)> = Vec::new();
     let mut funcs: Vec<(String, Func)> = Vec::new();
@@ -564,7 +578,8 @@ pub fn dump<T: 'static>(
         .collect();
     for (name, ext) in exports {
         match ext {
-            Extern::Memory(m) => memories.push((name, m)),
+            Extern::Memory(m) if with_memory => memories.push((name, m)),
+            Extern::SharedMemory(m) if with_memory => shared.push((name, m)),
             Extern::Table(t) => {
                 let ty = t.ty(&store.as_context());
                 let ht = ty.element().heap_type();
@@ -588,14 +603,18 @@ pub fn dump<T: 'static>(
         func_raw.insert(f.to_raw(&mut *store) as usize, idx);
     }
 
-    out.extend_from_slice(&(memories.len() as u32).to_le_bytes());
-    for (name, mem) in &memories {
+    out.extend_from_slice(&((memories.len() + shared.len()) as u32).to_le_bytes());
+    let views: Vec<(String, u64, Vec<u8>)> = memories
+        .iter()
+        .map(|(name, mem)| (name.clone(), mem.size(&store.as_context()), mem.data(&store.as_context()).to_vec()))
+        .chain(shared.iter().map(|(name, mem)| (name.clone(), mem.size(), shared_bytes(mem))))
+        .collect();
+    for (name, pages, data) in &views {
         if cancelled(cancel) {
             return Ok(DumpResult::Cancelled);
         }
         append_str(&mut out, name);
-        let pages = mem.size(&store.as_context());
-        let data = mem.data(&store.as_context()).to_vec();
+        let pages = *pages;
         out.extend_from_slice(&pages.to_le_bytes());
         out.extend_from_slice(&(data.len() as u64).to_le_bytes());
         let mut offset = 0usize;
@@ -640,6 +659,30 @@ pub fn dump<T: 'static>(
     }
 
     Ok(DumpResult::Bytes(out))
+}
+
+/// Copy a shared memory's bytes. The caller holds every instance on it idle.
+fn shared_bytes(mem: &wasmtime::SharedMemory) -> Vec<u8> {
+    let cells = mem.data();
+    let mut out = vec![0u8; cells.len()];
+    // SAFETY: every store on this memory is parked (idle dump), so nothing
+    // writes while we copy.
+    unsafe {
+        std::ptr::copy_nonoverlapping(cells.as_ptr() as *const u8, out.as_mut_ptr(), cells.len());
+    }
+    out
+}
+
+fn write_shared(mem: &wasmtime::SharedMemory, bytes: &[u8]) -> Result<()> {
+    let cells = mem.data();
+    if bytes.len() > cells.len() {
+        bail!("snapshot is {} bytes but the shared memory has {}", bytes.len(), cells.len());
+    }
+    // SAFETY: restore runs before any instance on this memory executes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), cells.as_ptr() as *mut u8, bytes.len());
+    }
+    Ok(())
 }
 
 /// Write a dumped image. Returns `false` if cancelled (tmp removed, `path` untouched).
@@ -716,6 +759,15 @@ pub fn restore<T>(store: &mut Store<T>, instance: &Instance, path: &Path) -> Res
         let mut bytes = vec![0u8; byte_len];
         f.read_exact(&mut bytes)?;
 
+        if let Some(mem) = instance.get_shared_memory(&mut *store, &name) {
+            let cur = mem.size();
+            if pages > cur {
+                mem.grow(pages - cur)
+                    .wt().with_context(|| format!("grow shared memory `{name}` to {pages} pages"))?;
+            }
+            write_shared(&mem, &bytes)?;
+            continue;
+        }
         let mem = instance
             .get_memory(&mut *store, &name)
             .with_context(|| format!("snapshot memory `{name}` missing on instance"))?;

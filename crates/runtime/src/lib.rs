@@ -139,6 +139,10 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     config.consume_fuel(false);
     config.epoch_interruption(true);
     config.memory_init_cow(true);
+    // One shared linear memory per app: the guest and its engines (each on
+    // its own thread) import it, so a database call never blocks the guest.
+    config.wasm_threads(true);
+    config.shared_memory(true);
     config.max_wasm_stack(8 * 1024 * 1024);
     config.async_stack_size(16 * 1024 * 1024);
     config.memory_reservation(WASM32_MAX_LINEAR_MEMORY);

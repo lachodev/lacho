@@ -1503,25 +1503,36 @@ pub fn add_own_wasi_to_linker<T: 'static>(linker: &mut Linker<T>) -> Result<()> 
             PG_ARGS.iter().map(|a| format!("{a}\0").into_bytes()).collect()
         }
     }
-    fn memory<T>(c: &mut wasmtime::Caller<'_, T>) -> wasmtime::Result<Memory> {
-        c.get_export("memory")
-            .and_then(|e| e.into_memory())
-            .ok_or_else(|| wasmtime::Error::msg("lacho_pg: no memory export"))
+    /// Write into the module's memory, own or the app's shared one.
+    fn put<T>(c: &mut wasmtime::Caller<'_, T>, at: usize, bytes: &[u8]) -> wasmtime::Result<()> {
+        match c.get_export("memory") {
+            Some(wasmtime::Extern::Memory(m)) => Ok(m.write(&mut *c, at, bytes)?),
+            Some(wasmtime::Extern::SharedMemory(m)) => {
+                let cells = m.data();
+                if at.checked_add(bytes.len()).is_none_or(|end| end > cells.len()) {
+                    return Err(wasmtime::Error::msg("lacho_pg: write past memory"));
+                }
+                // SAFETY: the calling thread asked for this write into its own buffer.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), (cells.as_ptr() as *mut u8).add(at), bytes.len());
+                }
+                Ok(())
+            }
+            _ => Err(wasmtime::Error::msg("lacho_pg: no memory export")),
+        }
     }
     fn sizes<T>(mut c: wasmtime::Caller<'_, T>, env: bool, count: i32, size: i32) -> wasmtime::Result<i32> {
         let list = strings(env);
         let total: usize = list.iter().map(Vec::len).sum();
-        let mem = memory(&mut c)?;
-        mem.write(&mut c, count as u32 as usize, &(list.len() as u32).to_le_bytes())?;
-        mem.write(&mut c, size as u32 as usize, &(total as u32).to_le_bytes())?;
+        put(&mut c, count as u32 as usize, &(list.len() as u32).to_le_bytes())?;
+        put(&mut c, size as u32 as usize, &(total as u32).to_le_bytes())?;
         Ok(0)
     }
     fn get<T>(mut c: wasmtime::Caller<'_, T>, env: bool, ptrs: i32, buf: i32) -> wasmtime::Result<i32> {
-        let mem = memory(&mut c)?;
         let mut at = buf as u32;
         for (i, s) in strings(env).iter().enumerate() {
-            mem.write(&mut c, ptrs as u32 as usize + i * 4, &at.to_le_bytes())?;
-            mem.write(&mut c, at as usize, s)?;
+            put(&mut c, ptrs as u32 as usize + i * 4, &at.to_le_bytes())?;
+            put(&mut c, at as usize, s)?;
             at += s.len() as u32;
         }
         Ok(0)

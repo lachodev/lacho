@@ -496,6 +496,269 @@ pub fn merge_postgres(guest: &[u8], postgres: &[u8]) -> Result<Vec<u8>> {
     merge_into_with(guest, &own, "postgres_wire", "lacho_postgres_wire", Some(PG_EXPORT_PREFIX))
 }
 
+/// Pages of every app's shared memory (4 GiB, the wasm32 limit). Shared
+/// memories need a maximum; the address space is reserved, not committed.
+pub const SHARED_MAX_PAGES: u64 = 65536;
+
+/// Turn the module's memory (defined, or imported non-shared) into a shared
+/// `env.memory` import of at least `min_pages`. The guest and every engine of
+/// an app import the same `SharedMemory`, each running on its own thread.
+pub fn share_memory(wasm: &[u8]) -> Result<Vec<u8>> {
+    let shared = wasm_encoder::EntityType::Memory(MemoryType {
+        minimum: 0,
+        maximum: Some(SHARED_MAX_PAGES),
+        memory64: false,
+        shared: true,
+        page_size_log2: None,
+    });
+    let mut min = 0u64;
+    let mut defined = false;
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload? {
+            Payload::MemorySection(section) => {
+                for m in section {
+                    let m = m?;
+                    if defined {
+                        bail!("module has more than one memory");
+                    }
+                    defined = true;
+                    min = m.initial;
+                }
+            }
+            Payload::ImportSection(section) => {
+                for group in section {
+                    for item in group?.into_iter() {
+                        let (_, import) = item?;
+                        if let TypeRef::Memory(m) = import.ty {
+                            min = m.initial;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let with_min = |ty: &wasm_encoder::EntityType| match ty {
+        wasm_encoder::EntityType::Memory(m) => wasm_encoder::EntityType::Memory(MemoryType { minimum: min, ..*m }),
+        other => *other,
+    };
+    let mut out = Module::new();
+    let mut saw_imports = false;
+    let mut pending_import = defined;
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload?;
+        match &payload {
+            Payload::ImportSection(section) => {
+                saw_imports = true;
+                let mut imports = ImportSection::new();
+                if pending_import {
+                    imports.import("env", "memory", with_min(&shared));
+                    pending_import = false;
+                }
+                for group in section.clone() {
+                    for item in group?.into_iter() {
+                        let (_, import) = item?;
+                        if matches!(import.ty, TypeRef::Memory(_)) {
+                            imports.import(import.module, import.name, with_min(&shared));
+                            continue;
+                        }
+                        let ty = wasm_encoder::reencode::RoundtripReencoder
+                            .entity_type(import.ty)
+                            .map_err(|e| anyhow!("{e:?}"))?;
+                        imports.import(import.module, import.name, ty);
+                    }
+                }
+                out.section(&imports);
+                continue;
+            }
+            Payload::MemorySection(_) => continue,
+            Payload::FunctionSection(_) | Payload::TableSection(_) | Payload::GlobalSection(_)
+                if pending_import && !saw_imports =>
+            {
+                // No import section: the memory import gets one of its own.
+                let mut imports = ImportSection::new();
+                imports.import("env", "memory", with_min(&shared));
+                out.section(&imports);
+                pending_import = false;
+            }
+            _ => {}
+        }
+        let Some((id, range)) = payload.as_section() else {
+            continue;
+        };
+        out.section(&wasm_encoder::RawSection {
+            id,
+            data: &wasm[range.start as usize..range.end as usize],
+        });
+    }
+    Ok(out.finish())
+}
+
+/// One module, many threads. Every thread of an app is this module
+/// instantiated on the app's shared memory; only thread 0 calls
+/// `__lacho_init_memory` (writes the data segments once) and `__lacho_start`
+/// (the start code, once). Instantiating it again for another thread runs
+/// nothing and writes nothing: that thread only gets its own stack and
+/// globals over the same memory and code.
+pub fn thread_ready(wasm: &[u8]) -> Result<Vec<u8>> {
+    let wasm = share_memory(wasm)?;
+    let mut type_count = 0u32;
+    let mut func_imports = 0u32;
+    let mut defined_funcs = 0u32;
+    let mut start: Option<u32> = None;
+    let mut segments: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut passive: Vec<Vec<u8>> = Vec::new();
+    for payload in Parser::new(0).parse_all(&wasm) {
+        match payload? {
+            Payload::TypeSection(section) => type_count = section.count(),
+            Payload::ImportSection(section) => {
+                for group in section {
+                    for item in group?.into_iter() {
+                        let (_, import) = item?;
+                        if matches!(import.ty, TypeRef::Func(_) | TypeRef::FuncExact(_)) {
+                            func_imports += 1;
+                        }
+                    }
+                }
+            }
+            Payload::FunctionSection(section) => defined_funcs = section.count(),
+            Payload::StartSection { func, .. } => start = Some(func),
+            Payload::DataSection(section) => {
+                for data in section {
+                    let data = data?;
+                    match data.kind {
+                        wasmparser::DataKind::Active { memory_index: 0, offset_expr } => {
+                            segments.push((const_i32(&offset_expr)?, data.data.to_vec()));
+                        }
+                        wasmparser::DataKind::Passive => passive.push(data.data.to_vec()),
+                        _ => bail!("data for another memory"),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Existing passive segments keep their indices; the formerly active ones follow.
+    let first_active = passive.len() as u32;
+    let init_ty = type_count;
+    let init_index = func_imports + defined_funcs;
+    let mut init = Function::new([]);
+    for (i, (offset, bytes)) in segments.iter().enumerate() {
+        let seg = first_active + i as u32;
+        init.instruction(&Instruction::I32Const(*offset as i32));
+        init.instruction(&Instruction::I32Const(0));
+        init.instruction(&Instruction::I32Const(bytes.len() as i32));
+        init.instruction(&Instruction::MemoryInit { mem: 0, data_index: seg });
+        init.instruction(&Instruction::DataDrop(seg));
+    }
+    init.instruction(&Instruction::End);
+
+    let mut out = Module::new();
+    let mut data_count_written = false;
+    for payload in Parser::new(0).parse_all(&wasm) {
+        let payload = payload?;
+        match payload {
+            Payload::TypeSection(section) => {
+                let mut types = TypeSection::new();
+                wasm_encoder::reencode::RoundtripReencoder
+                    .parse_type_section(&mut types, section)
+                    .map_err(|e| anyhow!("{e:?}"))?;
+                types.ty().function([], []);
+                out.section(&types);
+                continue;
+            }
+            Payload::FunctionSection(section) => {
+                let mut funcs = FunctionSection::new();
+                for ty in section {
+                    funcs.function(ty?);
+                }
+                funcs.function(init_ty);
+                out.section(&funcs);
+                continue;
+            }
+            Payload::ExportSection(section) => {
+                let mut exports = ExportSection::new();
+                for export in section {
+                    let export = export?;
+                    let kind = match export.kind {
+                        wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact => wasm_encoder::ExportKind::Func,
+                        wasmparser::ExternalKind::Table => wasm_encoder::ExportKind::Table,
+                        wasmparser::ExternalKind::Memory => wasm_encoder::ExportKind::Memory,
+                        wasmparser::ExternalKind::Global => wasm_encoder::ExportKind::Global,
+                        wasmparser::ExternalKind::Tag => wasm_encoder::ExportKind::Tag,
+                    };
+                    exports.export(export.name, kind, export.index);
+                }
+                exports.export("__lacho_init_memory", wasm_encoder::ExportKind::Func, init_index);
+                if let Some(start) = start {
+                    exports.export("__lacho_start", wasm_encoder::ExportKind::Func, start);
+                }
+                out.section(&exports);
+                continue;
+            }
+            Payload::StartSection { .. } => continue,
+            Payload::DataCountSection { .. } => {
+                out.section(&DataCountSection { count: first_active + segments.len() as u32 });
+                data_count_written = true;
+                continue;
+            }
+            Payload::CodeSectionStart { .. } => {
+                if !data_count_written {
+                    out.section(&DataCountSection { count: first_active + segments.len() as u32 });
+                    data_count_written = true;
+                }
+                // Rewritten below from the entries.
+                let mut code = CodeSection::new();
+                for p in Parser::new(0).parse_all(&wasm) {
+                    if let Payload::CodeSectionEntry(body) = p? {
+                        code.raw(&wasm[body.range().start as usize..body.range().end as usize]);
+                    }
+                }
+                code.function(&init);
+                out.section(&code);
+                continue;
+            }
+            Payload::CodeSectionEntry(_) => continue,
+            Payload::DataSection(_) => {
+                let mut data = DataSection::new();
+                for bytes in &passive {
+                    data.passive(bytes.iter().copied());
+                }
+                for (_, bytes) in &segments {
+                    data.passive(bytes.iter().copied());
+                }
+                out.section(&data);
+                continue;
+            }
+            _ => {}
+        }
+        let Some((id, range)) = payload.as_section() else {
+            continue;
+        };
+        out.section(&wasm_encoder::RawSection {
+            id,
+            data: &wasm[range.start as usize..range.end as usize],
+        });
+    }
+    Ok(out.finish())
+}
+
+/// Minimum pages a shared-memory module imports.
+pub fn import_min_pages(wasm: &[u8]) -> Option<u64> {
+    for payload in Parser::new(0).parse_all(wasm).flatten() {
+        if let Payload::ImportSection(section) = payload {
+            for group in section.into_iter().flatten() {
+                for (_, import) in group.into_iter().flatten() {
+                    if let TypeRef::Memory(m) = import.ty {
+                        return Some(m.initial);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Wasm implementation limit on data segments per module (wasmparser/engines).
 const MAX_DATA_SEGMENTS: u32 = 100_000;
 
@@ -1544,6 +1807,199 @@ mod tests {
         let merged = merge_valkey(&guest, &valkey).unwrap();
         let names = function_names(&merged).unwrap();
         assert!(names.iter().any(|(_, n)| n == "runtime.lachoResume"), "guest name lost");
+    }
+
+    /// One wasm, many threads: the app and Postgres are one merged module on
+    /// one shared memory. Thread A runs the app; thread B runs Postgres from
+    /// the same module. A long query on B does not stop A.
+    #[test]
+    fn one_module_runs_app_and_postgres_on_two_threads() {
+        use std::collections::HashMap;
+        use std::sync::{mpsc, Arc, Mutex};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+        let Ok(pg) = std::fs::read(root.join(POSTGRES_OWN_WASM)) else {
+            eprintln!("skip: {POSTGRES_OWN_WASM}");
+            return;
+        };
+        let prefix = root.join(POSTGRES_OWN_PREFIX);
+        // The app: calls postgres_wire (a host call that goes to thread B),
+        // and a `fast` route that never touches the database.
+        let guest = wat::parse_str(
+            r#"
+            (module
+              (import "lacho_host" "postgres_wire"
+                (func $pg (param i32 i32 i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 2)
+              (global $hits (mut i32) (i32.const 0))
+              (func (export "pg") (param $id i32) (param $in i32) (param $len i32) (param $out i32) (param $cap i32) (param $n i32) (result i32)
+                (call $pg (local.get $id) (local.get $in) (local.get $len) (local.get $out) (local.get $cap) (local.get $n)))
+              (func (export "fast") (result i32)
+                (global.set $hits (i32.add (global.get $hits) (i32.const 1)))
+                (global.get $hits)))
+            "#,
+        )
+        .unwrap();
+        let own = rename_imports(&pg, "wasi_snapshot_preview1", PG_OWN_WASI, PG_WASI_MODULE).unwrap();
+        // Keep the guest's postgres_wire import: the call crosses threads.
+        let merged = merge_into_with(&guest, &own, "__no_such_import__", "lacho_postgres_wire", Some(PG_EXPORT_PREFIX))
+            .expect("merge");
+        let threaded = thread_ready(&merged).expect("thread_ready");
+        let engine = crate::build_engine(4).unwrap();
+        let module = WtModule::from_binary(&engine, &threaded).expect("validate threaded module");
+        let min = import_min_pages(&threaded).unwrap();
+        let memory = wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(min as u32, SHARED_MAX_PAGES as u32)).unwrap();
+        let dir = std::env::temp_dir().join(format!("lacho-threads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::addons::pglite::prepare_data_dir(&dir, prefix.is_dir().then_some(prefix.as_path())).unwrap();
+
+        // Wire calls: thread A submits, thread B runs them, A polls.
+        #[derive(Clone, Copy)]
+        enum Job { Running, Done(i32) }
+        type Jobs = Arc<Mutex<HashMap<i32, Job>>>;
+        let jobs: Jobs = Arc::default();
+        let (tx, rx) = mpsc::channel::<[i32; 6]>();
+
+        let linker_for = |postgres_wire: Option<(Jobs, mpsc::Sender<[i32; 6]>)>| {
+            let mut linker = Linker::<State>::new(&engine);
+            p1::add_to_linker_sync(&mut linker, |s| &mut s.wasi).unwrap();
+            crate::addons::pglite::add_own_wasi_to_linker(&mut linker).unwrap();
+            match postgres_wire {
+                Some((jobs, tx)) => {
+                    linker
+                        .func_wrap("lacho_host", "postgres_wire", move |id: i32, a: i32, b: i32, c: i32, d: i32, e: i32| -> i32 {
+                            let mut jobs = jobs.lock().unwrap();
+                            match jobs.get(&id).copied() {
+                                Some(Job::Done(rc)) => {
+                                    jobs.remove(&id);
+                                    rc
+                                }
+                                Some(Job::Running) => 3,
+                                None => {
+                                    jobs.insert(id, Job::Running);
+                                    tx.send([id, a, b, c, d, e]).unwrap();
+                                    3
+                                }
+                            }
+                        })
+                        .unwrap();
+                }
+                None => {
+                    linker
+                        .func_wrap("lacho_host", "postgres_wire", |_: i32, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { -1 })
+                        .unwrap();
+                }
+            }
+            linker
+        };
+
+        // Thread A: the app. Writes the data segments and runs start code once.
+        let mut store_a = Store::new(&engine, State { wasi: WasiCtxBuilder::new().build_p1() });
+        store_a.set_epoch_deadline(u64::MAX / 4);
+        let mut linker_a = linker_for(Some((jobs.clone(), tx)));
+        linker_a.define(&store_a, "env", "memory", memory.clone()).unwrap();
+        let a = linker_a.instantiate(&mut store_a, &module).expect("thread A");
+        a.get_typed_func::<(), ()>(&mut store_a, "__lacho_init_memory").unwrap().call(&mut store_a, ()).unwrap();
+        if let Ok(start) = a.get_typed_func::<(), ()>(&mut store_a, "__lacho_start") {
+            start.call(&mut store_a, ()).unwrap();
+        }
+
+        // Thread B: Postgres, from the same module, on the same memory.
+        let (engine_b, module_b, memory_b, dir_b, jobs_b) = (engine.clone(), module.clone(), memory.clone(), dir.clone(), jobs.clone());
+        let linker_b = linker_for(None);
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let worker = std::thread::spawn(move || {
+            let mut b_wasi = WasiCtxBuilder::new();
+            b_wasi.inherit_stderr();
+            crate::addons::pglite::apply_mounts(&mut b_wasi, &dir_b).unwrap();
+            let mut store_b = Store::new(&engine_b, State { wasi: b_wasi.build_p1() });
+            store_b.set_epoch_deadline(u64::MAX / 4);
+            let mut linker_b = linker_b;
+            linker_b.define(&store_b, "env", "memory", memory_b).unwrap();
+            let b = linker_b.instantiate(&mut store_b, &module_b).expect("thread B");
+            let opened = crate::addons::pglite::open_prefixed(&mut store_b, &b, &dir_b, false, PG_EXPORT_PREFIX)
+                .map_err(|e| format!("{e:#}"));
+            let failed = opened.is_err();
+            ready_tx.send(opened).unwrap();
+            if failed {
+                return;
+            }
+            let wire = b
+                .get_typed_func::<(i32, i32, i32, i32, i32, i32), i32>(&mut store_b, "pg:lacho_postgres_wire")
+                .unwrap();
+            for [id, i, l, o, c, n] in rx {
+                let rc = wire.call(&mut store_b, (id, i, l, o, c, n)).unwrap();
+                jobs_b.lock().unwrap().insert(id, Job::Done(rc));
+            }
+        });
+        ready_rx.recv().unwrap().expect("postgres boots on thread B");
+
+        let put = |at: usize, bytes: &[u8]| unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), (memory.data().as_ptr() as *mut u8).add(at), bytes.len());
+        };
+        let get = |at: usize, len: usize| -> Vec<u8> {
+            let mut v = vec![0u8; len];
+            unsafe { std::ptr::copy_nonoverlapping((memory.data().as_ptr() as *const u8).add(at), v.as_mut_ptr(), len) };
+            v
+        };
+        let pg_call = a.get_typed_func::<(i32, i32, i32, i32, i32, i32), i32>(&mut store_a, "pg").unwrap();
+        let fast = a.get_typed_func::<(), i32>(&mut store_a, "fast").unwrap();
+        let mut next_id = 0;
+        // Submit a wire message from A; returns its id (replies land at 0x20000).
+        let mut submit = |store: &mut Store<State>, msg: &[u8]| -> i32 {
+            next_id += 1;
+            put(0x10000, msg);
+            let rc = pg_call.call(&mut *store, (next_id, 0x10000, msg.len() as i32, 0x20000, 0x40000, 0x1f000)).unwrap();
+            assert_eq!(rc, 3, "the call goes to thread B");
+            next_id
+        };
+        let finish = |store: &mut Store<State>, id: i32, msg: &[u8]| -> Vec<u8> {
+            loop {
+                let rc = pg_call.call(&mut *store, (id, 0x10000, msg.len() as i32, 0x20000, 0x40000, 0x1f000)).unwrap();
+                if rc != 3 {
+                    assert_eq!(rc, 0);
+                    let n = u32::from_le_bytes(get(0x1f000, 4).try_into().unwrap()) as usize;
+                    return get(0x20000, n);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let query = |sql: &str| {
+            let mut q = vec![b'Q'];
+            q.extend_from_slice(&((sql.len() + 5) as u32).to_be_bytes());
+            q.extend_from_slice(sql.as_bytes());
+            q.push(0);
+            q
+        };
+        let sq = query("SELECT 41 + 1 AS answer");
+        let id = submit(&mut store_a, &sq);
+        let reply = finish(&mut store_a, id, &sq);
+        assert!(String::from_utf8_lossy(&reply).contains("42"), "{:?}", String::from_utf8_lossy(&reply));
+
+        // A slow query on thread B. Thread A keeps answering meanwhile.
+        let slow = query("SELECT count(*) FROM generate_series(1, 20000000)");
+        let started = std::time::Instant::now();
+        let id = submit(&mut store_a, &slow);
+        let mut served = 0;
+        let mut worst = std::time::Duration::ZERO;
+        while matches!(jobs.lock().unwrap().get(&id), Some(Job::Running)) {
+            let t = std::time::Instant::now();
+            served = fast.call(&mut store_a, ()).unwrap();
+            worst = worst.max(t.elapsed());
+        }
+        let slow_took = started.elapsed();
+        let reply = finish(&mut store_a, id, &slow);
+        assert!(String::from_utf8_lossy(&reply).contains("20000000"), "{:?}", String::from_utf8_lossy(&reply));
+        eprintln!("slow query {slow_took:?} on thread B; thread A answered {served} calls meanwhile, worst {worst:?}");
+        assert!(slow_took > std::time::Duration::from_millis(200), "query was not slow enough to prove anything ({slow_took:?})");
+        assert!(served > 1000, "thread A was blocked: only {served} calls during the query");
+        // Blocked would mean one gap as long as the query. Scheduling noise
+        // on a loaded machine is far below that.
+        assert!(worst < slow_took / 10, "a call on thread A waited {worst:?} during a {slow_took:?} query");
+        drop(pg_call);
+        drop(store_a);
+        drop(linker_a);
+        let _ = worker;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
