@@ -9,6 +9,9 @@ use serde_json::{json, Value as JsonValue};
 
 use crate::addons::AddonInstance;
 
+/// Sends one addon-protocol packet to SQLite (sibling or merged) and returns the reply.
+pub type SqliteCall<'a> = dyn FnMut(&[u8]) -> Result<Vec<u8>> + 'a;
+
 #[derive(Deserialize)]
 struct LibsqlArg {
     #[serde(rename = "type")]
@@ -150,7 +153,7 @@ fn row_to_libsql(row: &JsonValue) -> Vec<JsonValue> {
         .collect()
 }
 
-fn exec_on_addon(addon: &mut AddonInstance, sql: &str, params: &[JsonValue]) -> Result<JsonValue> {
+fn exec_on_addon(addon: &mut SqliteCall<'_>, sql: &str, params: &[JsonValue]) -> Result<JsonValue> {
     let req = encode_call(&Call {
         method: "exec".into(),
         args: WireValue::Map(vec![
@@ -162,8 +165,7 @@ fn exec_on_addon(addon: &mut AddonInstance, sql: &str, params: &[JsonValue]) -> 
         ]),
     })
     .context("encode sqlite exec")?;
-    let (reply, _fuel) = addon.call_packet(&req, u64::MAX);
-    let bytes = reply.context("sqlite addon call")?;
+    let bytes = addon(&req).context("sqlite addon call")?;
     match decode_reply(&bytes).context("decode sqlite reply")? {
         Reply::Err(message) => bail!("{message}"),
         Reply::Ok(value) => {
@@ -213,7 +215,7 @@ fn exec_on_addon(addon: &mut AddonInstance, sql: &str, params: &[JsonValue]) -> 
 }
 
 fn execute_stmt_libsql(
-    addon: &mut AddonInstance,
+    addon: &mut SqliteCall<'_>,
     sql: &str,
     args: &[LibsqlArg],
 ) -> std::result::Result<JsonValue, String> {
@@ -260,6 +262,11 @@ fn execute_stmt_libsql(
 
 /// Run a libsql HTTP pipeline body against a live sqlite addon instance.
 pub fn handle_libsql(addon: &mut AddonInstance, body: &[u8]) -> Result<Vec<u8>> {
+    handle_libsql_with(&mut |req: &[u8]| addon.call_packet(req, u64::MAX).0, body)
+}
+
+/// [`handle_libsql`] over any SQLite door (the merged engine inside a guest).
+pub fn handle_libsql_with(addon: &mut SqliteCall<'_>, body: &[u8]) -> Result<Vec<u8>> {
     let json_str = std::str::from_utf8(body).context("sqlite body must be UTF-8")?;
     let payload: LibsqlPayload =
         serde_json::from_str(json_str).context("invalid libsql payload")?;

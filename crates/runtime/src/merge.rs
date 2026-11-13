@@ -26,6 +26,7 @@ struct Maps {
     memory: [Vec<u32>; 2],
     data: [Vec<u32>; 2],
     elem: [Vec<u32>; 2],
+    tag: [Vec<u32>; 2],
 }
 
 impl Maps {
@@ -42,6 +43,7 @@ impl Maps {
             Kind::Memory => &self.memory,
             Kind::Data => &self.data,
             Kind::Elem => &self.elem,
+            Kind::Tag => &self.tag,
         }
     }
 }
@@ -54,6 +56,7 @@ enum Kind {
     Memory,
     Data,
     Elem,
+    Tag,
 }
 
 impl Reencode for Maps {
@@ -80,6 +83,9 @@ impl Reencode for Maps {
     fn element_index(&mut self, index: u32) -> Result<u32, ReError<String>> {
         self.at(Kind::Elem, index)
     }
+    fn tag_index(&mut self, index: u32) -> Result<u32, ReError<String>> {
+        self.at(Kind::Tag, index)
+    }
 }
 
 impl Maps {
@@ -103,6 +109,8 @@ struct Scan {
     defined_mem: Option<wasmparser::MemoryType>,
     data_count: u32,
     elem_count: u32,
+    /// Exception tags (wasm sjlj's `__c_longjmp`). Defined only; imports bail.
+    defined_tags: u32,
     start: Option<u32>,
     /// Function index of `lacho_host.sqlite_exec`, if this module imports it.
     sqlite_exec: Option<u32>,
@@ -123,6 +131,7 @@ fn scan(wasm: &[u8], host_import: &str, export_name: &str) -> Result<Scan> {
         defined_mem: None,
         data_count: 0,
         elem_count: 0,
+        defined_tags: 0,
         start: None,
         sqlite_exec: None,
         query: None,
@@ -189,6 +198,7 @@ fn scan(wasm: &[u8], host_import: &str, export_name: &str) -> Result<Scan> {
             Payload::StartSection { func, .. } => out.start = Some(func),
             Payload::DataSection(data) => out.data_count = data.count(),
             Payload::ElementSection(elems) => out.elem_count = elems.count(),
+            Payload::TagSection(tags) => out.defined_tags = tags.count(),
             _ => {}
         }
     }
@@ -199,13 +209,25 @@ fn identity(n: u32, shift: u32) -> Vec<u32> {
     (0..n).map(|i| i + shift).collect()
 }
 
-/// One module. The addon's export satisfies `lacho_host.{host_import}`.
-pub fn merge_into(
+/// Like [`merge_into`]; `addon_prefix` also re-exports every addon function
+/// as `{prefix}{name}` so the host can drive the engine's own entry points.
+pub fn merge_into_with(
     guest: &[u8],
     addon: &[u8],
     host_import: &str,
     export_name: &str,
+    addon_prefix: Option<&str>,
 ) -> Result<Vec<u8>> {
+    // Go emits up to the 100k per-module data segment limit; adding an
+    // engine's segments would overflow it. Fold the guest's own first.
+    let addon_data = scan(addon, host_import, export_name)?.data_count;
+    let folded;
+    let guest = if scan(guest, host_import, export_name)?.data_count + addon_data > MAX_DATA_SEGMENTS {
+        folded = coalesce_data(guest, MAX_DATA_SEGMENTS - addon_data)?;
+        &folded[..]
+    } else {
+        guest
+    };
     let g = scan(guest, host_import, export_name)?;
     let s = scan(addon, host_import, export_name)?;
     let Some(guest_mem) = g.defined_mem else {
@@ -277,6 +299,8 @@ pub fn merge_into(
     let s_data = identity(s.data_count, g.data_count);
     let g_elem = identity(g.elem_count, 0);
     let s_elem = identity(s.elem_count, g.elem_count);
+    let g_tag = identity(g.defined_tags, 0);
+    let s_tag = identity(s.defined_tags, g.defined_tags);
 
     let mut maps = Maps {
         guest_side: true,
@@ -287,6 +311,7 @@ pub fn merge_into(
         memory: [g_memory, s_memory],
         data: [g_data, s_data],
         elem: [g_elem, s_elem],
+        tag: [g_tag, s_tag],
     };
 
     let mut types = TypeSection::new();
@@ -297,9 +322,19 @@ pub fn merge_into(
     let mut elements = ElementSection::new();
     let mut code = CodeSection::new();
     let mut data = DataSection::new();
+    let mut tags = wasm_encoder::TagSection::new();
 
-    encode_side(&mut maps, true, guest, &mut types, &mut tables, &mut globals, &mut elements, &mut code, &mut data, &mut exports, true)?;
-    encode_side(&mut maps, false, addon, &mut types, &mut tables, &mut globals, &mut elements, &mut code, &mut data, &mut exports, false)?;
+    encode_side(&mut maps, true, guest, &mut types, &mut tables, &mut globals, &mut elements, &mut code, &mut data, &mut exports, Some(""))?;
+    encode_side(&mut maps, false, addon, &mut types, &mut tables, &mut globals, &mut elements, &mut code, &mut data, &mut exports, addon_prefix)?;
+    for (side, wasm) in [(true, guest), (false, addon)] {
+        maps.guest_side = side;
+        for payload in Parser::new(0).parse_all(wasm) {
+            if let Payload::TagSection(section) = payload? {
+                maps.parse_tag_section(&mut tags, section)
+                    .map_err(|e| anyhow!("{e:?}"))?;
+            }
+        }
+    }
     // Keep the in-module entry so wake can skip a sibling addon instance.
     let query_new = maps.func[1]
         .get(query as usize)
@@ -356,6 +391,9 @@ pub fn merge_into(
         module.section(&tables);
     }
     module.section(&memories);
+    if g.defined_tags + s.defined_tags > 0 {
+        module.section(&tags);
+    }
     if g.defined_globals + s.defined_globals > 0 {
         module.section(&globals);
     }
@@ -378,539 +416,283 @@ pub fn merge_into(
 }
 
 pub fn merge_sqlite(guest: &[u8], sqlite: &[u8]) -> Result<Vec<u8>> {
-    merge_into(guest, sqlite, "sqlite_exec", "lacho_sqlite_query")
+    merge_into_with(guest, sqlite, "sqlite_exec", "lacho_sqlite_query", Some(SQLITE_EXPORT_PREFIX))
 }
 
 pub fn merge_valkey(guest: &[u8], valkey: &[u8]) -> Result<Vec<u8>> {
-    merge_into(guest, valkey, "valkey_wire", "lacho_valkey_wire")
+    merge_into_with(guest, valkey, "valkey_wire", "lacho_valkey_wire", Some(VALKEY_EXPORT_PREFIX))
+}
+
+/// Prefix of SQLite's own exports (`lacho_addon_open`, `lacho_addon_call`, ...).
+pub const SQLITE_EXPORT_PREFIX: &str = "sqlite:";
+/// Prefix of Valkey's own exports.
+pub const VALKEY_EXPORT_PREFIX: &str = "valkey:";
+
+/// Engine kinds linked into this guest module, from their prefixed exports.
+pub fn merged_kinds_of(exports: impl Iterator<Item = String>) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
+    for name in exports {
+        for (prefix, kind, marker) in [
+            (SQLITE_EXPORT_PREFIX, "sqlite", "lacho_addon_call"),
+            (VALKEY_EXPORT_PREFIX, "valkey", "lacho_addon_call"),
+            (PG_EXPORT_PREFIX, "postgres", "pgl_initdb"),
+        ] {
+            if name.strip_prefix(prefix) == Some(marker) && !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+    }
+    kinds
 }
 
 pub fn merge_postgres(guest: &[u8], postgres: &[u8]) -> Result<Vec<u8>> {
-    merge_into(guest, postgres, "postgres_wire", "lacho_postgres_wire")
+    let own = rename_imports(postgres, "wasi_snapshot_preview1", PG_OWN_WASI, PG_WASI_MODULE)?;
+    merge_into_with(guest, &own, "postgres_wire", "lacho_postgres_wire", Some(PG_EXPORT_PREFIX))
 }
 
-/// Bytes before Postgres data / CMA buffer in the stock pglite wasm.
-const PG_DATA_BASE: u64 = 2 * 1024 * 1024;
-const PG_BUFFER_SIZE: u64 = 2 * 1024 * 1024;
+/// Wasm implementation limit on data segments per module (wasmparser/engines).
+const MAX_DATA_SEGMENTS: u32 = 100_000;
 
-/// Default gap so Postgres sits above a guest + placed SQLite + Valkey.
-pub const POSTGRES_PLACE_DELTA: u64 = 8 * 1024 * 1024;
-
-/// Import memory, slide data/stack above `delta`, keep the 2MB CMA size, move
-/// the buffer to `1 + delta`. Appends `lacho_postgres_wire` (CMA, no host hop).
-pub fn place_postgres(wasm: &[u8], delta: u64) -> Result<Vec<u8>> {
-    let imported = import_defined_memory(wasm, "env")?;
-    let old_min = memory_min_pages(&imported)?.unwrap_or(78);
-    let hi = old_min * PAGE;
-    let slid = slide_placed(&imported, delta, PG_DATA_BASE, hi)?;
-    let fixed = patch_postgres_buffer(&slid, delta)?;
-    append_postgres_wire(&fixed, delta)
-}
-
-fn memory_min_pages(wasm: &[u8]) -> Result<Option<u64>> {
+/// Fold active data segments (memory 0, const offsets) into at most `max`.
+/// Linear memory starts zeroed, so joining neighbours and zero-filling the
+/// gaps between them loads the same bytes. Passive segments keep their
+/// indices meaningful (`memory.init`), so such modules are left alone.
+pub fn coalesce_data(wasm: &[u8], max: u32) -> Result<Vec<u8>> {
+    let mut segs: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut has_count = false;
     for payload in Parser::new(0).parse_all(wasm) {
         match payload? {
-            Payload::MemorySection(section) => {
-                for memory in section {
-                    return Ok(Some(memory?.initial));
+            Payload::DataSection(section) => {
+                for data in section {
+                    let data = data?;
+                    let wasmparser::DataKind::Active { memory_index: 0, offset_expr } = data.kind else {
+                        bail!("guest has passive or multi-memory data; cannot fold segments");
+                    };
+                    segs.push((const_i32(&offset_expr)?, data.data.to_vec()));
                 }
             }
-            Payload::ImportSection(imports) => {
-                for group in imports {
+            Payload::DataCountSection { .. } => has_count = true,
+            _ => {}
+        }
+    }
+    if segs.len() as u32 <= max {
+        return Ok(wasm.to_vec());
+    }
+    segs.sort_by_key(|(at, _)| *at);
+    // Grow the allowed zero gap until the run count fits.
+    let mut gap = 64u64;
+    let runs = loop {
+        let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (at, bytes) in &segs {
+            match runs.last_mut() {
+                Some((start, buf)) if *at <= *start + buf.len() as u64 + gap => {
+                    let end = (*at - *start) as usize;
+                    if end > buf.len() {
+                        buf.resize(end, 0);
+                    }
+                    let tail = end + bytes.len();
+                    if tail > buf.len() {
+                        buf.resize(tail, 0);
+                    }
+                    // Later segments win on overlap, as in instantiation order.
+                    buf[end..tail].copy_from_slice(bytes);
+                }
+                _ => runs.push((*at, bytes.clone())),
+            }
+        }
+        if runs.len() as u32 <= max {
+            break runs;
+        }
+        gap = gap.checked_mul(4).context("cannot fold data segments")?;
+    };
+    let mut data = DataSection::new();
+    for (at, bytes) in &runs {
+        data.active(0, &wasm_encoder::ConstExpr::i32_const(*at as i32), bytes.iter().copied());
+    }
+    let mut out = Module::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload?;
+        match &payload {
+            Payload::DataSection(_) => {
+                out.section(&data);
+                continue;
+            }
+            Payload::DataCountSection { .. } => {
+                out.section(&DataCountSection { count: runs.len() as u32 });
+                continue;
+            }
+            _ => {}
+        }
+        let Some((id, range)) = payload.as_section() else {
+            continue;
+        };
+        out.section(&wasm_encoder::RawSection {
+            id,
+            data: &wasm[range.start as usize..range.end as usize],
+        });
+    }
+    let _ = has_count;
+    Ok(out.finish())
+}
+
+/// Prefix of Postgres' own exports (`pgl_initdb`, `interactive_one`, ...) in a
+/// merged module.
+pub const PG_EXPORT_PREFIX: &str = "pg:";
+/// Import module that serves Postgres its own argv/env, apart from the guest's.
+pub const PG_WASI_MODULE: &str = "lacho_pg";
+const PG_OWN_WASI: &[&str] = &["args_get", "args_sizes_get", "environ_get", "environ_sizes_get"];
+
+/// True when this Postgres build can share the guest's memory as-is: it imports
+/// memory, keeps data above `PG_MIN_BASE`, and has the in-module wire export.
+pub fn postgres_is_placed(wasm: &[u8]) -> bool {
+    let Ok(s) = scan(wasm, "postgres_wire", "lacho_postgres_wire") else {
+        return false;
+    };
+    if s.defined_mem.is_some() || s.query.is_none() || !export_global(wasm, "__heap_end") {
+        return false;
+    }
+    matches!(data_base(wasm), Ok(Some(base)) if base >= PG_MIN_BASE)
+}
+
+fn export_global(wasm: &[u8], name: &str) -> bool {
+    for payload in Parser::new(0).parse_all(wasm).flatten() {
+        if let Payload::ExportSection(section) = payload {
+            for e in section.into_iter().flatten() {
+                if e.name == name && e.kind == wasmparser::ExternalKind::Global {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// One-wasm memory layout. The guest owns `[0, ENGINE_BAND)` (its data, stack
+/// and initial libc heap); each engine is linked at its slot base with its
+/// libc heap ending at the slot end; the guest's grown heap starts after the
+/// last engine. Built by `addons/build-placed.sh` and
+/// `addons/postgres/build-pglite.sh`.
+pub const ENGINE_BAND: u64 = 64 * MIB;
+pub const SQLITE_SLOT: (u64, u64) = (64 * MIB, 72 * MIB);
+pub const VALKEY_SLOT: (u64, u64) = (72 * MIB, 80 * MIB);
+pub const POSTGRES_SLOT: (u64, u64) = (80 * MIB, 4096 * MIB);
+
+/// Lowest address Postgres data may start at.
+pub const PG_MIN_BASE: u64 = POSTGRES_SLOT.0;
+
+/// Engine data and libc heap sit inside `slot`.
+pub fn engine_in_slot(wasm: &[u8], slot: (u64, u64)) -> bool {
+    matches!(data_base(wasm), Ok(Some(base)) if base >= slot.0)
+        && export_global(wasm, "__heap_end")
+        && matches!(placed_end(wasm), Ok(end) if end <= slot.1)
+}
+
+/// The guest's data, stack and initial memory stay below the engine band.
+pub fn guest_below_band(guest: &[u8]) -> Result<bool> {
+    let mut initial = 0u64;
+    for payload in Parser::new(0).parse_all(guest) {
+        if let Payload::MemorySection(section) = payload? {
+            for m in section {
+                initial = initial.max(m?.initial * PAGE);
+            }
+        }
+    }
+    Ok(initial <= ENGINE_BAND && guest_static_end(guest)? <= ENGINE_BAND)
+}
+
+fn data_base(wasm: &[u8]) -> Result<Option<u64>> {
+    let mut lo: Option<u64> = None;
+    for payload in Parser::new(0).parse_all(wasm) {
+        let Payload::DataSection(section) = payload? else {
+            continue;
+        };
+        for data in section {
+            let data = data?;
+            if let wasmparser::DataKind::Active { offset_expr, .. } = data.kind {
+                let base = const_i32(&offset_expr)?;
+                lo = Some(lo.map_or(base, |l| l.min(base)));
+            }
+        }
+    }
+    Ok(lo)
+}
+
+/// First byte past the engine's static region (its `__heap_end` export when
+/// present, else the end of its initial memory). The guest heap must start here.
+pub fn placed_end(wasm: &[u8]) -> Result<u64> {
+    let mut heap_end_global = None;
+    let mut globals: Vec<u64> = Vec::new();
+    let mut mem_min = 0u64;
+    for payload in Parser::new(0).parse_all(wasm) {
+        match payload? {
+            Payload::ImportSection(section) => {
+                for group in section {
                     for item in group?.into_iter() {
                         let (_, import) = item?;
-                        if let TypeRef::Memory(memory) = import.ty {
-                            return Ok(Some(memory.initial));
+                        if let TypeRef::Memory(m) = import.ty {
+                            mem_min = m.initial;
                         }
                     }
                 }
             }
+            Payload::GlobalSection(section) => {
+                for g in section {
+                    let g = g?;
+                    globals.push(const_i32(&g.init_expr).unwrap_or(0));
+                }
+            }
+            Payload::ExportSection(section) => {
+                for e in section {
+                    let e = e?;
+                    if e.name == "__heap_end" && e.kind == wasmparser::ExternalKind::Global {
+                        heap_end_global = Some(e.index);
+                    }
+                }
+            }
             _ => {}
         }
     }
-    Ok(None)
+    if let Some(i) = heap_end_global {
+        if let Some(v) = globals.get(i as usize) {
+            return Ok(v.div_ceil(PAGE) * PAGE);
+        }
+    }
+    Ok(mem_min * PAGE)
 }
 
-/// Turn a defined memory into `module.memory` import. Indices stay put.
-pub fn import_defined_memory(wasm: &[u8], module: &str) -> Result<Vec<u8>> {
-    let mut defined: Option<wasmparser::MemoryType> = None;
-    for payload in Parser::new(0).parse_all(wasm) {
-        let Payload::MemorySection(memories) = payload? else {
-            continue;
-        };
-        for memory in memories {
-            if defined.is_some() {
-                bail!("more than one memory");
-            }
-            defined = Some(memory?);
-        }
-    }
-    let Some(defined) = defined else {
-        return Ok(wasm.to_vec());
-    };
-
-    let mut imports = ImportSection::new();
-    let mut saw_import = false;
-    for payload in Parser::new(0).parse_all(wasm) {
-        let Payload::ImportSection(section) = payload? else {
-            continue;
-        };
-        saw_import = true;
-        for group in section {
-            for item in group?.into_iter() {
-                let (_, import) = item?;
-                let ty = match import.ty {
-                    TypeRef::Func(idx) | TypeRef::FuncExact(idx) => {
-                        wasm_encoder::EntityType::Function(idx)
-                    }
-                    TypeRef::Memory(memory) => wasm_encoder::EntityType::Memory(MemoryType {
-                        minimum: memory.initial,
-                        maximum: memory.maximum,
-                        memory64: memory.memory64,
-                        shared: memory.shared,
-                        page_size_log2: memory.page_size_log2,
-                    }),
-                    TypeRef::Global(g) => wasm_encoder::EntityType::Global(
-                        wasm_encoder::reencode::utils::global_type(
-                            &mut Identity,
-                            g,
-                        )
-                        .map_err(|e| anyhow!("{e}"))?,
-                    ),
-                    TypeRef::Table(t) => wasm_encoder::EntityType::Table(
-                        wasm_encoder::reencode::utils::table_type(&mut Identity, t)
-                            .map_err(|e| anyhow!("{e}"))?,
-                    ),
-                    TypeRef::Tag(_) => bail!("tag imports"),
-                };
-                imports.import(import.module, import.name, ty);
-            }
-        }
-    }
-    if !saw_import {
-        bail!("module has no import section");
-    }
-    imports.import(
-        module,
-        "memory",
-        wasm_encoder::EntityType::Memory(MemoryType {
-            minimum: defined.initial,
-            maximum: defined.maximum,
-            memory64: defined.memory64,
-            shared: defined.shared,
-            page_size_log2: defined.page_size_log2,
-        }),
-    );
-
+/// Move function imports `module.{names}` to `to_module.{names}`.
+pub fn rename_imports(wasm: &[u8], module: &str, names: &[&str], to_module: &str) -> Result<Vec<u8>> {
     let mut out = Module::new();
     for payload in Parser::new(0).parse_all(wasm) {
         let payload = payload?;
-        let Some((id, range)) = payload.as_section() else {
-            continue;
-        };
-        if id == 5 {
-            continue;
-        }
-        if id == 2 {
+        if let Payload::ImportSection(section) = &payload {
+            let mut imports = ImportSection::new();
+            for group in section.clone() {
+                for item in group?.into_iter() {
+                    let (_, import) = item?;
+                    let ty = wasm_encoder::reencode::RoundtripReencoder
+                        .entity_type(import.ty)
+                        .map_err(|e| anyhow!("{e:?}"))?;
+                    let m = if import.module == module && names.contains(&import.name) {
+                        to_module
+                    } else {
+                        import.module
+                    };
+                    imports.import(m, import.name, ty);
+                }
+            }
             out.section(&imports);
             continue;
         }
-        let range = range.start as usize..range.end as usize;
-        out.section(&wasm_encoder::RawSection {
-            id,
-            data: &wasm[range],
-        });
-    }
-    Ok(out.finish())
-}
-
-struct Identity;
-impl Reencode for Identity {
-    type Error = String;
-}
-
-/// After a slide of `[PG_DATA_BASE, hi)`, restore CMA size and move base to `1+delta`.
-fn patch_postgres_buffer(wasm: &[u8], delta: u64) -> Result<Vec<u8>> {
-    let size_idx = export_func(wasm, "get_buffer_size")?
-        .ok_or_else(|| anyhow!("get_buffer_size"))?;
-    let addr_idx = export_func(wasm, "get_buffer_addr")?
-        .ok_or_else(|| anyhow!("get_buffer_addr"))?;
-    let import_funcs = count_func_imports(wasm)?;
-    let mut bodies = function_bodies(wasm)?;
-    let size_local = (size_idx - import_funcs) as usize;
-    let addr_local = (addr_idx - import_funcs) as usize;
-    // Stock bodies use a frame + call; replace with straight-line CMA math so the
-    // base can grow past a 1-byte LEB immediate.
-    bodies[size_local] = encode_buffer_size_body();
-    bodies[addr_local] = encode_buffer_addr_body(size_idx, delta)?;
-    replace_code_section(wasm, &bodies)
-}
-
-fn encode_buffer_size_body() -> Vec<u8> {
-    let mut body = vec![0]; // no locals
-    body.push(0x41);
-    body.extend(sleb128(PG_BUFFER_SIZE as i32));
-    body.push(0x0b);
-    body
-}
-
-fn encode_buffer_addr_body(size_idx: u32, delta: u64) -> Result<Vec<u8>> {
-    // (channel: i32) -> i32 = channel * size(channel) + (1 + delta)
-    let mut body = vec![0];
-    body.extend_from_slice(&[0x20, 0x00]); // local.get 0
-    body.extend_from_slice(&[0x20, 0x00]); // local.get 0
-    body.push(0x10); // call get_buffer_size
-    write_uleb(&mut body, size_idx);
-    body.push(0x6c); // i32.mul
-    body.push(0x41);
-    body.extend(sleb128((1 + delta) as i32));
-    body.push(0x6a); // i32.add
-    body.push(0x0b);
-    Ok(body)
-}
-
-fn export_func(wasm: &[u8], name: &str) -> Result<Option<u32>> {
-    for payload in Parser::new(0).parse_all(wasm) {
-        let Payload::ExportSection(exports) = payload? else {
-            continue;
-        };
-        for export in exports {
-            let export = export?;
-            if export.name == name && matches!(export.kind, wasmparser::ExternalKind::Func) {
-                return Ok(Some(export.index));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn count_func_imports(wasm: &[u8]) -> Result<u32> {
-    let mut n = 0u32;
-    for payload in Parser::new(0).parse_all(wasm) {
-        let Payload::ImportSection(imports) = payload? else {
-            continue;
-        };
-        for group in imports {
-            for item in group?.into_iter() {
-                let (_, import) = item?;
-                if matches!(import.ty, TypeRef::Func(_) | TypeRef::FuncExact(_)) {
-                    n += 1;
-                }
-            }
-        }
-    }
-    Ok(n)
-}
-
-fn function_bodies(wasm: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    for payload in Parser::new(0).parse_all(wasm) {
-        let Payload::CodeSectionEntry(body) = payload? else {
-            continue;
-        };
-        out.push(body.as_bytes().to_vec());
-    }
-    Ok(out)
-}
-
-fn rewrite_i32_const(body: &mut [u8], from: i32, to: i32) -> Result<()> {
-    let from_b = sleb128(from);
-    let to_b = sleb128(to);
-    if from_b.len() != to_b.len() {
-        bail!("const width {from} -> {to}");
-    }
-    let mut i = 0;
-    let mut hits = 0;
-    while i + 1 + from_b.len() <= body.len() {
-        if body[i] == 0x41 && body[i + 1..i + 1 + from_b.len()] == *from_b {
-            body[i + 1..i + 1 + to_b.len()].copy_from_slice(&to_b);
-            hits += 1;
-            i += 1 + to_b.len();
-            continue;
-        }
-        i += 1;
-    }
-    if hits == 0 {
-        bail!("i32.const {from} not found");
-    }
-    Ok(())
-}
-
-fn sleb128(mut value: i32) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let mut byte = (value as u8) & 0x7f;
-        value >>= 7;
-        let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
-        if !done {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if done {
-            break;
-        }
-    }
-    out
-}
-
-fn replace_code_section(wasm: &[u8], bodies: &[Vec<u8>]) -> Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    write_uleb(&mut raw, bodies.len() as u32);
-    for body in bodies {
-        write_uleb(&mut raw, body.len() as u32);
-        raw.extend_from_slice(body);
-    }
-    let mut out = Module::new();
-    for payload in Parser::new(0).parse_all(wasm) {
-        let payload = payload?;
         let Some((id, range)) = payload.as_section() else {
             continue;
         };
-        let range = range.start as usize..range.end as usize;
-        if id == 10 {
-            out.section(&wasm_encoder::RawSection { id: 10, data: &raw });
-            continue;
-        }
         out.section(&wasm_encoder::RawSection {
             id,
-            data: &wasm[range],
+            data: &wasm[range.start as usize..range.end as usize],
         });
-    }
-    Ok(out.finish())
-}
-
-fn write_uleb(out: &mut Vec<u8>, mut n: u32) {
-    loop {
-        let mut b = (n & 0x7f) as u8;
-        n >>= 7;
-        if n != 0 {
-            b |= 0x80;
-        }
-        out.push(b);
-        if n == 0 {
-            break;
-        }
-    }
-}
-
-fn encode_valty(ty: wasmparser::ValType) -> Result<wasm_encoder::ValType> {
-    Ok(match ty {
-        wasmparser::ValType::I32 => wasm_encoder::ValType::I32,
-        wasmparser::ValType::I64 => wasm_encoder::ValType::I64,
-        wasmparser::ValType::F32 => wasm_encoder::ValType::F32,
-        wasmparser::ValType::F64 => wasm_encoder::ValType::F64,
-        wasmparser::ValType::V128 => wasm_encoder::ValType::V128,
-        wasmparser::ValType::Ref(r) => wasm_encoder::ValType::Ref(
-            wasm_encoder::reencode::utils::ref_type(&mut Identity, r).map_err(|e| anyhow!("{e}"))?,
-        ),
-    })
-}
-
-/// CMA wire export: copy request to `1+delta`, pump interactive_*, copy reply out.
-fn append_postgres_wire(wasm: &[u8], delta: u64) -> Result<Vec<u8>> {
-    let use_wire = export_func(wasm, "use_wire")?.ok_or_else(|| anyhow!("use_wire"))?;
-    let write = export_func(wasm, "interactive_write")?
-        .ok_or_else(|| anyhow!("interactive_write"))?;
-    let one = export_func(wasm, "interactive_one")?.ok_or_else(|| anyhow!("interactive_one"))?;
-    let read = export_func(wasm, "interactive_read")?
-        .ok_or_else(|| anyhow!("interactive_read"))?;
-    let import_funcs = count_func_imports(wasm)?;
-    let defined = {
-        let mut n = 0u32;
-        for payload in Parser::new(0).parse_all(wasm) {
-            if let Payload::FunctionSection(section) = payload? {
-                n = section.count();
-            }
-        }
-        n
-    };
-    let wire_index = import_funcs + defined;
-    let buffer = (1 + delta) as i32;
-
-    // (id, in, len, out, cap, n_out) -> i32
-    let mut types = TypeSection::new();
-    let mut type_count = 0u32;
-    for payload in Parser::new(0).parse_all(wasm) {
-        match payload? {
-            Payload::TypeSection(section) => {
-                type_count = section.count();
-                for ty in section.into_iter_err_on_gc_types() {
-                    let f = ty.map_err(|e| anyhow!("{e}"))?;
-                    let params: Vec<_> = f
-                        .params()
-                        .iter()
-                        .copied()
-                        .map(encode_valty)
-                        .collect::<Result<_>>()?;
-                    let results: Vec<_> = f
-                        .results()
-                        .iter()
-                        .copied()
-                        .map(encode_valty)
-                        .collect::<Result<_>>()?;
-                    types.ty().function(params, results);
-                }
-            }
-            _ => {}
-        }
-    }
-    let wire_ty = type_count;
-    types.ty().function(
-        vec![
-            wasm_encoder::ValType::I32,
-            wasm_encoder::ValType::I32,
-            wasm_encoder::ValType::I32,
-            wasm_encoder::ValType::I32,
-            wasm_encoder::ValType::I32,
-            wasm_encoder::ValType::I32,
-        ],
-        vec![wasm_encoder::ValType::I32],
-    );
-
-    let mut funcs = FunctionSection::new();
-    for payload in Parser::new(0).parse_all(wasm) {
-        if let Payload::FunctionSection(section) = payload? {
-            for ty in section {
-                funcs.function(ty?);
-            }
-        }
-    }
-    funcs.function(wire_ty);
-
-    // locals: 0=id 1=in 2=len 3=out 4=cap 5=n_out, then reply_len
-    let mut wire = Function::new([(1, wasm_encoder::ValType::I32)]);
-    // if len < 0 || out_cap < 0 || n_out < 0 → -1
-    wire.instruction(&Instruction::LocalGet(2));
-    wire.instruction(&Instruction::I32Const(0));
-    wire.instruction(&Instruction::I32LtS);
-    wire.instruction(&Instruction::LocalGet(4));
-    wire.instruction(&Instruction::I32Const(0));
-    wire.instruction(&Instruction::I32LtS);
-    wire.instruction(&Instruction::I32Or);
-    wire.instruction(&Instruction::LocalGet(5));
-    wire.instruction(&Instruction::I32Const(0));
-    wire.instruction(&Instruction::I32LtS);
-    wire.instruction(&Instruction::I32Or);
-    wire.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    wire.instruction(&Instruction::I32Const(-1));
-    wire.instruction(&Instruction::Return);
-    wire.instruction(&Instruction::End);
-    // use_wire(1)
-    wire.instruction(&Instruction::I32Const(1));
-    wire.instruction(&Instruction::Call(use_wire));
-    // memory.copy(buffer, in, len)
-    wire.instruction(&Instruction::I32Const(buffer));
-    wire.instruction(&Instruction::LocalGet(1));
-    wire.instruction(&Instruction::LocalGet(2));
-    wire.instruction(&Instruction::MemoryCopy { src_mem: 0, dst_mem: 0 });
-    // interactive_write(len)
-    wire.instruction(&Instruction::LocalGet(2));
-    wire.instruction(&Instruction::Call(write));
-    // interactive_one()
-    wire.instruction(&Instruction::Call(one));
-    // reply_len = interactive_read()
-    wire.instruction(&Instruction::Call(read));
-    wire.instruction(&Instruction::LocalSet(6));
-    // *n_out = reply_len
-    wire.instruction(&Instruction::LocalGet(5));
-    wire.instruction(&Instruction::LocalGet(6));
-    wire.instruction(&Instruction::I32Store(wasm_encoder::MemArg {
-        offset: 0,
-        align: 2,
-        memory_index: 0,
-    }));
-    // if reply_len > cap → 2
-    wire.instruction(&Instruction::LocalGet(6));
-    wire.instruction(&Instruction::LocalGet(4));
-    wire.instruction(&Instruction::I32GtU);
-    wire.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-    wire.instruction(&Instruction::I32Const(2));
-    wire.instruction(&Instruction::Return);
-    wire.instruction(&Instruction::End);
-    // memory.copy(out, buffer+1+len, reply_len)
-    wire.instruction(&Instruction::LocalGet(3));
-    wire.instruction(&Instruction::I32Const(buffer));
-    wire.instruction(&Instruction::I32Const(1));
-    wire.instruction(&Instruction::I32Add);
-    wire.instruction(&Instruction::LocalGet(2));
-    wire.instruction(&Instruction::I32Add);
-    wire.instruction(&Instruction::LocalGet(6));
-    wire.instruction(&Instruction::MemoryCopy { src_mem: 0, dst_mem: 0 });
-    wire.instruction(&Instruction::I32Const(0));
-    wire.instruction(&Instruction::End);
-
-    let mut code = CodeSection::new();
-    for payload in Parser::new(0).parse_all(wasm) {
-        if let Payload::CodeSectionEntry(body) = payload? {
-            let mut locals = Vec::new();
-            for local in body.get_locals_reader()? {
-                let (count, ty) = local?;
-                locals.push((count, encode_valty(ty)?));
-            }
-            let mut func = Function::new(locals);
-            let mut ops = body.get_operators_reader()?;
-            while !ops.eof() {
-                let op = ops.read()?;
-                let inst = wasm_encoder::reencode::utils::instruction(&mut Identity, op)
-                    .map_err(|e| anyhow!("{e}"))?;
-                func.instruction(&inst);
-            }
-            code.function(&func);
-        }
-    }
-    code.function(&wire);
-
-    let mut exports = ExportSection::new();
-    for payload in Parser::new(0).parse_all(wasm) {
-        if let Payload::ExportSection(section) = payload? {
-            for export in section {
-                let export = export?;
-                let kind = match export.kind {
-                    wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact => {
-                        wasm_encoder::ExportKind::Func
-                    }
-                    wasmparser::ExternalKind::Table => wasm_encoder::ExportKind::Table,
-                    wasmparser::ExternalKind::Memory => wasm_encoder::ExportKind::Memory,
-                    wasmparser::ExternalKind::Global => wasm_encoder::ExportKind::Global,
-                    wasmparser::ExternalKind::Tag => bail!("tag export"),
-                };
-                exports.export(export.name, kind, export.index);
-            }
-        }
-    }
-    exports.export(
-        "lacho_postgres_wire",
-        wasm_encoder::ExportKind::Func,
-        wire_index,
-    );
-
-    let mut out = Module::new();
-    for payload in Parser::new(0).parse_all(wasm) {
-        let payload = payload?;
-        let Some((id, range)) = payload.as_section() else {
-            continue;
-        };
-        let range = range.start as usize..range.end as usize;
-        match id {
-            1 => {
-                out.section(&types);
-            }
-            3 => {
-                out.section(&funcs);
-            }
-            7 => {
-                out.section(&exports);
-            }
-            10 => {
-                out.section(&code);
-            }
-            _ => {
-                out.section(&wasm_encoder::RawSection {
-                    id,
-                    data: &wasm[range],
-                });
-            }
-        }
     }
     Ok(out.finish())
 }
@@ -922,10 +704,25 @@ pub fn stitch(
     valkey: Option<&[u8]>,
     postgres: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    // All engines in their slots and the guest below the band, or nothing is
+    // merged and every engine stays a sibling (never a half layout).
+    let slots = [(sqlite, SQLITE_SLOT, "sqlite"), (valkey, VALKEY_SLOT, "valkey"), (postgres, POSTGRES_SLOT, "postgres")];
+    for (engine, slot, name) in slots {
+        if let Some(w) = engine {
+            if !engine_in_slot(w, slot) {
+                tracing::warn!("one-wasm: {name} is not linked in its slot {slot:?}; keeping sibling addons");
+                return Ok(guest.to_vec());
+            }
+        }
+    }
+    if !guest_below_band(guest)? {
+        tracing::warn!("one-wasm: guest memory reaches the engine band at {ENGINE_BAND}; keeping sibling addons");
+        return Ok(guest.to_vec());
+    }
     let mut out = guest.to_vec();
     let mut have_sql = false;
     let mut have_vk = false;
-    let mut have_pg = false;
+    let mut pg_end = None;
     if let Some(sql) = sqlite {
         if crate::link::imports_sqlite_exec(&out) {
             out = merge_sqlite(&out, sql)?;
@@ -940,19 +737,21 @@ pub fn stitch(
     }
     if let Some(pg) = postgres {
         if imports_named(&out, "postgres_wire") {
+            if !postgres_is_placed(pg) {
+                bail!("postgres wasm is not placed (needs --import-memory, --global-base>={PG_MIN_BASE}, __heap_end)");
+            }
             out = merge_postgres(&out, pg)?;
-            have_pg = true;
+            pg_end = Some(placed_end(pg)?);
         }
     }
     let end = guest_static_end(&out)?;
-    // Addon region ends after the highest placed engine. Valkey sits at 4MiB with
-    // ~81 pages; Postgres (when present) starts at 8MiB. Patch Go's heap base.
-    let addon_end = if have_pg {
-        POSTGRES_PLACE_DELTA + PG_DATA_BASE + PG_BUFFER_SIZE
+    // The Go heap starts after the highest merged engine's `__heap_end`.
+    let addon_end = if let Some(pg_end) = pg_end {
+        pg_end
     } else if have_vk {
-        6 * 1024 * 1024
+        placed_end(valkey.unwrap_or_default())?
     } else if have_sql {
-        2 * 1024 * 1024
+        placed_end(sqlite.unwrap_or_default())?
     } else {
         end
     };
@@ -960,15 +759,26 @@ pub fn stitch(
     Ok(out)
 }
 
+/// Our own pglite build, linked in place (`addons/postgres/build-pglite.sh`).
+pub const POSTGRES_OWN_WASM: &str = "lacho-postgres.own.wasm";
+/// Share/lib tree that matches [`POSTGRES_OWN_WASM`].
+pub const POSTGRES_OWN_PREFIX: &str = "pglite-own-prefix";
+
 /// Read placed addon wasms from a toolchain dir and stitch them into `guest`.
-///
-/// Postgres is not stitched yet: sliding its absolute addresses without a
-/// reloc section corrupts dlmalloc. It stays a sibling instance until a
-/// relocatable pglite build exists.
-pub fn stitch_with_toolchain(guest: &[u8], toolchain: &std::path::Path) -> Result<Vec<u8>> {
-    let sqlite = read_opt(toolchain.join("lacho-sqlite.placed.wasm"));
-    let valkey = read_opt(toolchain.join("lacho-valkey.placed.wasm"));
-    stitch(guest, sqlite.as_deref(), valkey.as_deref(), None)
+/// Postgres comes from our own build, linked at its base; Electric's stock
+/// binary is never slid.
+/// Only engines `attached` to the app (its addon policy) are linked in; a
+/// guest that imports an engine it was not given keeps the host import.
+pub fn stitch_with_toolchain(
+    guest: &[u8],
+    toolchain: &std::path::Path,
+    attached: &[String],
+) -> Result<Vec<u8>> {
+    let want = |kind: &str| attached.iter().any(|a| a == kind);
+    let sqlite = want("sqlite").then(|| read_opt(toolchain.join("lacho-sqlite.placed.wasm"))).flatten();
+    let valkey = want("valkey").then(|| read_opt(toolchain.join("lacho-valkey.placed.wasm"))).flatten();
+    let postgres = want("postgres").then(|| read_opt(toolchain.join(POSTGRES_OWN_WASM))).flatten();
+    stitch(guest, sqlite.as_deref(), valkey.as_deref(), postgres.as_deref())
 }
 
 fn read_opt(path: std::path::PathBuf) -> Option<Vec<u8>> {
@@ -976,8 +786,18 @@ fn read_opt(path: std::path::PathBuf) -> Option<Vec<u8>> {
 }
 
 /// True when this guest already contains a stitched engine export.
+#[cfg(test)]
 pub fn has_merged_engine(wasm: &[u8], export: &str) -> bool {
-    export_func(wasm, export).ok().flatten().is_some()
+    for payload in Parser::new(0).parse_all(wasm).flatten() {
+        if let Payload::ExportSection(section) = payload {
+            for e in section.into_iter().flatten() {
+                if e.name == export && e.kind == wasmparser::ExternalKind::Func {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Locate `.toolchain` next to the binary or via `LACHO_TOOLCHAIN`.
@@ -1099,7 +919,7 @@ fn encode_side(
     code: &mut CodeSection,
     data: &mut DataSection,
     exports: &mut ExportSection,
-    export_this: bool,
+    export_prefix: Option<&str>,
 ) -> Result<()> {
     maps.guest_side = guest_side;
     for payload in Parser::new(0).parse_all(wasm) {
@@ -1128,16 +948,20 @@ fn encode_side(
                 maps.parse_data_section(data, section)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
             }
-            Payload::ExportSection(section) if export_this => {
+            Payload::ExportSection(section) if export_prefix.is_some() => {
+                let prefix = export_prefix.unwrap_or("");
                 for export in section {
                     let export = export?;
+                    if !prefix.is_empty() && export.kind == wasmparser::ExternalKind::Memory {
+                        continue;
+                    }
                     let kind = maps
                         .export_kind(export.kind)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let index = maps
                         .external_index(export.kind, export.index)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    exports.export(export.name, kind, index);
+                    exports.export(&format!("{prefix}{}", export.name), kind, index);
                 }
             }
             _ => {}
@@ -1189,126 +1013,6 @@ pub fn patch_addon_end(wasm: &mut [u8], end: u64) -> bool {
         i += 1;
     }
     found
-}
-
-/// Move a placed addon's absolute addresses up by `delta` bytes.
-/// `lo..hi` is the addon's old address range (data, stack, and heap).
-pub fn slide_placed(wasm: &[u8], delta: u64, lo: u64, hi: u64) -> Result<Vec<u8>> {
-    let mut module = Module::new();
-    let mut slide = Slide {
-        delta: i32::try_from(delta).context("slide delta")?,
-        lo: i32::try_from(lo).context("slide lo")?,
-        hi: i32::try_from(hi).context("slide hi")?,
-    };
-    wasm_encoder::reencode::utils::parse_core_module(
-        &mut slide,
-        &mut module,
-        wasmparser::Parser::new(0),
-        wasm,
-    )
-        .map_err(|e| anyhow!("{e:?}"))?;
-    Ok(module.finish())
-}
-
-struct Slide {
-    delta: i32,
-    lo: i32,
-    hi: i32,
-}
-
-impl Reencode for Slide {
-    type Error = String;
-
-    fn instruction<'a>(
-        &mut self,
-        arg: wasmparser::Operator<'a>,
-    ) -> Result<wasm_encoder::Instruction<'a>, ReError<String>> {
-        let arg = match arg {
-            wasmparser::Operator::I32Const { value } if value >= self.lo && value < self.hi => {
-                wasmparser::Operator::I32Const {
-                    value: value.wrapping_add(self.delta),
-                }
-            }
-            other => other,
-        };
-        wasm_encoder::reencode::utils::instruction(self, arg)
-    }
-
-    fn memory_type(
-        &mut self,
-        memory_ty: wasmparser::MemoryType,
-    ) -> Result<MemoryType, ReError<String>> {
-        let mut ty = wasm_encoder::reencode::utils::memory_type(self, memory_ty);
-        let pages = (self.delta as u64).div_ceil(PAGE);
-        ty.minimum = ty.minimum.saturating_add(pages);
-        if let Some(max) = ty.maximum.as_mut() {
-            *max = (*max).max(ty.minimum);
-        }
-        Ok(ty)
-    }
-
-    fn parse_data(
-        &mut self,
-        data: &mut DataSection,
-        datum: wasmparser::Data<'_>,
-    ) -> Result<(), ReError<String>> {
-        let mut bytes = datum.data.to_vec();
-        let lo = self.lo as u32;
-        let hi = self.hi as u32;
-        let delta = self.delta as u32;
-        let mut i = 0;
-        while i + 4 <= bytes.len() {
-            let value = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-            if value >= lo && value < hi {
-                bytes[i..i + 4].copy_from_slice(&value.wrapping_add(delta).to_le_bytes());
-            }
-            i += 4;
-        }
-        match datum.kind {
-            wasmparser::DataKind::Active {
-                memory_index,
-                offset_expr,
-            } => {
-                data.active(
-                    self.memory_index(memory_index)?,
-                    &self.const_expr(offset_expr)?,
-                    bytes,
-                );
-            }
-            wasmparser::DataKind::Passive => {
-                data.passive(bytes);
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Link the relocatable SQLite object so its data starts at `global_base`.
-pub fn place_sqlite(wasm_ld: &std::path::Path, reloc: &[u8], global_base: u64) -> Result<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("lacho-place-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let input = dir.join("sqlite.reloc.wasm");
-    let output = dir.join("sqlite.placed.wasm");
-    std::fs::write(&input, reloc)?;
-    let status = std::process::Command::new(wasm_ld)
-        .arg("--import-memory")
-        .arg("--export-memory")
-        .arg("--export-all")
-        .arg("--no-entry")
-        .arg("--allow-undefined")
-        .arg(format!("--global-base={global_base}"))
-        .arg("--stack-size=65536")
-        .arg("-o")
-        .arg(&output)
-        .arg(&input)
-        .status()
-        .with_context(|| format!("run {}", wasm_ld.display()))?;
-    if !status.success() {
-        bail!("wasm-ld failed ({status})");
-    }
-    let bytes = std::fs::read(&output)?;
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1526,95 +1230,199 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Our own pglite (linked with --import-memory --global-base) merged into a
+    /// guest: one module, one memory, SQL over the in-module wire, guest bytes
+    /// below the Postgres base untouched.
     #[test]
-    fn placed_postgres_buffer_moves_above_delta() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.toolchain/lacho-postgres.wasm");
-        let Ok(bytes) = std::fs::read(&path) else {
-            eprintln!("skip: postgres wasm");
-            return;
-        };
-        let placed = place_postgres(&bytes, POSTGRES_PLACE_DELTA).expect("place");
-        std::fs::write(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../.toolchain/lacho-postgres.placed.wasm"),
-            &placed,
-        )
-        .ok();
-        let engine = Engine::default();
-        let module = WtModule::from_binary(&engine, &placed).expect("validate placed postgres");
-        assert!(module.get_export("lacho_postgres_wire").is_some());
-        let dir = std::env::temp_dir().join(format!("lacho-pg-place-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut builder = WasiCtxBuilder::new();
-        builder
-            .preopened_dir(&dir, "/tmp", FsPerms::ReadWrite)
-            .unwrap();
-        let mut linker = Linker::<State>::new(&engine);
-        p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi).unwrap();
-        let mut store = Store::new(&engine, State { wasi: builder.build_p1() });
-        let mem_ty = module
-            .imports()
-            .find(|i| i.module() == "env" && i.name() == "memory")
-            .unwrap()
-            .ty()
-            .unwrap_memory()
-            .clone();
-        let memory = wasmtime::Memory::new(&mut store, mem_ty).unwrap();
-        linker.define(&mut store, "env", "memory", memory).unwrap();
-        let instance = linker.instantiate(&mut store, &module).expect("inst");
-        let size = instance
-            .get_typed_func::<(i32,), i32>(&mut store, "get_buffer_size")
-            .unwrap()
-            .call(&mut store, (0,))
-            .unwrap();
-        assert_eq!(size, PG_BUFFER_SIZE as i32);
-        let addr = instance
-            .get_typed_func::<(i32,), i32>(&mut store, "get_buffer_addr")
-            .unwrap()
-            .call(&mut store, (0,))
-            .unwrap();
-        assert_eq!(addr, (1 + POSTGRES_PLACE_DELTA) as i32);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn import_memory_postgres_still_boots() {
+    fn own_postgres_runs_in_guest_memory() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
-        let Ok(raw) = std::fs::read(root.join("lacho-postgres.wasm")) else {
-            eprintln!("skip: postgres wasm");
+        let Ok(pg) = std::fs::read(root.join(POSTGRES_OWN_WASM)) else {
+            eprintln!("skip: {POSTGRES_OWN_WASM} (addons/postgres/build-pglite.sh)");
             return;
         };
-        let prefix = root.join("pglite-prefix");
-        if !prefix.is_dir() {
-            eprintln!("skip: pglite-prefix");
+        let prefix = root.join(POSTGRES_OWN_PREFIX);
+        if !prefix.join("share/postgresql").is_dir() {
+            eprintln!("skip: own pglite prefix");
             return;
         }
-        let imported = import_defined_memory(&raw, "env").expect("import");
-        let engine = Engine::default();
-        let module = WtModule::from_binary(&engine, &imported).expect("validate import");
-        let dir = std::env::temp_dir().join(format!("lacho-pg-import-{}", std::process::id()));
+        assert!(postgres_is_placed(&pg), "pglite.wasi is not placed above {PG_MIN_BASE}");
+        assert!(placed_end(&pg).unwrap() > PG_MIN_BASE);
+
+        // Guest owns [0, PG_MIN_BASE): a sentinel at 1 MiB and its I/O at 64 KiB+.
+        let guest = wat::parse_str(
+            r#"
+            (module
+              (import "lacho_host" "postgres_wire"
+                (func $pg (param i32 i32 i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 2)
+              (data (i32.const 0x100000) "LACHO-GUEST-SENTINEL")
+              (func (export "pg") (param $in i32) (param $len i32) (param $cap i32) (result i32)
+                (call $pg (i32.const 7) (local.get $in) (local.get $len)
+                  (i32.const 0x20000) (local.get $cap) (i32.const 0x1f000))))
+            "#,
+        )
+        .expect("wat");
+        let merged = merge_postgres(&guest, &pg).expect("merge");
+        assert!(!imports_named(&merged, "postgres_wire"));
+        assert!(has_merged_engine(&merged, "lacho_postgres_wire"));
+        let mut memories = 0;
+        for payload in wasmparser::Parser::new(0).parse_all(&merged) {
+            if let Ok(wasmparser::Payload::MemorySection(section)) = payload {
+                memories += section.count();
+            }
+        }
+        assert_eq!(memories, 1);
+
+        // Production engine config (pooling, GC heaps for wasm exceptions).
+        let engine = crate::build_engine(2).expect("engine");
+        let module = WtModule::from_binary(&engine, &merged).expect("validate merged");
+        let dir = std::env::temp_dir().join(format!("lacho-pg-own-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         crate::addons::pglite::prepare_data_dir(&dir, Some(&prefix)).expect("prepare");
         let mut builder = WasiCtxBuilder::new();
-        crate::addons::pglite::apply_wasi(&mut builder, &dir).expect("wasi");
+        builder.inherit_stderr();
+        builder.args(&["guest"]).env("APP_ONLY", "1");
+        crate::addons::pglite::apply_mounts(&mut builder, &dir).expect("mounts");
         let mut linker = Linker::<State>::new(&engine);
         p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi).unwrap();
+        crate::addons::pglite::add_own_wasi_to_linker(&mut linker).unwrap();
         let mut store = Store::new(&engine, State { wasi: builder.build_p1() });
-        let mem_ty = module
-            .imports()
-            .find(|i| i.module() == "env" && i.name() == "memory")
-            .unwrap()
-            .ty()
-            .unwrap_memory()
-            .clone();
-        let memory = wasmtime::Memory::new(&mut store, mem_ty).unwrap();
-        linker.define(&mut store, "env", "memory", memory).unwrap();
-        let instance = linker.instantiate(&mut store, &module).expect("inst");
-        crate::addons::pglite::open(&mut store, &instance, &dir, false)
-            .expect("import-memory postgres must boot; slide is what breaks it");
+        // Production engine has epoch interruption; give the test a deadline.
+        store.set_epoch_deadline(u64::MAX / 4);
+        let instance = linker.instantiate(&mut store, &module).expect("instantiate");
+        crate::addons::pglite::open_prefixed(&mut store, &instance, &dir, false, PG_EXPORT_PREFIX)
+            .expect("own postgres boots inside the guest module");
+        {
+            // Nothing outside the engine band may change while Postgres boots:
+            // the guest region holds only its sentinel.
+            let memory = instance.get_memory(&mut store, "memory").unwrap();
+            let data = memory.data(&store);
+            let band = ENGINE_BAND as usize;
+            let mut dirty = Vec::new();
+            let mut i = 0;
+            while i < band.min(data.len()) {
+                if data[i] != 0 && !(0x100000..0x100000 + 20).contains(&i) {
+                    let start = i;
+                    while i < band && data[i] != 0 {
+                        i += 1;
+                    }
+                    dirty.push((start, i - start));
+                    if dirty.len() > 20 {
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            assert!(dirty.is_empty(), "postgres boot wrote below the engine band: {:x?}", dirty);
+        }
+
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        let call = instance
+            .get_typed_func::<(i32, i32, i32), i32>(&mut store, "pg")
+            .unwrap();
+        let mut wire = |store: &mut Store<State>, msg: &[u8]| -> Vec<u8> {
+            memory.write(&mut *store, 0x10000, msg).unwrap();
+            let mut rc = call.call(&mut *store, (0x10000, msg.len() as i32, 16)).unwrap();
+            let mut n = [0u8; 4];
+            memory.read(&*store, 0x1f000, &mut n).unwrap();
+            if rc == 2 {
+                // too small: same request, bigger buffer, no second execution
+                rc = call.call(&mut *store, (0x10000, msg.len() as i32, 0x40000)).unwrap();
+                memory.read(&*store, 0x1f000, &mut n).unwrap();
+            }
+            assert_eq!(rc, 0, "wire rc");
+            let mut reply = vec![0u8; u32::from_le_bytes(n) as usize];
+            memory.read(&*store, 0x20000, &mut reply).unwrap();
+            reply
+        };
+        let mut startup = Vec::new();
+        let body = b"\x00\x03\x00\x00user\x00postgres\x00database\x00template1\x00\x00";
+        startup.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        startup.extend_from_slice(body);
+        let mut hello = wire(&mut store, &startup);
+        if hello.first() == Some(&b'R') && hello.get(5..9) == Some(&[0, 0, 0, 5]) {
+            // AuthenticationMD5Password: md5(md5(password + user) + salt).
+            use md5::{Digest, Md5};
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            let inner = hex(&Md5::digest(b"passwordpostgres"));
+            let mut outer = inner.into_bytes();
+            outer.extend_from_slice(&hello[9..13]);
+            let pass = format!("md5{}\0", hex(&Md5::digest(&outer)));
+            let mut msg = vec![b'p'];
+            msg.extend_from_slice(&((pass.len() + 4) as u32).to_be_bytes());
+            msg.extend_from_slice(pass.as_bytes());
+            hello = wire(&mut store, &msg);
+        }
+        assert!(hello.contains(&b'Z'), "no ReadyForQuery after startup: {hello:?}");
+        let sql = b"SELECT 41 + 1 AS answer\x00";
+        let mut q = vec![b'Q'];
+        q.extend_from_slice(&((sql.len() + 4) as u32).to_be_bytes());
+        q.extend_from_slice(sql);
+        let reply = wire(&mut store, &q);
+        let text = String::from_utf8_lossy(&reply);
+        assert!(text.contains("answer") && text.contains("42"), "reply: {text:?}");
+
+        // An ERROR unwinds inside Postgres (wasm sjlj): ErrorResponse, then
+        // ReadyForQuery, and the same module keeps serving.
+        let query = |sql: &str| {
+            let mut q = vec![b'Q'];
+            q.extend_from_slice(&((sql.len() + 5) as u32).to_be_bytes());
+            q.extend_from_slice(sql.as_bytes());
+            q.push(0);
+            q
+        };
+        for _ in 0..3 {
+            let err = wire(&mut store, &query("SELECT 1/0"));
+            assert_eq!(err.first(), Some(&b'E'), "expected ErrorResponse: {:?}", String::from_utf8_lossy(&err));
+            assert!(String::from_utf8_lossy(&err).contains("division by zero"));
+            assert!(err.contains(&b'Z'), "no ReadyForQuery after error");
+        }
+        let after = wire(&mut store, &query("CREATE TABLE t (id int primary key); INSERT INTO t VALUES (1)"));
+        assert!(!after.starts_with(b"E"), "{:?}", String::from_utf8_lossy(&after));
+        let dup = wire(&mut store, &query("INSERT INTO t VALUES (1)"));
+        assert!(String::from_utf8_lossy(&dup).contains("duplicate key"), "{:?}", String::from_utf8_lossy(&dup));
+        let rows = wire(&mut store, &query("SELECT count(*) AS n FROM t"));
+        assert!(String::from_utf8_lossy(&rows).contains('1'), "{:?}", String::from_utf8_lossy(&rows));
+
+        let mut sentinel = [0u8; 20];
+        memory.read(&store, 0x100000, &mut sentinel).unwrap();
+        assert_eq!(&sentinel, b"LACHO-GUEST-SENTINEL", "postgres wrote into guest memory");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Folding data segments (for Go's 100k-segment guests) keeps the exact
+    /// initial memory image.
+    #[test]
+    fn coalesced_data_loads_the_same_memory() {
+        let mut wat = String::from("(module (memory (export \"memory\") 1)");
+        for i in 0..200u32 {
+            let at = i * 37 + (i % 7) * 300;
+            wat.push_str(&format!(" (data (i32.const {at}) \"seg{i:03}\")"));
+        }
+        wat.push_str(" (data (i32.const 20000) \"far away\")");
+        wat.push_str(" (data (i32.const 40) \"OVERRIDE\"))");
+        let original = wat::parse_str(&wat).unwrap();
+        let folded = coalesce_data(&original, 3).unwrap();
+        let count = |w: &[u8]| {
+            wasmparser::Parser::new(0)
+                .parse_all(w)
+                .flatten()
+                .find_map(|p| match p {
+                    wasmparser::Payload::DataSection(s) => Some(s.count()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(count(&folded) <= 3, "{}", count(&folded));
+        let image = |w: &[u8]| {
+            let engine = Engine::default();
+            let module = WtModule::from_binary(&engine, w).unwrap();
+            let mut store = Store::new(&engine, ());
+            let inst = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+            let mem = inst.get_memory(&mut store, "memory").unwrap();
+            mem.data(&store).to_vec()
+        };
+        assert!(image(&original) == image(&folded), "memory image changed");
     }
 
     #[test]
@@ -1643,18 +1451,25 @@ mod tests {
             "#,
         )
         .expect("wat");
+        let all: Vec<String> = ["sqlite", "valkey", "postgres"].map(String::from).to_vec();
+        // Nothing attached: nothing is linked in.
+        let bare = stitch_with_toolchain(&guest, &root, &[]).expect("stitch none");
+        assert!(imports_named(&bare, "sqlite_exec") && imports_named(&bare, "valkey_wire"));
         let merged = stitch_with_toolchain(
             &guest,
             &root,
+            &all,
         )
         .unwrap_or_else(|_| stitch(&guest, Some(&sqlite), Some(&valkey), None).expect("stitch"));
         assert!(!imports_named(&merged, "sqlite_exec"));
         assert!(!imports_named(&merged, "valkey_wire"));
-        // Postgres stays a host import until a relocatable pglite exists.
-        assert!(imports_named(&merged, "postgres_wire"));
         assert!(has_merged_engine(&merged, "lacho_sqlite_query"));
         assert!(has_merged_engine(&merged, "lacho_valkey_wire"));
-        assert!(!has_merged_engine(&merged, "lacho_postgres_wire"));
+        // All three or the deploy stays as it was: Postgres merges when our own
+        // placed build is in the toolchain.
+        let own_pg = root.join(POSTGRES_OWN_WASM).is_file();
+        assert_eq!(imports_named(&merged, "postgres_wire"), !own_pg);
+        assert_eq!(has_merged_engine(&merged, "lacho_postgres_wire"), own_pg);
         let mut memories = 0;
         for payload in wasmparser::Parser::new(0).parse_all(&merged) {
             if let Ok(wasmparser::Payload::MemorySection(section)) = payload {
@@ -1666,3 +1481,4 @@ mod tests {
         WtModule::from_binary(&engine, &merged).expect("validate stitched module");
     }
 }
+

@@ -1,5 +1,12 @@
 # Postgres addon (kind `postgres`)
 
+Two builds:
+
+- **Sibling** (below): Electric's stock `pglite.wasi`, its own instance and memory.
+- **One wasm**: our own build linked into the guest at 80 MiB
+  (`build-pglite.sh` → `install-pglite.sh` → `.toolchain/lacho-postgres.own.wasm`).
+  See [`../README.md`](../README.md#one-wasm-guest--engines-in-one-module-one-memory).
+
 Public name is **Postgres**. The sibling WASM is Electric’s WASI
 [`pglite.wasi`](https://github.com/electric-sql/pglite) (libpglite), vendored
 via `vendor/pglite-wasi-17.tar.gz`. Tenants never import `@electric-sql/pglite`.

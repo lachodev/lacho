@@ -10,6 +10,7 @@
 //! does not exist on this host.
 
 mod instance;
+pub(crate) mod merged;
 pub(crate) mod pglite;
 mod pgwire;
 

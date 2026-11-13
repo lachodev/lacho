@@ -196,6 +196,8 @@ fn link_all(engine: &Engine, async_guest: bool) -> Result<Linker<HostState>> {
             .wt()
             .context("link WASI")?;
     }
+    // Postgres merged into the guest reads its own argv/env here, not the app's.
+    crate::addons::pglite::add_own_wasi_to_linker(&mut linker).context("link lacho_pg")?;
     linker.func_wrap(
         "lacho_host",
         "submit",
@@ -249,11 +251,19 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
                 Box::new(async move {
                     note_guest(&mut c);
                     let hub = c.data().hub.clone();
-                    let kind = hub.wait_kind_async().await;
+                    let kind = loop {
+                        let kind = hub.wait_kind_async().await;
+                        if !matches!(kind, crate::sock::WaitKind::Engine) {
+                            break kind;
+                        }
+                        // The guest is parked here, so the merged engine is
+                        // idle: serve gateway / console packets on this store.
+                        run_engine_jobs(&mut c, &hub).await;
+                    };
                     note_guest(&mut c);
                     let code = match kind {
                         crate::sock::WaitKind::Closed => 1,
-                        crate::sock::WaitKind::Ready => 0,
+                        crate::sock::WaitKind::Ready | crate::sock::WaitKind::Engine => 0,
                         crate::sock::WaitKind::Dump => 2,
                     };
                     Ok::<i32, wasmtime::Error>(code)
@@ -280,6 +290,12 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
                         crate::sock::WaitKind::Dump => {
                             note_guest(&mut c);
                             break 2;
+                        }
+                        crate::sock::WaitKind::Engine => {
+                            // Merged engines run only in async (socket) guests.
+                            for job in hub.take_engine_jobs() {
+                                let _ = job.reply.send(Err("engine needs an async guest".into()));
+                            }
                         }
                     }
                 };
@@ -906,6 +922,15 @@ impl Warm {
             );
         }
 
+        // An engine linked into the guest owns its files; a sibling on the
+        // same files would be a second writer.
+        let merged = guest.as_ref().map(|g| g.merged_kinds()).unwrap_or_default();
+        let sibling_specs: Vec<_> = limits
+            .addons
+            .iter()
+            .filter(|spec| !merged.contains(&spec.kind.as_str()))
+            .cloned()
+            .collect();
         let addons = Arc::new(
             AddonBundle::wake_all(
                 engine,
@@ -913,7 +938,7 @@ impl Warm {
                 durable_dir,
                 app_id,
                 &deploy_id,
-                &limits.addons,
+                &sibling_specs,
                 &budget.fork(),
                 restore_images,
             )
@@ -1226,8 +1251,50 @@ impl Warm {
     }
 }
 
+/// Serve queued engine packets from inside the guest's `wait`.
+async fn run_engine_jobs(c: &mut Caller<'_, HostState>, hub: &Arc<crate::sock::SockHub>) {
+    let Some(instance) = c.data().instance else {
+        for job in hub.take_engine_jobs() {
+            let _ = job.reply.send(Err("guest is not instantiated".into()));
+        }
+        return;
+    };
+    let durable = c.data().durable_dir.clone();
+    for job in hub.take_engine_jobs() {
+        let reply = crate::addons::merged::handle(&mut *c, &instance, &durable, &job.kind, &job.packet)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = job.reply.send(reply);
+    }
+}
+
+impl LoadedGuest {
+    /// Engines linked into this guest (one module, one memory).
+    pub(crate) fn merged_kinds(&self) -> Vec<&'static str> {
+        match &self.code {
+            GuestCode::Core(pre) => crate::addons::merged::kinds(pre.module()),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Data dir of a Postgres engine merged into the guest (same as the sibling's).
+fn merged_pg_dir(durable_dir: &Path) -> PathBuf {
+    crate::addons::AddonInstance::data_dir(durable_dir, "postgres")
+}
+
 /// The app's own files, mounted where a normal program opens them.
 fn app_wasi(durable_dir: &Path, logs: LogCapture, blocking: bool) -> Result<WasiP1Ctx> {
+    app_wasi_with(durable_dir, logs, blocking, &[])
+}
+
+/// [`app_wasi`], plus Postgres' mounts when the engine is merged into the guest.
+fn app_wasi_with(
+    durable_dir: &Path,
+    logs: LogCapture,
+    blocking: bool,
+    merged: &[&str],
+) -> Result<WasiP1Ctx> {
     let files = durable_dir.join("files");
     std::fs::create_dir_all(&files).with_context(|| format!("create {}", files.display()))?;
     let mut builder = WasiCtxBuilder::new();
@@ -1244,6 +1311,24 @@ fn app_wasi(durable_dir: &Path, logs: LogCapture, blocking: bool) -> Result<Wasi
         .preopened_dir(&files, "/data", FsPerms::ReadWrite)
         .wt()
         .with_context(|| format!("preopen {} as /data", files.display()))?;
+    for kind in merged.iter().filter(|k| **k != "postgres") {
+        // Same data dir and mount the sibling addon used.
+        let dir = crate::addons::AddonInstance::data_dir(durable_dir, kind);
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let mount = crate::addons::merged::mount(kind);
+        builder
+            .preopened_dir(&dir, &mount, FsPerms::ReadWrite)
+            .wt()
+            .with_context(|| format!("preopen {} as {mount}", dir.display()))?;
+    }
+    if merged.contains(&"postgres") {
+        let dir = merged_pg_dir(durable_dir);
+        let prefix = crate::merge::find_toolchain()
+            .map(|tc| tc.join(crate::merge::POSTGRES_OWN_PREFIX))
+            .filter(|p| p.is_dir());
+        crate::addons::pglite::prepare_data_dir(&dir, prefix.as_deref())?;
+        crate::addons::pglite::apply_mounts(&mut builder, &dir)?;
+    }
     Ok(builder.build_p1())
 }
 
@@ -1647,7 +1732,9 @@ async fn run_socket_guest(
     restore_images: bool,
 ) -> Result<()> {
     hub.enable_core_snapshot();
-    let wasi = app_wasi(&durable, logs.clone(), false)?;
+    let merged = crate::addons::merged::kinds(pre.module());
+    let merged_pg = merged.contains(&"postgres");
+    let wasi = app_wasi_with(&durable, logs.clone(), false, &merged)?;
     let engine = pre.module().engine().clone();
     let mut store = Store::new(
         &engine,
@@ -1681,6 +1768,18 @@ async fn run_socket_guest(
     let app_id = store.data().app_id.clone();
     let restored =
         restore_images && restore_socket_guest(&mut store, &instance, &durable, &deploy_id, &runtime_id)?;
+    if merged_pg {
+        // Postgres lives in this module's memory: boot it before the guest
+        // dials 5432 (or re-attach it after a memory image restore).
+        crate::addons::pglite::open_merged_async(
+            &mut store,
+            &instance,
+            &merged_pg_dir(&durable),
+            restored,
+        )
+        .await
+        .with_context(|| format!("{app_id}: open merged postgres"))?;
+    }
     let resume = if restored {
         tracing::info!("{app_id}: restored guest memory");
         Some(
@@ -1716,6 +1815,14 @@ async fn run_socket_guest(
         };
         match call {
             Ok(()) => {
+                if !merged.is_empty() && hub.wants_dump() {
+                    // Flush merged engines to their files (Valkey RDB, SQLite
+                    // WAL, Postgres CHECKPOINT) so the data stands alone if the
+                    // memory image is ever discarded.
+                    for e in crate::addons::merged::flush_all(&mut store, &instance, &durable, &merged).await {
+                        tracing::warn!("{app_id}: merged flush before dump: {e}");
+                    }
+                }
                 if dump_idle_if_wanted(&mut store, &instance, &hub)? {
                     return Ok(());
                 }

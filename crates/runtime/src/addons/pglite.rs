@@ -64,27 +64,36 @@ pub fn prepare_data_dir(data_dir: &Path, prefix_dir: Option<&Path>) -> Result<()
 }
 
 /// Mounts and env Postgres expects. Guest and sibling addon share this layout.
+// Electric's first `pgl_backend` after initdb hardcodes `template1`
+// (`async_restart`). Resume uses `PGDATABASE`. They must match or
+// rows land in template1 and vanish on reopen into `postgres`.
+pub const PG_ARGS: &[&str] = &["/tmp/pglite/bin/postgres", "--single", "template1"];
+pub const PG_ENV: &[(&str, &str)] = &[
+    ("ENVIRONMENT", "wasm32_wasi_preview1"),
+    ("PREFIX", "/tmp/pglite"),
+    ("PGDATA", "/tmp/pglite/base"),
+    ("PGSYSCONFDIR", "/tmp/pglite"),
+    ("PGUSER", "postgres"),
+    ("PGDATABASE", "template1"),
+    ("MODE", "REACT"),
+    ("REPL", "N"),
+    ("TZ", "UTC"),
+    ("PGTZ", "UTC"),
+    ("PATH", "/tmp/pglite/bin"),
+    ("PGSSLMODE", "disable"),
+];
+
 pub fn apply_wasi(builder: &mut WasiCtxBuilder, data_dir: &Path) -> Result<()> {
+    builder.args(PG_ARGS);
+    builder.envs(PG_ENV);
+    apply_mounts(builder, data_dir)
+}
+
+/// Preopens only. A merged guest gets these; Postgres' argv/env come from the
+/// `lacho_pg` imports instead, so the app's own env stays its own.
+pub fn apply_mounts(builder: &mut WasiCtxBuilder, data_dir: &Path) -> Result<()> {
     let pgdata = data_dir.join("pglite").join("base");
     let dev_dir = data_dir.join("dev");
-    // Electric's first `pgl_backend` after initdb hardcodes `template1`
-    // (`async_restart`). Resume uses `PGDATABASE`. They must match or
-    // rows land in template1 and vanish on reopen into `postgres`.
-    builder.args(&["/tmp/pglite/bin/postgres", "--single", "template1"]);
-    builder.envs(&[
-        ("ENVIRONMENT", "wasm32_wasi_preview1"),
-        ("PREFIX", "/tmp/pglite"),
-        ("PGDATA", "/tmp/pglite/base"),
-        ("PGSYSCONFDIR", "/tmp/pglite"),
-        ("PGUSER", "postgres"),
-        ("PGDATABASE", "template1"),
-        ("MODE", "REACT"),
-        ("REPL", "N"),
-        ("TZ", "UTC"),
-        ("PGTZ", "UTC"),
-        ("PATH", "/tmp/pglite/bin"),
-        ("PGSSLMODE", "disable"),
-    ]);
     builder
         .preopened_dir(data_dir, "/tmp", FsPerms::ReadWrite)
         .wt()
@@ -174,6 +183,17 @@ pub fn open<T>(
     data_dir: &Path,
     after_restore: bool,
 ) -> Result<()> {
+    open_prefixed(store, instance, data_dir, after_restore, "")
+}
+
+/// [`open`] for Postgres merged into a guest: its exports carry `prefix`.
+pub fn open_prefixed<T>(
+    store: &mut Store<T>,
+    instance: &Instance,
+    data_dir: &Path,
+    after_restore: bool,
+    prefix: &str,
+) -> Result<()> {
     // Fresh instance: wasm ctors must run. `_start` is WASI main
     // (`postgres --single`) — only use it when PGDATA is empty. Resume uses
     // `__wasm_call_ctors`. Always call `pgl_initdb` (Electric skips
@@ -183,22 +203,23 @@ pub fn open<T>(
     let cluster_exists = pgdata.join("PG_VERSION").is_file();
     let started = std::time::Instant::now();
     if !after_restore {
-        run_wasm_init(store, instance, cluster_exists)?;
+        run_wasm_init(store, instance, cluster_exists, prefix)?;
     }
     clear_stale_backend_files(&pgdata);
-    let status = call_i32(store, instance, "pgl_initdb").context("pgl_initdb")?;
+    let status = call_i32(store, instance, &format!("{prefix}pgl_initdb")).context("pgl_initdb")?;
     append_low_gucs(&pgdata.join("postgresql.conf"))?;
     if !after_restore {
-        match instance.get_typed_func::<(), ()>(&mut *store, "pgl_backend") {
+        let name = format!("{prefix}pgl_backend");
+        match instance.get_typed_func::<(), ()>(&mut *store, &name) {
             Ok(backend) => backend.call(&mut *store, ()).wt().context("pgl_backend")?,
             Err(_) => {
-                let _ = call_i32(store, instance, "pgl_backend");
+                let _ = call_i32(store, instance, &name);
             }
         }
     }
     // First start inherits initdb's search_path (`public`). Resume does not;
     // unqualified names then 42P01 even though `pg_class` has the table.
-    set_public_search_path(store, instance, &pgdata)?;
+    set_public_search_path(store, instance, &pgdata, prefix)?;
     tracing::info!(
         "[lacho-postgres] open status={status:#06x} cluster_exists={cluster_exists} in {:.1}ms",
         started.elapsed().as_secs_f64() * 1000.0
@@ -210,28 +231,12 @@ fn set_public_search_path<T>(
     store: &mut Store<T>,
     instance: &Instance,
     pgdata: &Path,
+    prefix: &str,
 ) -> Result<()> {
-    let Ok(interactive_one) = instance.get_typed_func::<(), ()>(&mut *store, "interactive_one")
-    else {
+    let Some(mut abi) = abi_of(store, instance, pgdata, prefix) else {
         return Ok(());
     };
-    let abi = PgliteAbi {
-        io_base: pgdata.join(".s.PGSQL.5432"),
-        interactive_one,
-        interactive_write: instance
-            .get_typed_func::<(i32,), ()>(&mut *store, "interactive_write")
-            .ok(),
-        interactive_read: instance
-            .get_typed_func::<(), i32>(&mut *store, "interactive_read")
-            .ok(),
-        use_wire: instance
-            .get_typed_func::<(i32,), ()>(&mut *store, "use_wire")
-            .ok(),
-        clear_error: instance
-            .get_typed_func::<(), ()>(&mut *store, "clear_error")
-            .ok(),
-        shutdown: None,
-    };
+    abi.shutdown = None;
     let req = encode_call(&Call {
         method: "sql".into(),
         args: Value::Map(vec![(
@@ -244,20 +249,55 @@ fn set_public_search_path<T>(
     Ok(())
 }
 
+/// Postgres entry points on `instance`, named `{prefix}{export}`.
+pub fn abi_of<T>(
+    store: &mut Store<T>,
+    instance: &Instance,
+    pgdata: &Path,
+    prefix: &str,
+) -> Option<PgliteAbi> {
+    let n = |name: &str| format!("{prefix}{name}");
+    let interactive_one = instance
+        .get_typed_func::<(), ()>(&mut *store, &n("interactive_one"))
+        .ok()?;
+    Some(PgliteAbi {
+        io_base: pgdata.join(".s.PGSQL.5432"),
+        interactive_one,
+        interactive_write: instance
+            .get_typed_func::<(i32,), ()>(&mut *store, &n("interactive_write"))
+            .ok(),
+        interactive_read: instance
+            .get_typed_func::<(), i32>(&mut *store, &n("interactive_read"))
+            .ok(),
+        use_wire: instance
+            .get_typed_func::<(i32,), ()>(&mut *store, &n("use_wire"))
+            .ok(),
+        clear_error: instance
+            .get_typed_func::<(), ()>(&mut *store, &n("clear_error"))
+            .ok(),
+        shutdown: instance
+            .get_typed_func::<(), ()>(&mut *store, &n("pgl_shutdown"))
+            .ok(),
+    })
+}
+
 fn run_wasm_init<T>(
     store: &mut Store<T>,
     instance: &Instance,
     cluster_exists: bool,
+    prefix: &str,
 ) -> Result<()> {
     if cluster_exists {
-        if let Ok(ctors) = instance.get_typed_func::<(), ()>(&mut *store, "__wasm_call_ctors") {
+        if let Ok(ctors) =
+            instance.get_typed_func::<(), ()>(&mut *store, &format!("{prefix}__wasm_call_ctors"))
+        {
             ctors
                 .call(&mut *store, ())
                 .wt().context("pglite __wasm_call_ctors")?;
             return Ok(());
         }
     }
-    if let Ok(start) = instance.get_typed_func::<(), ()>(&mut *store, "_start") {
+    if let Ok(start) = instance.get_typed_func::<(), ()>(&mut *store, &format!("{prefix}_start")) {
         match start.call(&mut *store, ()) {
             Ok(()) => {}
             Err(e) if e.downcast_ref::<I32Exit>().is_some() => {}
@@ -1448,4 +1488,229 @@ CREATE TABLE "Insight" (
         assert_eq!(cold_decoded["rows"][0][0], 7, "{cold_decoded}");
         let _ = fs::remove_dir_all(&data_dir);
     }
+}
+
+/// Serve Postgres' argv/env to a merged module under `lacho_pg.*`.
+/// Same shapes as `wasi_snapshot_preview1.{args,environ}_{get,sizes_get}`.
+pub fn add_own_wasi_to_linker<T: 'static>(linker: &mut Linker<T>) -> Result<()> {
+    fn strings(env: bool) -> Vec<Vec<u8>> {
+        if env {
+            PG_ENV
+                .iter()
+                .map(|(k, v)| format!("{k}={v}\0").into_bytes())
+                .collect()
+        } else {
+            PG_ARGS.iter().map(|a| format!("{a}\0").into_bytes()).collect()
+        }
+    }
+    fn memory<T>(c: &mut wasmtime::Caller<'_, T>) -> wasmtime::Result<Memory> {
+        c.get_export("memory")
+            .and_then(|e| e.into_memory())
+            .ok_or_else(|| wasmtime::Error::msg("lacho_pg: no memory export"))
+    }
+    fn sizes<T>(mut c: wasmtime::Caller<'_, T>, env: bool, count: i32, size: i32) -> wasmtime::Result<i32> {
+        let list = strings(env);
+        let total: usize = list.iter().map(Vec::len).sum();
+        let mem = memory(&mut c)?;
+        mem.write(&mut c, count as u32 as usize, &(list.len() as u32).to_le_bytes())?;
+        mem.write(&mut c, size as u32 as usize, &(total as u32).to_le_bytes())?;
+        Ok(0)
+    }
+    fn get<T>(mut c: wasmtime::Caller<'_, T>, env: bool, ptrs: i32, buf: i32) -> wasmtime::Result<i32> {
+        let mem = memory(&mut c)?;
+        let mut at = buf as u32;
+        for (i, s) in strings(env).iter().enumerate() {
+            mem.write(&mut c, ptrs as u32 as usize + i * 4, &at.to_le_bytes())?;
+            mem.write(&mut c, at as usize, s)?;
+            at += s.len() as u32;
+        }
+        Ok(0)
+    }
+    let m = crate::merge::PG_WASI_MODULE;
+    linker
+        .func_wrap(m, "args_sizes_get", |c: wasmtime::Caller<'_, T>, a: i32, b: i32| sizes(c, false, a, b))
+        .wt()?;
+    linker
+        .func_wrap(m, "args_get", |c: wasmtime::Caller<'_, T>, a: i32, b: i32| get(c, false, a, b))
+        .wt()?;
+    linker
+        .func_wrap(m, "environ_sizes_get", |c: wasmtime::Caller<'_, T>, a: i32, b: i32| sizes(c, true, a, b))
+        .wt()?;
+    linker
+        .func_wrap(m, "environ_get", |c: wasmtime::Caller<'_, T>, a: i32, b: i32| get(c, true, a, b))
+        .wt()?;
+    Ok(())
+}
+
+/// Boot Postgres merged into an async guest store (same steps as [`open`]).
+/// `after_restore`: the guest memory image already holds a running backend.
+pub async fn open_merged_async<T: Send>(
+    store: &mut Store<T>,
+    instance: &Instance,
+    data_dir: &Path,
+    after_restore: bool,
+) -> Result<()> {
+    let p = crate::merge::PG_EXPORT_PREFIX;
+    let pgdata = data_dir.join("pglite").join("base");
+    let cluster_exists = pgdata.join("PG_VERSION").is_file();
+    let started = std::time::Instant::now();
+    if !after_restore {
+        let ctors = instance
+            .get_typed_func::<(), ()>(&mut *store, &format!("{p}__wasm_call_ctors"))
+            .ok()
+            .filter(|_| cluster_exists);
+        if let Some(ctors) = ctors {
+            ctors.call_async(&mut *store, ()).await.wt().context("pglite __wasm_call_ctors")?;
+        } else if let Ok(start) =
+            instance.get_typed_func::<(), ()>(&mut *store, &format!("{p}_start"))
+        {
+            match start.call_async(&mut *store, ()).await {
+                Ok(()) => {}
+                Err(e) if e.downcast_ref::<I32Exit>().is_some() => {}
+                Err(e) => return Err(e).wt().context("pglite _start"),
+            }
+        }
+    }
+    clear_stale_backend_files(&pgdata);
+    let status = call_i32_async(store, instance, &format!("{p}pgl_initdb")).await?;
+    append_low_gucs(&pgdata.join("postgresql.conf"))?;
+    if !after_restore {
+        call_i32_async(store, instance, &format!("{p}pgl_backend")).await?;
+    }
+    merged_cma_wire(&mut *store, instance, &pgdata, &encode_query("SET search_path TO public"))
+        .await
+        .context("SET search_path TO public")?;
+    tracing::info!(
+        "[lacho-postgres] merged open status={status:#06x} cluster_exists={cluster_exists} restored={after_restore} in {:.1}ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+/// One wire round trip through the merged engine's CMA zone, driven from the
+/// host: before the guest runs, from inside the guest's `wait` (gateway /
+/// console jobs), and for CHECKPOINT. Replies that overflow the CMA come from
+/// the socket file under `pgdata`.
+pub async fn merged_cma_wire<S>(
+    mut store: S,
+    instance: &Instance,
+    pgdata: &Path,
+    payload: &[u8],
+) -> Result<Vec<u8>>
+where
+    S: wasmtime::AsContextMut,
+    S::Data: Send,
+{
+    let p = crate::merge::PG_EXPORT_PREFIX;
+    let f1 = |store: &mut S, name: &str| {
+        instance
+            .get_typed_func::<(i32,), i32>(&mut *store, &format!("{p}{name}"))
+            .wt()
+            .with_context(|| format!("merged postgres has no {name}"))
+    };
+    let addr = f1(&mut store, "get_buffer_addr")?.call_async(&mut store, (0,)).await.wt()? as u32 as usize;
+    let size = f1(&mut store, "get_buffer_size")?.call_async(&mut store, (0,)).await.wt()? as usize;
+    if payload.len() + 2 >= size {
+        bail!("wire payload {} exceeds CMA {size}", payload.len());
+    }
+    let memory = instance
+        .get_memory(&mut store, "memory")
+        .context("merged guest has no memory")?;
+    memory.write(&mut store, addr, payload)?;
+    let out_file = pgdata.join(".s.PGSQL.5432.out");
+    let _ = fs::remove_file(&out_file);
+    instance
+        .get_typed_func::<(i32,), ()>(&mut store, &format!("{p}use_wire"))
+        .wt()?
+        .call_async(&mut store, (1,))
+        .await
+        .wt()?;
+    instance
+        .get_typed_func::<(i32,), ()>(&mut store, &format!("{p}interactive_write"))
+        .wt()?
+        .call_async(&mut store, (payload.len() as i32,))
+        .await
+        .wt()?;
+    instance
+        .get_typed_func::<(), ()>(&mut store, &format!("{p}interactive_one"))
+        .wt()?
+        .call_async(&mut store, ())
+        .await
+        .wt()
+        .context("merged postgres interactive_one")?;
+    let n = instance
+        .get_typed_func::<(), i32>(&mut store, &format!("{p}interactive_read"))
+        .wt()?
+        .call_async(&mut store, ())
+        .await
+        .wt()?;
+    let channel = instance
+        .get_typed_func::<(), i32>(&mut store, &format!("{p}get_channel"))
+        .wt()?
+        .call_async(&mut store, ())
+        .await
+        .wt()?;
+    if channel < 0 {
+        let out = fs::read(&out_file).context("read overflowed postgres reply")?;
+        let _ = fs::remove_file(&out_file);
+        return Ok(out);
+    }
+    let n = usize::try_from(n).unwrap_or(0).min(size.saturating_sub(payload.len() + 1));
+    let mut out = vec![0u8; n];
+    memory.read(&store, addr + 1 + payload.len(), &mut out)?;
+    Ok(out)
+}
+
+/// Serve one addon-protocol packet (`sql` / `wire`) with the merged engine.
+/// Same replies as the sibling's [`handle_call`].
+pub async fn merged_handle_call<S>(
+    store: S,
+    instance: &Instance,
+    pgdata: &Path,
+    request: &[u8],
+) -> Result<Vec<u8>>
+where
+    S: wasmtime::AsContextMut,
+    S::Data: Send,
+{
+    let call = decode_call(request).context("decode postgres addon call")?;
+    let payload = match call.method.as_str() {
+        "wire" => call
+            .args
+            .map_get("bytes")
+            .and_then(value_bytes)
+            .ok_or_else(|| anyhow::anyhow!("wire requires bytes"))?
+            .to_vec(),
+        "sql" => {
+            let sql = call
+                .args
+                .map_get("sql")
+                .and_then(Value::as_text_str)
+                .ok_or_else(|| anyhow::anyhow!("sql requires sql text"))?;
+            encode_query(&sql)
+        }
+        other => return encode_reply(&Reply::Err(format!("unknown postgres method `{other}`")))
+            .context("encode postgres reply"),
+    };
+    let reply = match merged_cma_wire(store, instance, pgdata, &payload).await {
+        Ok(out) => Reply::Ok(Value::Bytes(out)),
+        Err(e) => Reply::Err(format!("{e:#}")),
+    };
+    encode_reply(&reply).context("encode postgres reply")
+}
+
+async fn call_i32_async<T: Send>(store: &mut Store<T>, instance: &Instance, name: &str) -> Result<i32> {
+    if let Ok(f) = instance.get_typed_func::<(), i32>(&mut *store, name) {
+        return f.call_async(&mut *store, ()).await.wt().with_context(|| name.to_string());
+    }
+    if let Ok(f) = instance.get_typed_func::<(), ()>(&mut *store, name) {
+        f.call_async(&mut *store, ()).await.wt().with_context(|| name.to_string())?;
+        return Ok(0);
+    }
+    bail!("merged postgres missing {name}");
+}
+
+/// Simple-query `CHECKPOINT` wire message.
+pub fn encode_checkpoint() -> Vec<u8> {
+    encode_query("CHECKPOINT")
 }

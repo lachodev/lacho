@@ -608,6 +608,9 @@ impl Runtime {
         packet: &[u8],
     ) -> Result<Vec<u8>, ServeError> {
         self.admit(app_id)?;
+        if let Some(reply) = self.merged_engine_call(app_id, kind, packet)? {
+            return reply;
+        }
         let (lease, addon) = self.addon_lease(app_id, kind)?;
         let (result, used) = addon
             .lock()
@@ -618,15 +621,67 @@ impl Runtime {
         result.map_err(ServeError::Internal)
     }
 
+    /// The deployed guest has `kind` linked in (one wasm).
+    fn has_merged(&self, app_id: &str, kind: &str) -> bool {
+        let Ok(dir) = self.app_dir(app_id) else {
+            return false;
+        };
+        matches!(self.load_guest(app_id, &dir), Ok(Some(g)) if g.merged_kinds().contains(&kind))
+    }
+
+    /// Engine linked into the deployed guest: run the packet inside that
+    /// guest (full wake). `None` when the deploy has no such merged engine, so
+    /// the sibling addon serves it (e.g. before the first deploy).
+    fn merged_engine_call(
+        &self,
+        app_id: &str,
+        kind: &str,
+        packet: &[u8],
+    ) -> Result<Option<Result<Vec<u8>, ServeError>>, ServeError> {
+        if !self.has_merged(app_id, kind) {
+            return Ok(None);
+        }
+        let lease = self.checkout(app_id, WakeMode::Full)?;
+        let hub = lease.slot.warm.lock().expect("warm slot poisoned").socket_hub();
+        let result = match hub {
+            Some(hub) => hub
+                .engine_call(kind, packet.to_vec(), std::time::Duration::from_secs(120))
+                .map_err(|e| ServeError::Internal(anyhow::anyhow!("merged {kind}: {e}"))),
+            None => Err(ServeError::Internal(anyhow::anyhow!(
+                "merged {kind} needs a socket guest"
+            ))),
+        };
+        drop(lease);
+        Ok(Some(result))
+    }
+
     /// libSQL HTTP pipeline (`/v2/pipeline` body) against the app's SQLite.
     pub fn sqlite_execute(&self, app_id: &str, body: &[u8]) -> Result<Vec<u8>, ServeError> {
         self.admit(app_id)?;
-        let (lease, addon) = self.addon_lease(app_id, "sqlite")?;
-        let out = {
-            let mut a = addon.lock().expect("addon poisoned");
-            sqlite_job::handle_libsql(&mut a, body)
+        let out = if self.has_merged(app_id, "sqlite") {
+            let lease = self.checkout(app_id, WakeMode::Full)?;
+            let hub = lease.slot.warm.lock().expect("warm slot poisoned").socket_hub();
+            let out = match hub {
+                Some(hub) => sqlite_job::handle_libsql_with(
+                    &mut |req: &[u8]| {
+                        hub.engine_call("sqlite", req.to_vec(), std::time::Duration::from_secs(120))
+                            .map_err(|e| anyhow::anyhow!("merged sqlite: {e}"))
+                    },
+                    body,
+                ),
+                None => Err(anyhow::anyhow!("merged sqlite needs a socket guest")),
+            };
+            drop(lease);
+            out
+        } else {
+            let (lease, addon) = self.addon_lease(app_id, "sqlite")?;
+            let out = {
+                let mut a = addon.lock().expect("addon poisoned");
+                sqlite_job::handle_libsql(&mut a, body)
+            };
+            drop(lease);
+            out
         };
-        drop(lease);
         Ok(out.unwrap_or_else(|e| {
             json!({
                 "baton": null,

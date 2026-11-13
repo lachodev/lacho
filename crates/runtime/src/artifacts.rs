@@ -112,6 +112,7 @@ pub(crate) fn install(
     deploy_id: &str,
     stage: &Path,
     opts: &DeployOptions,
+    attached: &[String],
 ) -> Result<Manifest> {
     if !valid_deploy_id(deploy_id) {
         bail!("invalid deploy id `{deploy_id}`");
@@ -127,7 +128,7 @@ pub(crate) fn install(
     let built = (|| -> Result<Manifest> {
         let guest_src = stage.join("guest.wasm");
         let guest = if guest_src.is_file() {
-            Some(compile_guest(engine, linker, &guest_src, &release)?)
+            Some(compile_guest(engine, linker, &guest_src, &release, attached)?)
         } else {
             None
         };
@@ -185,13 +186,29 @@ pub(crate) fn install(
     Ok(manifest)
 }
 
+/// Raw guest as built, kept so a policy change can re-link engines.
+const GUEST_RAW: &str = "guest.raw.wasm";
+/// Addon kinds the release's guest.wasm was stitched for.
+const MERGED_FOR: &str = "merged.json";
+
 fn compile_guest(
     engine: &Engine,
     linker: &Linker<HostState>,
     src: &Path,
     release: &Path,
+    attached: &[String],
 ) -> Result<GuestManifest> {
     let raw = fs::read(src).with_context(|| format!("read {}", src.display()))?;
+    compile_raw(engine, linker, raw, release, attached)
+}
+
+fn compile_raw(
+    engine: &Engine,
+    linker: &Linker<HostState>,
+    raw: Vec<u8>,
+    release: &Path,
+    attached: &[String],
+) -> Result<GuestManifest> {
     if crate::component_guest::is_component(&raw) {
         let component = crate::component_guest::compile(engine, &raw)?;
         let runtime_id = hex::encode(Sha256::digest(&raw));
@@ -205,8 +222,13 @@ fn compile_guest(
             wasm_bytes: raw.len() as u64,
         });
     }
+    let mut attached: Vec<String> = attached.to_vec();
+    attached.sort();
+    attached.dedup();
+    fs::write(release.join(GUEST_RAW), &raw)?;
+    fs::write(release.join(MERGED_FOR), serde_json::to_vec(&attached)?)?;
     let stitched = match crate::merge::find_toolchain() {
-        Some(tc) => crate::merge::stitch_with_toolchain(&raw, &tc)
+        Some(tc) => crate::merge::stitch_with_toolchain(&raw, &tc, &attached)
             .with_context(|| format!("stitch addons from {}", tc.display()))?,
         None => raw,
     };
@@ -223,6 +245,41 @@ fn compile_guest(
         runtime_id,
         wasm_bytes: prepared.len() as u64,
     })
+}
+
+/// Re-link the current release's guest when the app's attached addons changed
+/// since it was stitched. Returns true when guest.wasm was rebuilt (the old
+/// memory image no longer matches the layout and is dropped).
+pub(crate) fn restitch_if_needed(
+    engine: &Engine,
+    linker: &Linker<HostState>,
+    app_dir: &Path,
+    attached: &[String],
+) -> Result<bool> {
+    let dir = current_dir(app_dir);
+    let raw_path = dir.join(GUEST_RAW);
+    if !raw_path.is_file() {
+        return Ok(false);
+    }
+    let mut want: Vec<String> = attached.to_vec();
+    want.sort();
+    want.dedup();
+    let had: Vec<String> = fs::read(dir.join(MERGED_FOR))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if had == want {
+        return Ok(false);
+    }
+    let raw = fs::read(&raw_path).with_context(|| format!("read {}", raw_path.display()))?;
+    let guest = compile_raw(engine, linker, raw, &dir, &want)?;
+    let path = dir.join("manifest.json");
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+    manifest.guest = Some(guest);
+    fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+    let _ = snapshot::invalidate(app_dir);
+    tracing::info!("{}: re-linked guest engines for {want:?}", app_dir.display());
+    Ok(true)
 }
 
 /// Load the current release's compiled guest. Recompiles when the cached
@@ -386,7 +443,7 @@ mod tests {
             spa: true,
             ..Default::default()
         };
-        let m = install(&engine, &linker, &app, "d1", &stage, &opts).unwrap();
+        let m = install(&engine, &linker, &app, "d1", &stage, &opts, &[]).unwrap();
         assert!(m.static_dir && m.spa && m.guest.is_none());
         assert_eq!(read_manifest(&app).unwrap().unwrap().deploy_id, "d1");
         assert_eq!(
@@ -397,12 +454,12 @@ mod tests {
         let stage = app.join("stage2");
         fs::create_dir_all(stage.join("static")).unwrap();
         fs::write(stage.join("static/index.html"), "<h1>v2</h1>").unwrap();
-        install(&engine, &linker, &app, "d2", &stage, &opts).unwrap();
+        install(&engine, &linker, &app, "d2", &stage, &opts, &[]).unwrap();
         assert_eq!(read_manifest(&app).unwrap().unwrap().deploy_id, "d2");
         let stage = app.join("stage3");
         fs::create_dir_all(stage.join("static")).unwrap();
         fs::write(stage.join("static/index.html"), "<h1>v3</h1>").unwrap();
-        install(&engine, &linker, &app, "d3", &stage, &opts).unwrap();
+        install(&engine, &linker, &app, "d3", &stage, &opts, &[]).unwrap();
         assert!(
             !app.join("releases/d1").exists(),
             "older releases are pruned"
@@ -428,6 +485,7 @@ mod tests {
             "good",
             &stage,
             &DeployOptions::default(),
+            &[],
         )
         .unwrap();
 
@@ -446,6 +504,7 @@ mod tests {
             "bad",
             &bad,
             &DeployOptions::default(),
+            &[],
         )
         .unwrap_err()
         .to_string();
@@ -468,6 +527,7 @@ mod tests {
             "d1",
             &stage,
             &DeployOptions::default(),
+            &[],
         )
         .unwrap_err()
         .to_string();

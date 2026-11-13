@@ -1,0 +1,113 @@
+--- a/pglite-wasm/interactive_one.c
++++ b/pglite-wasm/interactive_one.c
+@@ -27,7 +27,12 @@
+ __attribute__((export_name("get_buffer_addr")))
+ int
+ get_buffer_addr(int fd) {
++#if defined(__wasi__)
++    extern char pgl_cma[];
++    return (int)(&pgl_cma[0]) + ( get_buffer_size(fd) *fd);
++#else
+     return 1 + ( get_buffer_size(fd) *fd);
++#endif
+ }
+ 
+ __attribute__((export_name("get_channel")))
+@@ -445,6 +450,9 @@
+ #if defined(EMUL_CMA)
+     //  temp fix for -O0 but less efficient than literal
+     #define IO ((char *)(1+(int)cma_port))
++#elif defined(__wasi__)
++    extern char pgl_cma[];
++    #define IO (&pgl_cma[0])
+ #else
+     #define IO ((char *)(1))
+ #endif
+@@ -749,3 +757,79 @@
+ }
+ 
+ #undef PGL_LOOP
++
++#if defined(__wasi__)
++/* Lacho: in-module wire entry for one shared memory. The guest's
++ * `lacho_host.postgres_wire` import is linked straight to this export.
++ * Same contract as the host import: 0 ok, 2 = out too small (*n_out = need,
++ * caller retries with the same request and a bigger buffer; the reply is
++ * kept, the query does not run twice), -1 = bad args. */
++extern char pgl_cma[];
++static char *lacho_pending = NULL;
++static int lacho_pending_len = 0;
++static int lacho_pending_id = -1;
++static int lacho_pending_in = -1;
++
++static int lacho_deliver(char *out, int cap, int *n_out) {
++    *n_out = lacho_pending_len;
++    if (lacho_pending_len > cap)
++        return 2;
++    if (lacho_pending_len)
++        memcpy(out, lacho_pending, lacho_pending_len);
++    free(lacho_pending);
++    lacho_pending = NULL;
++    lacho_pending_len = 0;
++    lacho_pending_id = -1;
++    lacho_pending_in = -1;
++    return 0;
++}
++
++__attribute__((export_name("lacho_postgres_wire")))
++int
++lacho_postgres_wire(int id, const char *in, int len, char *out, int cap, int *n_out) {
++    if (len < 0 || cap < 0 || !n_out)
++        return -1;
++    if (lacho_pending && id == lacho_pending_id && len == lacho_pending_in)
++        return lacho_deliver(out, cap, n_out);
++    if (lacho_pending) {
++        free(lacho_pending);
++        lacho_pending = NULL;
++    }
++    /* request + 2-byte gap must fit the CMA zone */
++    if (len + 2 >= get_buffer_size(0))
++        return -1;
++    use_wire(1);
++    memcpy(pgl_cma, in, len);
++    interactive_write(len);
++    interactive_one();
++    int reply = interactive_read();
++    if (channel >= 0) {
++        *n_out = reply;
++        if (reply <= cap) {
++            if (reply)
++                memcpy(out, pgl_cma + 1 + len, reply);
++            return 0;
++        }
++        lacho_pending = malloc(reply ? reply : 1);
++        memcpy(lacho_pending, pgl_cma + 1 + len, reply);
++        lacho_pending_len = reply;
++    } else {
++        /* CMA overflowed: the whole reply was redirected to the socket file */
++        FILE *f = fopen(PGS_OUT, "r");
++        if (!f)
++            return -1;
++        fseek(f, 0, SEEK_END);
++        long size = ftell(f);
++        fseek(f, 0, SEEK_SET);
++        lacho_pending = malloc(size ? size : 1);
++        lacho_pending_len = (int)fread(lacho_pending, 1, size, f);
++        fclose(f);
++        unlink(PGS_OUT);
++        sockfiles = false;
++        channel = 0;
++    }
++    lacho_pending_id = id;
++    lacho_pending_in = len;
++    return lacho_deliver(out, cap, n_out);
++}
++#endif
+--- a/pglite-wasm/pgl_sjlj.c
++++ b/pglite-wasm/pgl_sjlj.c
+@@ -1,4 +1,4 @@
+-#if defined(__wasi__)
++#if defined(__wasi__) && !defined(__wasm_exception_handling__)
+     PDEBUG("# 2:" __FILE__ ": sjlj exception handler off");
+ #else
+ 	if (sigsetjmp(local_sigjmp_buf, 1) != 0)

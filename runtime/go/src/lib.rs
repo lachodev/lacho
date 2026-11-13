@@ -24,6 +24,8 @@ use lacho_core::builder::{CompileRequest, Language};
 mod embed;
 
 const SHIM: &str = include_str!("../shim/net_fake.go");
+/// sbrk that skips pages an addon engine grew in the shared memory.
+const MEM_WASM: &str = include_str!("../shim/mem_wasm.go");
 const KEEP_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
 
 #[derive(Debug, Clone)]
@@ -83,6 +85,14 @@ impl Language for GoLanguage {
         let fd_wasi = shim_dir.join("fd_wasip1.go");
         let fs_wasi = shim_dir.join("fs_wasip1.go");
         let stubs_wasm = shim_dir.join("stubs_wasm.go");
+        let mem_wasm = shim_dir.join("mem_wasm.go");
+        if tokio::fs::read_to_string(&mem_wasm).await.ok().as_deref() != Some(MEM_WASM) {
+            tokio::fs::write(&mem_wasm, MEM_WASM).await?;
+        }
+        let mem_sbrk = shim_dir.join("mem_sbrk.go");
+        write_mem_sbrk_overlay(&goroot, &mem_sbrk)?;
+        let os_wasm = shim_dir.join("os_wasm.go");
+        write_os_wasm_overlay(&goroot, &os_wasm)?;
         write_poll_overlay(&goroot, &fd_unix, &fd_wasi, &fs_wasi)?;
         write_stubs_overlay(&goroot, &stubs_wasm)?;
         let overlay = shim_dir.join("overlay.json");
@@ -93,6 +103,9 @@ impl Language for GoLanguage {
                 goroot.join("src/internal/poll/fd_wasip1.go").display().to_string(): fd_wasi.display().to_string(),
                 goroot.join("src/syscall/fs_wasip1.go").display().to_string(): fs_wasi.display().to_string(),
                 goroot.join("src/runtime/stubs_wasm.go").display().to_string(): stubs_wasm.display().to_string(),
+                goroot.join("src/runtime/mem_wasm.go").display().to_string(): mem_wasm.display().to_string(),
+                goroot.join("src/runtime/mem_sbrk.go").display().to_string(): mem_sbrk.display().to_string(),
+                goroot.join("src/runtime/os_wasm.go").display().to_string(): os_wasm.display().to_string(),
             }
         });
         tokio::fs::write(&overlay, serde_json::to_vec_pretty(&body)?).await?;
@@ -350,6 +363,69 @@ fn package_path(module: &Path, dir: &Path) -> anyhow::Result<String> {
     }
     if parts == 0 {
         return Ok(".".into());
+    }
+    Ok(out)
+}
+
+/// `mem_sbrk.go` with `lachoSyncBloc()` after every `lock(&memlock)`, so no
+/// path computes an address from a stale `bloc` after an engine grew memory.
+fn write_mem_sbrk_overlay(goroot: &Path, dest: &Path) -> anyhow::Result<()> {
+    let src_path = goroot.join("src/runtime/mem_sbrk.go");
+    let src = std::fs::read_to_string(&src_path)
+        .with_context(|| format!("read {}", src_path.display()))?;
+    let patched = patch_mem_sbrk(&src)?;
+    if std::fs::read_to_string(dest).ok().as_deref() != Some(patched.as_str()) {
+        std::fs::write(dest, patched).with_context(|| format!("write {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// Stock `osinit` claims every page that exists at startup
+/// (`blocMax = currentMemory`). With engines merged in, those pages past the
+/// Go heap start belong to them (Postgres boots and grows first), so the Go
+/// heap claims nothing up front and grows from `lachoAddonEnd`.
+fn write_os_wasm_overlay(goroot: &Path, dest: &Path) -> anyhow::Result<()> {
+    let src_path = goroot.join("src/runtime/os_wasm.go");
+    let src = std::fs::read_to_string(&src_path)
+        .with_context(|| format!("read {}", src_path.display()))?;
+    let patched = patch_os_wasm(&src)?;
+    if std::fs::read_to_string(dest).ok().as_deref() != Some(patched.as_str()) {
+        std::fs::write(dest, patched).with_context(|| format!("write {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+fn patch_os_wasm(src: &str) -> anyhow::Result<String> {
+    if src.contains("lachoAddonEnd") {
+        return Ok(src.to_string());
+    }
+    let line = "blocMax = uintptr(currentMemory()) * physPageSize";
+    let Some(at) = src.find(line) else {
+        bail!("os_wasm.go: no initial blocMax to patch");
+    };
+    let end = at + src[at..].find('\n').unwrap_or(src.len() - at);
+    let mut out = String::with_capacity(src.len() + 200);
+    out.push_str(&src[..end]);
+    out.push_str(
+        "\n\t// Lacho: engines share this memory past the Go heap start.\n\tif lachoAddonEnd != 0x4C4143484F524553 {\n\t\tblocMax = bloc\n\t}",
+    );
+    out.push_str(&src[end..]);
+    Ok(out)
+}
+
+fn patch_mem_sbrk(src: &str) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(src.len() + 256);
+    let mut sites = 0;
+    for line in src.split_inclusive('\n') {
+        out.push_str(line);
+        if line.trim() == "lock(&memlock)" && !src.contains("lachoSyncBloc()") {
+            let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+            out.push_str(&format!("{indent}lachoSyncBloc()\n"));
+            sites += 1;
+        }
+    }
+    if sites == 0 && !src.contains("lachoSyncBloc()") {
+        bail!("mem_sbrk.go has no memlock sites to patch");
     }
     Ok(out)
 }

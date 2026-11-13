@@ -1,0 +1,87 @@
+diff --git a/src/backend/utils/error/elog.c b/src/backend/utils/error/elog.c
+index 948bec8..01c9b77 100644
+--- a/src/backend/utils/error/elog.c
++++ b/src/backend/utils/error/elog.c
+@@ -348,12 +348,16 @@ errstart(int elevel, const char *domain)
+ 	ErrorData  *edata;
+ 	bool		output_to_server;
+ 	bool		output_to_client = false;
++#if defined(__EMSCRIPTEN__) || defined(__wasi__)
++#   warning "FIXME: error levels"
++#else
+ 	int			i;
+ 
+ 	/*
+ 	 * Check some cases in which we want to promote an error into a more
+ 	 * severe error.  None of this logic applies for non-error messages.
+ 	 */
++
+ 	if (elevel >= ERROR)
+ 	{
+ 		/*
+@@ -394,7 +398,7 @@ errstart(int elevel, const char *domain)
+ 		for (i = 0; i <= errordata_stack_depth; i++)
+ 			elevel = Max(elevel, errordata[i].elevel);
+ 	}
+-
++#endif
+ 	/*
+ 	 * Now decide whether we need to process this report at all; if it's
+ 	 * warning or less and not enabled for logging, just return false without
+@@ -539,7 +543,13 @@ errfinish(const char *filename, int lineno, const char *funcname)
+ 		 */
+ 
+ 		recursion_depth--;
++#if defined(__wasi__) && !defined(__wasm_exception_handling__)
++        /* Lacho: only without wasm sjlj; with it, ERROR unwinds like native. */
++        fprintf(stderr, "# 547: PG_RE_THROW(ERROR : %d) ignored\r\n", recursion_depth);
++        abort();
++#else
+ 		PG_RE_THROW();
++#endif
+ 	}
+ 
+ 	/* Emit the message to the right places */
+@@ -587,7 +597,11 @@ errfinish(const char *filename, int lineno, const char *funcname)
+ 		 * FATAL termination.  The postmaster may or may not consider this
+ 		 * worthy of panic, depending on which subprocess returns it.
+ 		 */
++#if defined(__EMSCRIPTEN__) || defined(__wasi__)
++        puts("# 600: proc_exit(FATAL) ignored\r\n");
++#else
+ 		proc_exit(1);
++#endif
+ 	}
+ 
+ 	if (elevel >= PANIC)
+@@ -697,6 +711,7 @@ errsave_finish(struct Node *context, const char *filename, int lineno,
+ 	 */
+ 	if (edata->elevel >= ERROR)
+ 	{
++puts("#712");
+ 		errfinish(filename, lineno, funcname);
+ 		pg_unreachable();
+ 	}
+diff --git a/src/include/c.h b/src/include/c.h
+index bc26c6a..72acfcc 100644
+--- a/src/include/c.h
++++ b/src/include/c.h
+@@ -1366,6 +1366,18 @@ typedef intptr_t sigjmp_buf[5];
+ #endif							/* __MINGW64__ */
+ #endif							/* WIN32 */
+ 
++/*
++ * Lacho: WASI with wasm exception-handling sjlj (-mllvm -wasm-enable-sjlj,
++ * -lsetjmp). wasi-libc has setjmp/longjmp but no sig* variants; WASI has no
++ * signal masks to save, so the plain pair is exact.
++ */
++#if defined(__wasi__) && defined(__wasm_exception_handling__)
++#include <setjmp.h>
++#define sigjmp_buf jmp_buf
++#define sigsetjmp(x,y) setjmp(x)
++#define siglongjmp longjmp
++#endif
++
+ /* /port compatibility functions */
+ #include "port.h"
+ 

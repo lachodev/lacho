@@ -282,7 +282,27 @@ impl Runtime {
         let Some(manifest) = artifacts::read_manifest(dir).map_err(ServeError::Internal)? else {
             return Ok(None);
         };
-        let Some(gm) = manifest.guest else {
+        if manifest.guest.is_none() {
+            return Ok(None);
+        }
+        // Engines follow the app's attached addons: re-link when they changed.
+        let attached = self.attached_kinds(dir);
+        let relinked = artifacts::restitch_if_needed(
+            &self.inner.engine,
+            &self.inner.guest_linker,
+            dir,
+            &attached,
+        )
+        .map_err(ServeError::Internal)?;
+        let manifest = if relinked {
+            self.inner.guests.lock().expect("guests poisoned").remove(app_id);
+            artifacts::read_manifest(dir)
+                .map_err(ServeError::Internal)?
+                .ok_or_else(|| ServeError::Internal(anyhow::anyhow!("manifest vanished")))?
+        } else {
+            manifest
+        };
+        let Some(gm) = manifest.guest.clone() else {
             return Ok(None);
         };
         if let Some(hit) = self

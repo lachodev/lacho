@@ -123,6 +123,9 @@ pub(crate) struct Inner {
     pub workers: workers::Workers,
 }
 
+/// Tables in a guest with every engine linked in (guest, SQLite, Valkey, Postgres).
+const ONE_WASM_TABLES: u32 = 4;
+
 pub fn build_engine(max_instances: u32) -> Result<Engine> {
     let mut config = Config::new();
     config.wasm_component_model(true);
@@ -147,7 +150,12 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     let modules = max_instances.saturating_mul(4);
     pool.total_core_instances(modules);
     pool.total_memories(max_instances);
-    pool.total_tables(modules);
+    // One-wasm guests carry a funcref table per merged engine: guest +
+    // SQLite + Valkey + Postgres.
+    pool.max_tables_per_module(ONE_WASM_TABLES);
+    // Postgres alone is ~25k functions; the merged vmctx is ~1.2MiB.
+    pool.max_core_instance_size(2 * 1024 * 1024);
+    pool.total_tables(modules.saturating_mul(ONE_WASM_TABLES));
     pool.total_gc_heaps(modules);
     pool.max_memory_size(WASM32_MAX_LINEAR_MEMORY as usize);
     pool.max_unused_warm_slots(max_instances);
@@ -286,6 +294,13 @@ impl Runtime {
     // Deploys
     // ------------------------------------------------------------------
 
+    /// Addon kinds attached to the app (its effective policy).
+    pub(crate) fn attached_kinds(&self, app_dir: &Path) -> Vec<String> {
+        policy::effective(app_dir, self.inner.cfg.defaults.clone())
+            .map(|l| l.addons.iter().map(|a| a.kind.clone()).collect())
+            .unwrap_or_default()
+    }
+
     /// Install a staged build as the live release. See [`artifacts`] for the layout.
     pub fn deploy(
         &self,
@@ -295,6 +310,7 @@ impl Runtime {
         opts: &DeployOptions,
     ) -> Result<Manifest> {
         let dir = self.app_dir(app_id)?;
+        let attached = self.attached_kinds(&dir);
         let manifest = artifacts::install(
             &self.inner.engine,
             &self.inner.guest_linker,
@@ -302,6 +318,7 @@ impl Runtime {
             deploy_id,
             stage,
             opts,
+            &attached,
         )?;
         self.inner
             .guests

@@ -39,6 +39,7 @@ struct HubInner {
     dump: DumpState,
     next_id: u32,
     closed: bool,
+    engine: VecDeque<EngineJob>,
 }
 
 enum DumpState {
@@ -52,6 +53,16 @@ pub(crate) enum WaitKind {
     Closed,
     Ready,
     Dump,
+    /// An engine merged into the guest (Postgres) has host jobs to run.
+    Engine,
+}
+
+/// One addon-protocol packet for an engine merged into the guest. Run by the
+/// guest's own `wait` import, on its store, between guest steps.
+pub(crate) struct EngineJob {
+    pub kind: String,
+    pub packet: Vec<u8>,
+    pub reply: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
 }
 
 enum Job {
@@ -116,6 +127,7 @@ impl SockHub {
                 dump: DumpState::Idle,
                 next_id: 0,
                 closed: false,
+                engine: VecDeque::new(),
             }),
             cv: Condvar::new(),
             ready: tokio::sync::Notify::new(),
@@ -155,6 +167,40 @@ impl SockHub {
     fn wake_waiters(&self) {
         self.cv.notify_all();
         self.ready.notify_waiters();
+    }
+
+    /// Run `packet` on the engine merged into this guest; blocks the caller
+    /// (a request thread) until the guest's `wait` serves it.
+    pub(crate) fn engine_call(
+        &self,
+        kind: &str,
+        packet: Vec<u8>,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<u8>, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut g = self.inner.lock().expect("socket hub poisoned");
+            if g.closed {
+                return Err("guest is closed".into());
+            }
+            g.engine.push_back(EngineJob { kind: kind.to_string(), packet, reply: tx });
+        }
+        self.wake_waiters();
+        wake_guest_sleep();
+        match rx.recv_timeout(timeout) {
+            Ok(r) => r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err("merged engine did not answer in time".into())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("guest stopped before the engine answered".into())
+            }
+        }
+    }
+
+    pub(crate) fn take_engine_jobs(&self) -> Vec<EngineJob> {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        g.engine.drain(..).collect()
     }
 
     pub(crate) fn request_dump(&self) {
@@ -437,6 +483,9 @@ impl SockHub {
     pub(crate) fn wait_kind(&self) -> WaitKind {
         let mut g = self.inner.lock().expect("socket hub poisoned");
         loop {
+            if !g.engine.is_empty() && !g.closed {
+                return WaitKind::Engine;
+            }
             let dump = matches!(g.dump, DumpState::Wanted);
             let jobs = g.jobs.values().any(|job| matches!(job, Job::Running));
             let dials = g
@@ -472,6 +521,9 @@ impl SockHub {
             tokio::pin!(notified);
             {
                 let mut g = self.inner.lock().expect("socket hub poisoned");
+                if !g.engine.is_empty() && !g.closed {
+                    return WaitKind::Engine;
+                }
                 let dump = matches!(g.dump, DumpState::Wanted);
                 let jobs = g.jobs.values().any(|job| matches!(job, Job::Running));
                 let dials = g
@@ -673,6 +725,7 @@ impl SockHub {
             return;
         }
         g.closed = true;
+        g.engine.clear();
         for item in g.queue.drain(..) {
             let _ = item.done.send(Err("app stopped".into()));
         }

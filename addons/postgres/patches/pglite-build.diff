@@ -1,0 +1,83 @@
+diff --git a/pglite-REL_17_4_WASM/build.sh b/pglite-REL_17_4_WASM/build.sh
+index b5f9907..80dfdb0 100755
+--- a/pglite-REL_17_4_WASM/build.sh
++++ b/pglite-REL_17_4_WASM/build.sh
+@@ -36,7 +36,8 @@ PGINC=" -I${BUILD_PATH}/src/include \
+ -I${PGSRC}/src/include -I${PGSRC}/src/interfaces/libpq -I${PGSRC}/src"
+ 
+ 
+-GLOBAL_BASE_B=$(python3 -c "print(${CMA_MB}*1024*1024)")
++# Lacho: placement base is independent of CMA size (CMA is a static array).
++GLOBAL_BASE_B=${PG_GLOBAL_BASE:-$(python3 -c "print(${CMA_MB}*1024*1024)")}
+ 
+ 
+ if $WASI
+@@ -94,14 +95,28 @@ ________________________________________________________
+          -c wasm-build/sdk_port-wasi/sdk_port-wasi-dlfcn.c \
+          -Wno-incompatible-pointer-types
+         then
+-            COPTS="$LOPTS" ${CC} ${CC_PGLITE} -ferror-limit=1 -Wl,--global-base=${GLOBAL_BASE_B} -o ${PG_DIST}/pglite.wasi \
++            # Lacho: import+export memory and place data at GLOBAL_BASE so the
++            # guest can keep low addresses and merge without sliding.
++            COPTS="$LOPTS" ${CC} ${CC_PGLITE} -ferror-limit=1 \
++             -Wl,--import-memory -Wl,--export-memory \
++             -Wl,--global-base=${GLOBAL_BASE_B} -Wl,--export=__heap_base -Wl,--export=__heap_end \
++             -Wl,--export=__data_end -o ${PG_DIST}/pglite.wasi \
+              -nostartfiles ${PGINC} ${BUILD_PATH}/pglite.o \
+              ${BUILD_PATH}/sdk_port-wasi.o \
+              $LINKER $LIBPGCORE \
+              $LINK_ICU \
+              ${PG_BUILD}/${BUILD}/src/backend/snowball/libdict_snowball.a \
+              ${PG_BUILD}/${BUILD}/src/pl/plpgsql/src/libplpgsql.a \
+-             -lxml2 -lz
++             -lxml2 -lz -lsetjmp
++            # Lacho: clang 19 emits legacy EH opcodes; Wasmtime runs the
++            # standard (exnref) form. Translate only, no other optimization.
++            if [ -f ${PG_DIST}/pglite.wasi ]
++            then
++                ${SDKROOT}/emsdk/upstream/bin/wasm-opt -g --all-features --translate-to-exnref \
++                 ${PG_DIST}/pglite.wasi -o ${PG_DIST}/pglite.exnref.wasi \
++                 && mv ${PG_DIST}/pglite.exnref.wasi ${PG_DIST}/pglite.wasi \
++                 || { echo "wasm-opt --translate-to-exnref failed"; rm -f ${PG_DIST}/pglite.wasi; }
++            fi
+         else
+             echo "compilation of libpglite ${BUILD} support failed"
+         fi
+diff --git a/wasm-build.sh b/wasm-build.sh
+index de209db..b81dd07 100755
+--- a/wasm-build.sh
++++ b/wasm-build.sh
+@@ -218,7 +218,9 @@ export CC_PGLITE="-DPYDK=1 -DPG_PREFIX=${PGROOT} -I${PGROOT}/include -DCMA_MB=${
+ 
+ if $WASI
+ then
+-    export WASI_CFLAGS="-D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL --target=wasm32-wasip1 -D__wasilibc_use_wasip1" # -mllvm -wasm-enable-sjlj"
++    # Lacho: real setjmp/longjmp (wasm exception handling) so elog(ERROR)
++    # unwinds inside Postgres instead of trapping the whole module.
++    export WASI_CFLAGS="-D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_SIGNAL --target=wasm32-wasip1 -D__wasilibc_use_wasip1 -mllvm -wasm-enable-sjlj"
+     export CC_PGLITE="$WASI_CFLAGS $CC_PGLITE"
+ fi
+ 
+diff --git a/wasm-build/build-pgcore.sh b/wasm-build/build-pgcore.sh
+index 702f481..4c76f94 100755
+--- a/wasm-build/build-pgcore.sh
++++ b/wasm-build/build-pgcore.sh
+@@ -112,7 +112,9 @@ else
+         UUID=""
+ 
+  # -lwasi-emulated-signal -D_WASI_EMULATED_SIGNAL -lwasi-emulated-getpid -D_WASI_EMULATED_GETPID
+-        WASM_LDFLAGS="-lwasi-emulated-mman -lwasi-emulated-pthread -lwasi-emulated-process-clocks"
++        # Lacho: wasm sjlj runtime (__c_longjmp tag, __wasm_setjmp) at the end of every link.
++        WASM_LIBS="-lsetjmp"
++        WASM_LDFLAGS="-lwasi-emulated-mman -lwasi-emulated-pthread -lwasi-emulated-process-clocks -lsetjmp"
+         WASM_CFLAGS="-I${WASISDK}/hotfix -DSDK_PORT=${PREFIX}/include/sdk_port-wasi.c ${COMMON_CFLAGS} -D_WASI_EMULATED_PTHREAD -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS"
+         export MAIN_MODULE=""
+ 
+@@ -210,6 +212,7 @@ END
+      CONFIG_SITE="${PGROOT}/config.site" \
+      CFLAGS="$WASM_CFLAGS" \
+      LDFLAGS="$WASM_LDFLAGS" \
++     LIBS="${WASM_LIBS:-}" \
+      emconfigure $CNF --with-template=$BUILD
+     then
+         echo configure ok

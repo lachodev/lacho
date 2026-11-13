@@ -19,6 +19,47 @@ does not interpret addon-specific schemas.
 Postgres uses the same sibling slot and `addon_call` routing. The vendored
 `pglite.wasi` speaks libpglite (`pgl_initdb`); the host maps `wire` / `sql`.
 
+## One wasm (guest + engines in one module, one memory)
+
+Socket guests (Go) that import `lacho_host.{sqlite_exec,valkey_wire,postgres_wire}`
+get the engines **linked into the guest module at deploy** (`crates/runtime/src/merge.rs`
+`stitch`). Calls are in-module: pointers are addresses in the shared memory, nothing
+is copied between heaps and there is no host hop. Layout (`ENGINE_BAND`):
+
+| range | owner |
+|---|---|
+| `[0, 64 MiB)` | guest data, stack and initial heap |
+| `[64, 72) MiB` | SQLite (`lacho-sqlite.placed.wasm`) |
+| `[72, 80) MiB` | Valkey (`lacho-valkey.placed.wasm`) |
+| `[80 MiB, __heap_end)` | Postgres (`lacho-postgres.own.wasm`, our own build) |
+| after that | grown heaps (Go heap starts at the last engine's `__heap_end`) |
+
+Each engine is linked with `--import-memory --global-base=<slot> --initial-memory=<slot end>`
+so its libc heap never reaches the next slot. If any engine is not in its slot or the
+guest's memory reaches 64 MiB, **nothing** is merged and all engines stay siblings.
+
+```bash
+./build-placed.sh                  # SQLite + Valkey into their slots
+./postgres/build-pglite.sh         # our Postgres (Docker, wasi-sdk 25, ~20 min)
+./postgres/install-pglite.sh       # → .toolchain/lacho-postgres.own.wasm + pglite-own-prefix
+```
+
+Postgres is built from Electric's `pglite-build` tree with: a real CMA array
+(`pgl_cma`) instead of "memory address 1", an in-module `lacho_postgres_wire`
+export, and **real setjmp/longjmp** (`-mllvm -wasm-enable-sjlj -lsetjmp`, then
+`wasm-opt --translate-to-exnref` for Wasmtime's exception handling), so
+`elog(ERROR)` unwinds inside Postgres instead of trapping the module.
+
+The Go runtime is patched by overlay (`runtime/go`): `osinit` does not claim
+pages past the Go heap start, and every `mem_sbrk.go` path syncs `bloc` with the
+true memory end, so Go never hands out pages an engine grew.
+
+Merged engines keep their data dirs and mounts (`/sqlite`, `/valkey`,
+`/tmp/pglite/base`); their siblings are not opened for that app. Gateway,
+console and libSQL HTTP calls run inside the guest's `wait` on its own store.
+Before an idle dump the host flushes them (Valkey `save`, SQLite `checkpoint`,
+Postgres `CHECKPOINT`).
+
 ## Resource accounting
 
 - Guest and addon execution are charged to the same per-request fuel budget.
