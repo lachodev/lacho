@@ -1473,3 +1473,133 @@ func main() {
     assert_eq!(second, "2", "idle restore must keep the counter");
     assert!(cold, "sleep must drop the warm slot");
 }
+
+/// One wasm, full idle cycle: a Go app with SQLite, Valkey and Postgres linked
+/// into its module writes to all three, sleeps (memory image), wakes hot with
+/// its data, keeps writing, then reloads (no image) and boots cold from files.
+#[tokio::test]
+async fn a_merged_go_app_sleeps_wakes_and_reloads_with_all_addons() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/gin-app");
+    let stage = tmp("gin-idle-stage");
+    let env = HashMap::new();
+    let cache = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-gin");
+    let out = SourceBuilder::new(cache.clone())
+        .language(Arc::new(GoLanguage::new(cache, Some(GoConfig::default()))))
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "gin-idle",
+            deploy_id: "d",
+            project_root: &fixture,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap();
+    let toolchain = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+    let mut addons = HashMap::new();
+    for kind in ["sqlite", "valkey", "postgres"] {
+        addons.insert(kind.to_string(), toolchain.join(format!("lacho-{kind}.wasm")));
+    }
+    let root = tmp("gin-idle-run");
+    let opts = out.options.clone();
+    std::thread::spawn(move || {
+        let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: root.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: addons,
+            module_cache: Some(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+        })
+        .unwrap();
+        rt.bind_app("gin-idle", "org").unwrap();
+        rt.set_policy(
+            "gin-idle",
+            &lacho_runtime::AppLimits {
+                addons: Some(
+                    ["sqlite", "valkey", "postgres"]
+                        .into_iter()
+                        .map(lacho_runtime::AddonSpec::new)
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.deploy("gin-idle", "d1", &stage, &opts).unwrap();
+        let serve = |method: &str, path: &str, body: &str| {
+            let reply = rt
+                .serve(
+                    "gin-idle",
+                    lacho_runtime::Request {
+                        method: method.into(),
+                        path: path.into(),
+                        query: String::new(),
+                        headers: vec![("host".into(), "gin-idle.test".into())],
+                        body: body.as_bytes().to_vec(),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+            (
+                reply.status,
+                String::from_utf8_lossy(&reply.body).into_owned(),
+                reply.meta.cold,
+            )
+        };
+        let state = |serve: &dyn Fn(&str, &str, &str) -> (u16, String, bool)| {
+            (
+                serve("GET", "/api/notes", "").1,
+                serve("GET", "/api/pg/notes", "").1,
+                serve("GET", "/api/kv/color", "").1,
+            )
+        };
+
+        // Hot: write to all three engines.
+        let r = serve("POST", "/api/notes", "sql-one");
+        assert_eq!(r.0, 200, "{}", r.1);
+        assert_eq!(serve("POST", "/api/pg/notes", "pg-one").1, r#"{"id":1}"#);
+        assert_eq!(serve("POST", "/api/kv/color", "blue").1, "1");
+        let before = state(&serve);
+        assert_eq!(before, (r#"["sql-one"]"#.into(), r#"["pg-one"]"#.into(), "blue".into()));
+
+        // Idle: memory image of guest + engines. Wake restores it.
+        rt.sleep("gin-idle");
+        let (status, body, cold) = serve("GET", "/api/pg/notes", "");
+        assert!(cold, "sleep must drop the warm slot");
+        assert_eq!((status, body.as_str()), (200, r#"["pg-one"]"#), "postgres after wake");
+        assert_eq!(state(&serve), before, "all engines after wake");
+
+        // Keep writing after the wake.
+        let r = serve("POST", "/api/notes", "sql-two");
+        assert_eq!(r.0, 200, "{}", r.1);
+        assert_eq!(serve("POST", "/api/pg/notes", "pg-two").1, r#"{"id":2}"#);
+        assert_eq!(serve("POST", "/api/kv/color", "red").1, "2");
+
+        // Sleep and wake twice more: images keep chaining.
+        rt.sleep("gin-idle");
+        assert_eq!(
+            state(&serve),
+            (r#"["sql-one","sql-two"]"#.into(), r#"["pg-one","pg-two"]"#.into(), "red".into()),
+            "second wake"
+        );
+
+        // Reload: no image, cold boot from the engines' files.
+        rt.reload("gin-idle");
+        let (_, _, cold) = serve("GET", "/api/notes", "");
+        assert!(cold, "reload boots fresh");
+        assert_eq!(
+            state(&serve),
+            (r#"["sql-one","sql-two"]"#.into(), r#"["pg-one","pg-two"]"#.into(), "red".into()),
+            "files after reload"
+        );
+        assert_eq!(serve("POST", "/api/pg/notes", "pg-three").1, r#"{"id":3}"#);
+        rt.shutdown();
+    })
+    .join()
+    .unwrap();
+}

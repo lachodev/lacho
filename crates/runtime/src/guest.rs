@@ -645,11 +645,21 @@ fn dump_socket_store(
     store: &mut Store<HostState>,
     instance: &Instance,
 ) -> Result<Option<Vec<u8>>> {
+    // Engines linked into the guest hold open fds (SQLite db, Postgres
+    // relations) in the image; the fd table must come back with it.
+    let file_table = store
+        .data_mut()
+        .wasi
+        .save_file_table()
+        .context("save guest file table")?
+        .into_iter()
+        .map(snapshot::SavedFd::from_wasi)
+        .collect::<Vec<_>>();
     let mut meta = snapshot::SnapshotMeta {
         deploy_id: store.data().deploy_id.clone(),
         runtime_id: store.data().runtime_id.clone(),
         labels: Default::default(),
-        file_table: Vec::new(),
+        file_table,
     };
     meta.set_label(LABEL_XFER_PTR, store.data().cabi_xfer_ptr as i64);
     meta.set_label(LABEL_XFER_CAP, store.data().cabi_xfer_cap as i64);
@@ -1875,6 +1885,14 @@ fn restore_socket_guest(
             meta.runtime_id,
             runtime_id
         );
+        return Ok(false);
+    }
+    // Re-open the fds the image refers to before its memory comes back; if a
+    // file is gone, boot cold instead of resuming with dangling fds.
+    let saved: Vec<_> = meta.file_table.iter().map(|fd| fd.to_wasi()).collect();
+    if let Err(e) = store.data_mut().wasi.restore_file_table(&saved) {
+        tracing::warn!("{app}: guest file table restore failed ({e}); booting cold");
+        let _ = snapshot::invalidate(durable);
         return Ok(false);
     }
     snapshot::restore(store, instance, &snap)?;

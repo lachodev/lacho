@@ -1554,7 +1554,14 @@ pub async fn open_merged_async<T: Send>(
     let pgdata = data_dir.join("pglite").join("base");
     let cluster_exists = pgdata.join("PG_VERSION").is_file();
     let started = std::time::Instant::now();
-    if !after_restore {
+    if after_restore {
+        // The guest image holds the running backend: memory, globals, every
+        // table and the fd table. Re-running pgl_initdb would chdir("/") out
+        // of PGDATA, so nothing is called.
+        tracing::info!("[lacho-postgres] merged resume from image");
+        return Ok(());
+    }
+    {
         let ctors = instance
             .get_typed_func::<(), ()>(&mut *store, &format!("{p}__wasm_call_ctors"))
             .ok()

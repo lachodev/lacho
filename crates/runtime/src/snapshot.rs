@@ -237,6 +237,13 @@ pub fn with_snapshot_exports(wasm: &[u8]) -> Result<Vec<u8>> {
     if table_count > 0 && !existing.contains_key(&(1, 0)) {
         extras.push(("__indirect_function_table".to_string(), 1, 0));
     }
+    // Engines linked into the guest bring their own funcref tables; the image
+    // must hold every table, not just the guest's.
+    for t in 1..table_count {
+        if !existing.contains_key(&(1, t)) {
+            extras.push((format!("__lacho_table_{t}"), 1, t));
+        }
+    }
     for idx in &mutable_defined {
         if !existing.contains_key(&(3, *idx)) {
             extras.push((format!("__lacho_global_{idx}"), 3, *idx));

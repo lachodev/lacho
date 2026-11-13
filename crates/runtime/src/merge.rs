@@ -412,7 +412,53 @@ pub fn merge_into_with(
     if data_count > 0 {
         module.section(&data);
     }
+    // Function names survive the merge: snapshot exports find the Go resume
+    // entry and poller by name, and backtraces stay readable.
+    let mut names = wasm_encoder::NameMap::new();
+    let mut named: Vec<(u32, String)> = Vec::new();
+    for (side, wasm, prefix) in [(0usize, guest, ""), (1usize, addon, addon_prefix.unwrap_or(""))] {
+        for (old, name) in function_names(wasm)? {
+            if let Some(&new) = maps.func[side].get(old as usize) {
+                if new != u32::MAX {
+                    named.push((new, format!("{prefix}{name}")));
+                }
+            }
+        }
+    }
+    named.sort_by_key(|(i, _)| *i);
+    named.dedup_by_key(|(i, _)| *i);
+    for (i, name) in &named {
+        names.append(*i, name);
+    }
+    if !named.is_empty() {
+        let mut section = wasm_encoder::NameSection::new();
+        section.functions(&names);
+        module.section(&section);
+    }
     Ok(module.finish())
+}
+
+/// `(function index, name)` from the module's `name` section.
+fn function_names(wasm: &[u8]) -> Result<Vec<(u32, String)>> {
+    let mut out = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm) {
+        let Payload::CustomSection(custom) = payload? else {
+            continue;
+        };
+        let wasmparser::KnownCustom::Name(reader) = custom.as_known() else {
+            continue;
+        };
+        for sub in reader {
+            let Ok(wasmparser::Name::Function(map)) = sub else {
+                continue;
+            };
+            for naming in map {
+                let naming = naming?;
+                out.push((naming.index, naming.name.to_string()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn merge_sqlite(guest: &[u8], sqlite: &[u8]) -> Result<Vec<u8>> {
@@ -1423,6 +1469,29 @@ mod tests {
             mem.data(&store).to_vec()
         };
         assert!(image(&original) == image(&folded), "memory image changed");
+    }
+
+    /// Snapshot exports find Go's resume entry by name: names must survive.
+    #[test]
+    fn merge_keeps_function_names() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+        let Ok(valkey) = std::fs::read(root.join("lacho-valkey.placed.wasm")) else {
+            eprintln!("skip: placed valkey");
+            return;
+        };
+        let guest = wat::parse_str(
+            r#"
+            (module
+              (import "lacho_host" "valkey_wire"
+                (func $vk (param i32 i32 i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func $runtime.lachoResume (export "x") (result i32) i32.const 0))
+            "#,
+        )
+        .unwrap();
+        let merged = merge_valkey(&guest, &valkey).unwrap();
+        let names = function_names(&merged).unwrap();
+        assert!(names.iter().any(|(_, n)| n == "runtime.lachoResume"), "guest name lost");
     }
 
     #[test]
