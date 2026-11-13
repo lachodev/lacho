@@ -182,16 +182,22 @@ impl StdoutStream for LogCapture {
     }
 }
 
+/// The guest's memory: its own, or the app's shared one (threaded module).
+fn guest_memory(caller: &mut Caller<'_, HostState>) -> wasmtime::Result<crate::addons::shared::EngineMemory> {
+    match caller.get_export("memory") {
+        Some(wasmtime::Extern::Memory(m)) => Ok(crate::addons::shared::EngineMemory::Own(m)),
+        Some(wasmtime::Extern::SharedMemory(m)) => Ok(crate::addons::shared::EngineMemory::Shared(m)),
+        _ => Err(wasmtime::Error::msg("guest has no memory export")),
+    }
+}
+
 fn guest_bytes(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime::Result<Vec<u8>> {
     if len < 0 {
         return Err(wasmtime::Error::msg("negative length"));
     }
-    let memory = caller
-        .get_export("memory")
-        .and_then(|e| e.into_memory())
-        .ok_or_else(|| wasmtime::Error::msg("guest has no memory export"))?;
+    let memory = guest_memory(caller)?;
     let mut out = vec![0u8; len as usize];
-    memory.read(&*caller, ptr as usize, &mut out)?;
+    memory.read(&*caller, ptr as u32 as usize, &mut out).map_err(wasmtime::Error::from_anyhow)?;
     Ok(out)
 }
 
@@ -710,7 +716,7 @@ fn note_guest(caller: &mut Caller<'_, HostState>) {
     let hub = caller.data().hub.clone();
     let logs = caller.data().logs.clone();
     let durable = caller.data().durable_dir.clone();
-    if let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+    if let Ok(memory) = guest_memory(caller) {
         hub.set_memory(memory.data_size(&*caller) as u64);
     }
     let text = logs.take();
@@ -728,11 +734,8 @@ fn write_guest(caller: &mut Caller<'_, HostState>, ptr: i32, bytes: &[u8]) -> wa
     if ptr < 0 {
         return Err(wasmtime::Error::msg("negative pointer"));
     }
-    let memory = caller
-        .get_export("memory")
-        .and_then(|e| e.into_memory())
-        .ok_or_else(|| wasmtime::Error::msg("guest has no memory export"))?;
-    memory.write(&mut *caller, ptr as usize, bytes)?;
+    let memory = guest_memory(caller)?;
+    memory.write(&mut *caller, ptr as u32 as usize, bytes).map_err(wasmtime::Error::from_anyhow)?;
     Ok(())
 }
 
@@ -780,6 +783,21 @@ pub(crate) fn validate_module(linker: &Linker<HostState>, module: &Module) -> Re
             }
         }
     }
+    if imports_shared_memory(module) {
+        let store = scratch_store(module.engine());
+        let mut linker = linker.clone();
+        let memory = wasmtime::SharedMemory::new(
+            module.engine(),
+            wasmtime::MemoryType::shared(shared_memory_min(module) as u32, crate::merge::SHARED_MAX_PAGES as u32),
+        )
+        .wt()?;
+        linker.define(&store, "env", "memory", memory).wt()?;
+        linker
+            .instantiate_pre(module)
+            .wt()
+            .context("guest imports something Lacho does not provide")?;
+        return Ok(());
+    }
     linker
         .instantiate_pre(module)
         .wt()
@@ -790,7 +808,55 @@ pub(crate) fn validate_module(linker: &Linker<HostState>, module: &Module) -> Re
 /// A compiled guest for one deploy.
 pub(crate) enum GuestCode {
     Core(InstancePre<HostState>),
+    /// A socket guest on the app's shared memory: linked per wake, with that
+    /// wake's `SharedMemory` as `env.memory`.
+    Shared {
+        module: Module,
+        linker: Linker<HostState>,
+    },
     Command(wasmtime::component::Component),
+}
+
+/// The module imports a shared `env.memory` (deployed onto the app's
+/// shared memory, see [`crate::merge::prepare_shared_guest`]).
+pub(crate) fn imports_shared_memory(module: &Module) -> bool {
+    module.imports().any(|i| {
+        i.module() == "env"
+            && i.name() == "memory"
+            && i.ty().memory().is_some_and(|m| m.is_shared())
+    })
+}
+
+/// Pages the module's shared `env.memory` import asks for.
+pub(crate) fn shared_memory_min(module: &Module) -> u64 {
+    module
+        .imports()
+        .find_map(|i| (i.module() == "env" && i.name() == "memory").then(|| i.ty().memory().map(|m| m.minimum())).flatten())
+        .unwrap_or(0)
+}
+
+/// A store only for checking that a shared guest links (deploy time).
+fn scratch_store(engine: &Engine) -> Store<HostState> {
+    Store::new(
+        engine,
+        HostState {
+            wasi: WasiCtxBuilder::new().build_p1(),
+            memory_budget: AppMemoryBudget::new(usize::MAX),
+            cabi_xfer_ptr: 0,
+            cabi_xfer_cap: 0,
+            next_op: 0,
+            max_output: 0,
+            turn: Turn::default(),
+            hub: crate::sock::SockHub::new(None, std::env::temp_dir()),
+            logs: LogCapture::default(),
+            app_id: String::new(),
+            durable_dir: PathBuf::new(),
+            deploy_id: String::new(),
+            runtime_id: String::new(),
+            instance: None,
+            resume_sp: None,
+        },
+    )
 }
 
 pub(crate) struct LoadedGuest {
@@ -978,19 +1044,63 @@ impl Warm {
             .filter(|spec| !merged.contains(&spec.kind.as_str()))
             .cloned()
             .collect();
-        let addons = Arc::new(
-            AddonBundle::wake_all(
-                engine,
-                addon_modules,
-                durable_dir,
-                app_id,
-                &deploy_id,
-                &sibling_specs,
-                &budget.fork(),
+        // Socket guest on the app's shared memory: the engines are their own
+        // instances (worker threads) on that same memory.
+        let shared = guest.as_ref().and_then(|g| g.shared_module().cloned());
+        let (addons, app_memory, restore_images) = match &shared {
+            Some(module) => {
+                let restore = restore_images
+                    && shared_images_ready(durable_dir, guest.as_deref(), &sibling_specs);
+                if !restore {
+                    // A partial set of images is not one app state.
+                    let _ = snapshot::invalidate(durable_dir);
+                }
+                let wake = |restore: bool| -> Result<(AddonBundle, crate::addons::AppMemory)> {
+                    let app = new_app_memory(engine, module, addon_modules, &sibling_specs, restore)?;
+                    let bundle = AddonBundle::wake_shared(
+                        engine,
+                        module,
+                        &guest.as_ref().expect("shared guest").runtime_id,
+                        addon_modules,
+                        durable_dir,
+                        app_id,
+                        &sibling_specs,
+                        &budget.fork(),
+                        &app,
+                        restore,
+                    )?;
+                    Ok((bundle, app))
+                };
+                let (bundle, app, restore) = match off_tokio(|| wake(restore)) {
+                    Ok((b, a)) => (b, a, restore),
+                    Err(e) if restore => {
+                        tracing::warn!("{app_id}: engine images did not restore ({e:#}); starting cold");
+                        let _ = snapshot::invalidate(durable_dir);
+                        let (b, a) = off_tokio(|| wake(false)).with_context(|| format!("wake engines for {app_id}"))?;
+                        (b, a, false)
+                    }
+                    Err(e) => return Err(e).with_context(|| format!("wake engines for {app_id}")),
+                };
+                (Arc::new(bundle), Some(app), restore)
+            }
+            None => (
+                Arc::new(
+                    AddonBundle::wake_all(
+                        engine,
+                        addon_modules,
+                        durable_dir,
+                        app_id,
+                        &deploy_id,
+                        &sibling_specs,
+                        &budget.fork(),
+                        restore_images,
+                    )
+                    .with_context(|| format!("wake addons for {app_id}"))?,
+                ),
+                None,
                 restore_images,
-            )
-            .with_context(|| format!("wake addons for {app_id}"))?,
-        );
+            ),
+        };
         addons::inject_env(&mut env, &limits.addons);
         let ops = Arc::new(OpEnv {
             app_id: app_id.to_string(),
@@ -1011,6 +1121,7 @@ impl Warm {
                     env,
                     &ops,
                     restore_images,
+                    app_memory,
                 )
                 .inspect_err(|_| addons.prepare_drop())?,
             ),
@@ -1241,7 +1352,8 @@ impl Warm {
 
     /// Flush addon files (RDB, Postgres checkpoint, SQLite WAL) without sleeping.
     pub(crate) fn flush_addons(&mut self) -> Result<()> {
-        self.addons.flush_files()
+        let addons = &self.addons;
+        off_tokio(|| addons.flush_files())
     }
 
     /// Dump guest + addon images. `None` when cancelled, stopped, or while
@@ -1251,10 +1363,30 @@ impl Warm {
         deploy_id: &str,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<Vec<(PathBuf, Vec<u8>)>>> {
+        off_tokio(|| self.dump_images_here(deploy_id, cancel))
+    }
+
+    fn dump_images_here(
+        &mut self,
+        deploy_id: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<Vec<(PathBuf, Vec<u8>)>>> {
         if self.closed || !self.is_quiet() {
             return Ok(None);
         }
         let mut files = Vec::new();
+        // Engines on the app's shared memory keep their state (Postgres's open
+        // files among it) in the guest's memory image. Flush them first, then
+        // record their fds and globals, and take the memory image last, so
+        // every part is the same moment.
+        let shared = self.addons.any_shared();
+        if shared {
+            self.addons.flush_files()?;
+            match self.addons.dump_all(&self.durable_dir, deploy_id, cancel)? {
+                None => return Ok(None),
+                Some(more) => files.extend(more),
+            }
+        }
         if let Some(g) = self.guest.as_mut() {
             if let Some(sdk) = g.sdk.as_mut() {
                 let mut meta = snapshot::SnapshotMeta {
@@ -1284,9 +1416,11 @@ impl Warm {
                 }
             }
         }
-        match self.addons.dump_all(&self.durable_dir, deploy_id, cancel)? {
-            None => return Ok(None),
-            Some(more) => files.extend(more),
+        if !shared {
+            match self.addons.dump_all(&self.durable_dir, deploy_id, cancel)? {
+                None => return Ok(None),
+                Some(more) => files.extend(more),
+            }
         }
         Ok(Some(files))
     }
@@ -1294,7 +1428,8 @@ impl Warm {
     /// Clean shutdown of addons. Call only once the slot left the warm set.
     pub(crate) fn prepare_drop(&mut self) {
         self.close(None);
-        self.addons.prepare_drop();
+        let addons = &self.addons;
+        off_tokio(|| addons.prepare_drop());
     }
 }
 
@@ -1320,9 +1455,60 @@ impl LoadedGuest {
     pub(crate) fn merged_kinds(&self) -> Vec<&'static str> {
         match &self.code {
             GuestCode::Core(pre) => crate::addons::merged::kinds(pre.module()),
+            GuestCode::Shared { module, .. } => crate::addons::merged::kinds(module),
             _ => Vec::new(),
         }
     }
+
+    /// Socket guest deployed onto the app's shared memory.
+    pub(crate) fn shared_module(&self) -> Option<&Module> {
+        match &self.code {
+            GuestCode::Shared { module, .. } => Some(module),
+            _ => None,
+        }
+    }
+}
+
+/// A shared-memory app restores only as a whole: the guest's image (with the
+/// memory bytes) for this deploy and every engine's image.
+fn shared_images_ready(durable: &Path, guest: Option<&LoadedGuest>, specs: &[crate::limits::AddonSpec]) -> bool {
+    let Some(guest) = guest else {
+        return false;
+    };
+    let snap = snapshot::image_path(durable, "guest");
+    let Ok(meta) = snapshot::peek_meta(&snap) else {
+        return false;
+    };
+    meta.deploy_id == guest.deploy_id
+        && meta.runtime_id == guest.runtime_id
+        && specs.iter().all(|s| snapshot::image_path(durable, &s.kind).is_file())
+}
+
+/// The app's shared memory, as large as the guest's and every engine's import.
+fn new_app_memory(
+    engine: &Engine,
+    guest: &Module,
+    modules: &crate::addons::AddonModules,
+    specs: &[crate::limits::AddonSpec],
+    restore: bool,
+) -> Result<crate::addons::AppMemory> {
+    // The threaded module's import already spans the guest and every engine.
+    let _ = (modules, specs);
+    let min = shared_memory_min(guest);
+    let memory = wasmtime::SharedMemory::new(
+        engine,
+        wasmtime::MemoryType::shared(min as u32, crate::merge::SHARED_MAX_PAGES as u32),
+    )
+    .wt()
+    .context("create the app's shared memory")?;
+    Ok(crate::addons::AppMemory {
+        memory,
+        gate: if restore {
+            crate::addons::MemoryGate::closed()
+        } else {
+            crate::addons::MemoryGate::open()
+        },
+    })
 }
 
 /// Data dir of a Postgres engine merged into the guest (same as the sibling's).
@@ -1350,6 +1536,9 @@ fn app_wasi_with(
     // stall every other guest on that lane.
     builder.allow_blocking_current_thread(blocking);
     builder.stdout(logs.clone()).stderr(logs);
+    if guest_stderr_to_host() {
+        builder.inherit_stdout().inherit_stderr();
+    }
     builder
         .preopened_dir(&files, ".", FsPerms::ReadWrite)
         .wt()
@@ -1390,7 +1579,24 @@ impl GuestInstance {
         env: HashMap<String, String>,
         ops: &Arc<OpEnv>,
         restore_images: bool,
+        app_memory: Option<crate::addons::AppMemory>,
     ) -> Result<Self> {
+        if let GuestCode::Shared { module, linker } = &loaded.code {
+            let app = app_memory.context("shared-memory guest without the app's memory")?;
+            return spawn_socket_guest(
+                GuestLink::Shared {
+                    module: module.clone(),
+                    linker: linker.clone(),
+                    app,
+                },
+                loaded,
+                app_id,
+                durable_dir,
+                budget,
+                ops,
+                restore_images,
+            );
+        }
         let GuestCode::Core(pre) = &loaded.code else {
             let GuestCode::Command(component) = &loaded.code else {
                 unreachable!();
@@ -1406,7 +1612,7 @@ impl GuestInstance {
         };
         if is_socket_guest(pre.module()) {
             return spawn_socket_guest(
-                pre.clone(),
+                GuestLink::Pre(pre.clone()),
                 loaded,
                 app_id,
                 durable_dir,
@@ -1695,8 +1901,28 @@ fn spawn_command_guest(
     })
 }
 
+/// How a socket guest is linked.
+pub(crate) enum GuestLink {
+    Pre(InstancePre<HostState>),
+    /// On the app's shared memory, with its restore gate.
+    Shared {
+        module: Module,
+        linker: Linker<HostState>,
+        app: crate::addons::AppMemory,
+    },
+}
+
+impl GuestLink {
+    fn module(&self) -> &Module {
+        match self {
+            Self::Pre(pre) => pre.module(),
+            Self::Shared { module, .. } => module,
+        }
+    }
+}
+
 fn spawn_socket_guest(
-    pre: InstancePre<HostState>,
+    pre: GuestLink,
     loaded: &LoadedGuest,
     app_id: &str,
     durable_dir: &Path,
@@ -1745,7 +1971,16 @@ fn spawn_socket_guest(
 
 /// Exit status 0 is the guest leaving after the host closed it (idle sleep).
 /// Any other stop is a failure.
+/// `LACHO_GUEST_STDERR=1`: guest stdout/stderr and stop reasons also go to
+/// the host's stderr (local debugging; app logs are unchanged otherwise).
+fn guest_stderr_to_host() -> bool {
+    std::env::var_os("LACHO_GUEST_STDERR").is_some_and(|v| v == "1")
+}
+
 fn note_guest_stop(durable: &Path, err: &anyhow::Error) {
+    if guest_stderr_to_host() {
+        eprintln!("[lacho] guest stopped: {err:#}");
+    }
     if err.chain().any(|cause| {
         cause
             .downcast_ref::<wasmtime_wasi::I32Exit>()
@@ -1769,7 +2004,7 @@ impl Drop for SocketStop {
 }
 
 async fn run_socket_guest(
-    pre: InstancePre<HostState>,
+    pre: GuestLink,
     budget: AppMemoryBudget,
     durable: PathBuf,
     app: String,
@@ -1808,15 +2043,30 @@ async fn run_socket_guest(
     let _ = store.set_fuel(CALL_FUEL);
     store.epoch_deadline_trap();
     store.set_epoch_deadline(u64::MAX / 4);
-    let instance = pre
-        .instantiate_async(&mut store)
-        .await
-        .wt()
-        .context("instantiate guest")?;
+    let instance = match &pre {
+        GuestLink::Pre(pre) => pre.instantiate_async(&mut store).await,
+        GuestLink::Shared { module, linker, app } => {
+            let mut linker = linker.clone();
+            linker.define(&store, "env", "memory", app.memory.clone())?;
+            linker.instantiate_async(&mut store, module).await
+        }
+    }
+    .wt()
+    .context("instantiate guest")?;
     store.data_mut().instance = Some(instance);
     let app_id = store.data().app_id.clone();
     let restored =
         restore_images && restore_socket_guest(&mut store, &instance, &durable, &deploy_id, &runtime_id)?;
+    if let GuestLink::Shared { app, .. } = &pre {
+        // The engines were woken for this decision: restored from their images
+        // (gate closed until the bytes are back) or cold (gate open).
+        if restore_images && !restored {
+            app.gate.set_failed();
+            let _ = snapshot::invalidate(&durable);
+            bail!("{app_id}: the app's memory image did not restore; next wake starts cold");
+        }
+        app.gate.set_open();
+    }
     if merged_pg {
         // Postgres lives in this module's memory: boot it before the guest
         // dials 5432 (or re-attach it after a memory image restore).
@@ -1907,6 +2157,9 @@ async fn run_socket_guest(
                     return Ok(());
                 }
                 let text = format!("{e:#}").to_ascii_lowercase();
+                if guest_stderr_to_host() {
+                    eprintln!("[lacho] guest call ended: {e:#}");
+                }
                 if text.contains("exit") || text.contains("fuel") {
                     return Ok(());
                 }
@@ -2016,4 +2269,13 @@ mod tests {
         assert!(GuestFailure::classify(other).poisons_instance());
         assert!(!GuestFailure::BadReply(anyhow!("x")).poisons_instance());
     }
+}
+
+/// Engine stores use synchronous WASI, which panics on a tokio runtime thread
+/// (it nests `block_on`). Run `f` on a plain scoped thread when called there.
+fn off_tokio<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return f();
+    }
+    std::thread::scope(|s| s.spawn(f).join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
 }

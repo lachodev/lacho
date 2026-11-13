@@ -382,6 +382,11 @@ pub fn merge_into_with(
         (None, Some(ss)) => Some(maps.func[1][ss as usize]),
         (None, None) => None,
     };
+    // A threaded module runs each engine's constructors on that engine's own
+    // thread (its libc reads its own preopens there), not in the shared start.
+    if let (Some(prefix), Some(ss)) = (addon_prefix, s.start) {
+        exports.export(&format!("{prefix}__lacho_start"), wasm_encoder::ExportKind::Func, maps.func[1][ss as usize]);
+    }
 
     let mut module = Module::new();
     module.section(&types);
@@ -494,6 +499,89 @@ pub fn merged_kinds_of(exports: impl Iterator<Item = String>) -> Vec<&'static st
 pub fn merge_postgres(guest: &[u8], postgres: &[u8]) -> Result<Vec<u8>> {
     let own = rename_imports(postgres, "wasi_snapshot_preview1", PG_OWN_WASI, PG_WASI_MODULE)?;
     merge_into_with(guest, &own, "postgres_wire", "lacho_postgres_wire", Some(PG_EXPORT_PREFIX))
+}
+
+/// The engine build linked at `kind`'s band slot, when the toolchain has it.
+pub fn placed_engine_path(toolchain: &std::path::Path, kind: &str) -> Option<std::path::PathBuf> {
+    let name = match kind {
+        "sqlite" => "lacho-sqlite.placed.wasm",
+        "valkey" => "lacho-valkey.placed.wasm",
+        "postgres" => POSTGRES_OWN_WASM,
+        _ => return None,
+    };
+    let path = toolchain.join(name);
+    path.is_file().then_some(path)
+}
+
+fn slot_of(kind: &str) -> Option<(u64, u64)> {
+    match kind {
+        "sqlite" => Some(SQLITE_SLOT),
+        "valkey" => Some(VALKEY_SLOT),
+        "postgres" => Some(POSTGRES_SLOT),
+        _ => None,
+    }
+}
+
+/// Import the guest keeps when an engine is linked for threads: the call
+/// leaves the guest's thread and runs on the engine's.
+const KEEP_HOST_IMPORT: &str = "__lacho_keep_host_import__";
+
+/// Deploy a socket guest as one module for several threads: the attached
+/// engines are linked in (prefixed exports `sqlite:`, `valkey:`, `pg:`), the
+/// guest keeps its `sqlite_exec` / `valkey_wire` / `postgres_wire` host calls,
+/// and [`thread_ready`] makes the module run on one shared memory. The app's
+/// thread serves requests; each engine runs from this same module on a thread
+/// of its own, so a database call never blocks the app. Unchanged when an
+/// attached engine has no placed build or the guest reaches the band.
+pub fn prepare_shared_guest(guest: &[u8], toolchain: &std::path::Path, attached: &[String]) -> Result<Vec<u8>> {
+    let kinds: Vec<&str> = attached
+        .iter()
+        .map(String::as_str)
+        .filter(|k| slot_of(k).is_some())
+        .collect();
+    if kinds.is_empty() || !crate::guest::wasm_is_socket_guest(guest) {
+        return Ok(guest.to_vec());
+    }
+    let mut engines = Vec::new();
+    let mut end = 0u64;
+    for kind in &kinds {
+        let Some(path) = placed_engine_path(toolchain, kind) else {
+            tracing::warn!("threads: no placed `{kind}` build; engines keep their own memories");
+            return Ok(guest.to_vec());
+        };
+        let wasm = std::fs::read(&path)?;
+        let slot = slot_of(kind).expect("slot");
+        if !engine_in_slot(&wasm, slot) {
+            tracing::warn!("threads: `{kind}` is not linked in its slot {slot:?}; engines keep their own memories");
+            return Ok(guest.to_vec());
+        }
+        end = end.max(placed_end(&wasm)?);
+        engines.push((*kind, wasm));
+    }
+    if !guest_below_band(guest)? {
+        tracing::warn!("threads: guest memory reaches the engine band; engines keep their own memories");
+        return Ok(guest.to_vec());
+    }
+    let mut out = guest.to_vec();
+    for (kind, wasm) in &engines {
+        out = match *kind {
+            "sqlite" => merge_into_with(&out, wasm, KEEP_HOST_IMPORT, "lacho_sqlite_query", Some(SQLITE_EXPORT_PREFIX))?,
+            "valkey" => merge_into_with(&out, wasm, KEEP_HOST_IMPORT, "lacho_valkey_wire", Some(VALKEY_EXPORT_PREFIX))?,
+            "postgres" => {
+                let pg = crate::addons::pglite::patch_shared_buffers(wasm, crate::addons::pglite::DEFAULT_SHARED_BUFFERS)?;
+                let own = rename_imports(&pg, "wasi_snapshot_preview1", PG_OWN_WASI, PG_WASI_MODULE)?;
+                merge_into_with(&out, &own, KEEP_HOST_IMPORT, "lacho_postgres_wire", Some(PG_EXPORT_PREFIX))?
+            }
+            _ => unreachable!(),
+        };
+    }
+    let _ = patch_addon_end(&mut out, end.max(guest_static_end(guest)?));
+    thread_ready(&out)
+}
+
+/// A module made by [`thread_ready`]: one module for every thread of an app.
+pub fn is_threaded(module: &wasmtime::Module) -> bool {
+    module.get_export("__lacho_init_memory").is_some()
 }
 
 /// Pages of every app's shared memory (4 GiB, the wasm32 limit). Shared
@@ -1899,9 +1987,6 @@ mod tests {
         linker_a.define(&store_a, "env", "memory", memory.clone()).unwrap();
         let a = linker_a.instantiate(&mut store_a, &module).expect("thread A");
         a.get_typed_func::<(), ()>(&mut store_a, "__lacho_init_memory").unwrap().call(&mut store_a, ()).unwrap();
-        if let Ok(start) = a.get_typed_func::<(), ()>(&mut store_a, "__lacho_start") {
-            start.call(&mut store_a, ()).unwrap();
-        }
 
         // Thread B: Postgres, from the same module, on the same memory.
         let (engine_b, module_b, memory_b, dir_b, jobs_b) = (engine.clone(), module.clone(), memory.clone(), dir.clone(), jobs.clone());
@@ -1916,8 +2001,28 @@ mod tests {
             let mut linker_b = linker_b;
             linker_b.define(&store_b, "env", "memory", memory_b).unwrap();
             let b = linker_b.instantiate(&mut store_b, &module_b).expect("thread B");
+            // Postgres's constructors run on its own thread.
+            b.get_typed_func::<(), ()>(&mut store_b, "pg:__lacho_start").expect("pg start export").call(&mut store_b, ()).unwrap();
             let opened = crate::addons::pglite::open_prefixed(&mut store_b, &b, &dir_b, false, PG_EXPORT_PREFIX)
                 .map_err(|e| format!("{e:#}"));
+            // The engine path production uses (file transport), then CHECKPOINT.
+            let opened = opened.and_then(|()| {
+                let pgdata = dir_b.join("pglite").join("base");
+                let abi = crate::addons::pglite::abi_of(&mut store_b, &b, &pgdata, PG_EXPORT_PREFIX).ok_or("abi")?;
+                for sql in ["CREATE TABLE IF NOT EXISTS f (id int)", "INSERT INTO f VALUES (1)", "CHECKPOINT"] {
+                    let req = lacho_addon_protocol::encode_call(&lacho_addon_protocol::Call {
+                        method: "sql".into(),
+                        args: lacho_addon_protocol::Value::Map(vec![("sql".into(), lacho_addon_protocol::Value::Text(sql.as_bytes().to_vec()))]),
+                    })
+                    .unwrap();
+                    let reply = crate::addons::pglite::handle_call(&mut store_b, &abi, &req).map_err(|e| format!("{sql}: {e:#}"))?;
+                    let text = String::from_utf8_lossy(&reply).into_owned();
+                    if text.contains("PANIC") || text.contains("ERROR") {
+                        return Err(format!("{sql}: {text}"));
+                    }
+                }
+                Ok(())
+            });
             let failed = opened.is_err();
             ready_tx.send(opened).unwrap();
             if failed {
@@ -1970,6 +2075,11 @@ mod tests {
             q.push(0);
             q
         };
+        // What an idle dump runs first.
+        let cp = query("CREATE TABLE IF NOT EXISTS t (id int); INSERT INTO t VALUES (1); CHECKPOINT");
+        let id = submit(&mut store_a, &cp);
+        let reply = finish(&mut store_a, id, &cp);
+        assert!(!String::from_utf8_lossy(&reply).contains("PANIC") && reply.first() != Some(&b'E'), "{:?}", String::from_utf8_lossy(&reply));
         let sq = query("SELECT 41 + 1 AS answer");
         let id = submit(&mut store_a, &sq);
         let reply = finish(&mut store_a, id, &sq);
@@ -2000,6 +2110,71 @@ mod tests {
         drop(linker_a);
         let _ = worker;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A guest's defined memory and an engine's imported one both become the
+    /// app's shared `env.memory` import and validate.
+    #[test]
+    fn share_memory_turns_memories_into_one_shared_import() {
+        let guest = wat::parse_str(
+            r#"(module (import "x" "f" (func)) (memory (export "memory") 3) (data (i32.const 16) "hi")
+               (func (export "_start")))"#,
+        )
+        .unwrap();
+        let engine_wasm = wat::parse_str(r#"(module (import "env" "memory" (memory 2)) (func (export "f")))"#).unwrap();
+        let no_imports = wat::parse_str(r#"(module (memory (export "memory") 1) (func (export "g")))"#).unwrap();
+        let engine = crate::build_engine(2).unwrap();
+        for (w, min) in [(&guest, 3), (&engine_wasm, 2), (&no_imports, 1)] {
+            let shared = share_memory(w).unwrap();
+            assert_eq!(import_min_pages(&shared), Some(min));
+            let m = WtModule::from_binary(&engine, &shared).expect("validate shared");
+            let ty = m
+                .imports()
+                .find(|i| i.module() == "env" && i.name() == "memory")
+                .unwrap()
+                .ty()
+                .unwrap_memory()
+                .clone();
+            assert!(ty.is_shared());
+        }
+    }
+
+    /// The shared-memory model: a guest (async store) and an engine (sync
+    /// store, another OS thread) import one SharedMemory and see each other's
+    /// writes while both run.
+    #[test]
+    fn guest_and_engine_threads_share_one_memory() {
+        let engine = crate::build_engine(2).expect("engine");
+        let mem = wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(2, 1024)).unwrap();
+        let wat = r#"
+            (module
+              (import "env" "memory" (memory 2 1024 shared))
+              (func (export "put") (param i32 i32) (i32.atomic.store (local.get 0) (local.get 1)))
+              (func (export "get") (param i32) (result i32) (i32.atomic.load (local.get 0)))
+              (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0))))
+        "#;
+        let module = WtModule::new(&engine, wat).unwrap();
+        // Engine thread: sync store, writes 7 at 0x100 and grows memory.
+        let (e2, m2, mem2) = (engine.clone(), module.clone(), mem.clone());
+        let engine_thread = std::thread::spawn(move || {
+            let mut store = Store::new(&e2, ());
+            store.set_epoch_deadline(u64::MAX / 4);
+            let inst = wasmtime::Instance::new(&mut store, &m2, &[mem2.into()]).unwrap();
+            inst.get_typed_func::<(i32, i32), ()>(&mut store, "put").unwrap().call(&mut store, (0x100, 7)).unwrap();
+            inst.get_typed_func::<i32, i32>(&mut store, "grow").unwrap().call(&mut store, 3).unwrap()
+        });
+        let old = engine_thread.join().unwrap();
+        assert_eq!(old, 2);
+        // Guest: async store on a tokio runtime, sees the engine's write and size.
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let mut store = Store::new(&engine, ());
+            store.set_epoch_deadline(u64::MAX / 4);
+            let inst = wasmtime::Instance::new_async(&mut store, &module, &[mem.clone().into()]).await.unwrap();
+            let got = inst.get_typed_func::<i32, i32>(&mut store, "get").unwrap().call_async(&mut store, 0x100).await.unwrap();
+            assert_eq!(got, 7);
+        });
+        assert_eq!(mem.size(), 5);
     }
 
     #[test]

@@ -6,8 +6,8 @@ package runtime
 
 import "unsafe"
 
-// Lacho: engines merged into this module (SQLite, Valkey, Postgres) grow the
-// shared linear memory with their own allocators. Every mem_sbrk.go path
+// Lacho: engines on the app's shared memory (SQLite, Valkey, Postgres, each on
+// its own thread) grow it with their own allocators, concurrently with Go. Every mem_sbrk.go path
 // calls lachoSyncBloc under memlock before it reads bloc, so pages an engine
 // grew are never handed out; sbrk then keeps its stock contract (returns the
 // old bloc, contiguous).
@@ -21,24 +21,32 @@ func lachoSyncBloc() {
 }
 
 func sbrk(n uintptr) unsafe.Pointer {
-	bl := bloc
 	n = memRound(n)
-	if bl+n > blocMax {
+	for {
+		bl := bloc
+		if bl+n <= blocMax {
+			bloc += n
+			return unsafe.Pointer(bl)
+		}
 		grow := (bl + n - blocMax) / physPageSize
 		size := growMemory(int32(grow))
 		if size < 0 {
 			return nil
 		}
-		if uintptr(size)*physPageSize != blocMax {
-			// Someone grew memory since lachoSyncBloc: never hand out
-			// foreign pages.
-			return nil
+		if uintptr(size)*physPageSize == blocMax {
+			resetMemoryDataView()
+			blocMax = bl + n
+			bloc += n
+			return unsafe.Pointer(bl)
 		}
+		// An engine on another thread grew the shared memory between the
+		// sync and this grow. Ours are the pages after its: continue there
+		// (our old tail [bl, blocMax) cannot be extended any more).
 		resetMemoryDataView()
-		blocMax = bl + n
+		start := uintptr(size) * physPageSize
+		bloc = start
+		blocMax = start + grow*physPageSize
 	}
-	bloc += n
-	return unsafe.Pointer(bl)
 }
 
 // Implemented in src/runtime/sys_wasm.s

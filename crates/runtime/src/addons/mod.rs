@@ -11,6 +11,8 @@
 
 mod instance;
 pub(crate) mod merged;
+pub(crate) mod shared;
+pub use shared::{AppMemory, MemoryGate};
 pub(crate) mod pglite;
 mod pgwire;
 
@@ -74,6 +76,9 @@ impl LiveAddon for NamedAddonHandle {
 pub struct AddonBundle {
     live: Vec<Arc<dyn LiveAddon>>,
     by_kind: HashMap<String, SharedAddon>,
+    /// Last memory size seen per kind. An engine busy with a query holds its
+    /// lock; size reads must not wait for it.
+    sizes: Mutex<HashMap<String, usize>>,
 }
 
 impl AddonBundle {
@@ -81,6 +86,7 @@ impl AddonBundle {
         Self {
             live: Vec::new(),
             by_kind: HashMap::new(),
+            sizes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -104,6 +110,84 @@ impl AddonBundle {
         };
         let (result, fuel) = addon.call_packet(packet, u64::MAX / 4);
         (result.map_err(|e| format!("{e:#}")), fuel)
+    }
+
+    /// Wake every engine as a thread of the guest's threaded module, on the
+    /// app's shared memory. `restore`: each engine's globals, tables and fds
+    /// come from `image/<kind>.snap` and the bytes with the guest's image
+    /// (behind the memory gate); else the first engine writes the module's
+    /// data and runs its start code once, then every engine opens its files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wake_shared(
+        engine: &Engine,
+        module: &Module,
+        runtime_id: &str,
+        modules: &AddonModules,
+        durable_dir: &Path,
+        app_id: &str,
+        specs: &[AddonSpec],
+        memory_budget: &AppMemoryBudget,
+        app_memory: &AppMemory,
+        restore: bool,
+    ) -> Result<Self> {
+        let mut engines = Vec::new();
+        for spec in specs {
+            let kind = spec.kind.as_str();
+            let data_dir = AddonInstance::data_dir(durable_dir, kind);
+            // The Postgres prefix tree matches our own build.
+            let prefix = if kind == "postgres" {
+                crate::merge::find_toolchain()
+                    .map(|tc| tc.join(crate::merge::POSTGRES_OWN_PREFIX))
+                    .filter(|p| p.is_dir())
+            } else {
+                modules.get(kind).and_then(|l| l.prefix_dir())
+            };
+            let svc = if restore {
+                AddonInstance::wake_shared_from_snapshot(
+                    engine,
+                    module,
+                    kind,
+                    data_dir,
+                    &snapshot::image_path(durable_dir, kind),
+                    runtime_id,
+                    prefix.as_deref(),
+                    memory_budget.fork(),
+                    app_memory,
+                )?
+            } else {
+                AddonInstance::instantiate_on(
+                    engine,
+                    module,
+                    kind,
+                    data_dir,
+                    runtime_id,
+                    prefix.as_deref(),
+                    memory_budget.fork(),
+                    app_memory,
+                )?
+            };
+            engines.push((kind.to_string(), svc));
+        }
+        if !restore {
+            if let Some((_, first)) = engines.first_mut() {
+                first.init_shared_memory()?;
+            }
+            for (kind, svc) in &mut engines {
+                svc.run_own_start().with_context(|| format!("{app_id}: start {kind}"))?;
+                svc.open_cold().with_context(|| format!("{app_id}: open {kind}"))?;
+            }
+        }
+        let mut bundle = Self::empty();
+        for (kind, svc) in engines {
+            tracing::info!("{app_id}: engine {kind} on its own thread of the app's module (restored={restore})");
+            let shared = Arc::new(Mutex::new(svc));
+            bundle.live.push(Arc::new(NamedAddonHandle {
+                kind: kind.clone(),
+                shared: Arc::clone(&shared),
+            }));
+            bundle.by_kind.insert(kind, shared);
+        }
+        Ok(bundle)
     }
 
     /// Wake every addon declared on the app. Restores `image/<kind>.snap`
@@ -230,6 +314,13 @@ impl AddonBundle {
         Ok(Some(out))
     }
 
+    /// Some engine runs on the app's shared memory (threaded module).
+    pub fn any_shared(&self) -> bool {
+        self.by_kind
+            .values()
+            .any(|a| a.lock().map(|a| a.is_shared()).unwrap_or(false))
+    }
+
     /// Flush every live addon onto its files. The slot stays warm.
     pub fn flush_files(&self) -> Result<()> {
         for shared in self.by_kind.values() {
@@ -252,16 +343,21 @@ impl AddonBundle {
 
     /// Per-kind wasm heap sizes (sorted). Idle / dropped addons are absent.
     pub fn memory_by_kind(&self) -> Vec<(String, usize)> {
+        let mut sizes = self.sizes.lock().expect("addon sizes poisoned");
         let mut parts: Vec<(String, usize)> = self
             .by_kind
             .iter()
             .map(|(kind, svc)| {
-                (
-                    kind.clone(),
-                    svc.lock()
-                        .map(|inst| inst.linear_memory_bytes())
-                        .unwrap_or(0),
-                )
+                // Never wait on a busy engine: use the last size seen.
+                let bytes = match svc.try_lock() {
+                    Ok(inst) => {
+                        let n = inst.linear_memory_bytes();
+                        sizes.insert(kind.clone(), n);
+                        n
+                    }
+                    Err(_) => sizes.get(kind).copied().unwrap_or(0),
+                };
+                (kind.clone(), bytes)
             })
             .collect();
         parts.sort_by(|a, b| a.0.cmp(&b.0));
@@ -295,11 +391,18 @@ pub struct LoadedAddon {
     pub module: Module,
     pub runtime_id: String,
     pub wasm_path: PathBuf,
+    /// Linked at its slot of the engine band, importing the app's shared memory.
+    pub shared: bool,
 }
 
 impl LoadedAddon {
     pub fn prefix_dir(&self) -> Option<PathBuf> {
-        let prefix = self.wasm_path.parent()?.join("pglite-prefix");
+        let name = if self.shared && self.wasm_path.file_name().is_some_and(|n| n == crate::merge::POSTGRES_OWN_WASM) {
+            crate::merge::POSTGRES_OWN_PREFIX
+        } else {
+            "pglite-prefix"
+        };
+        let prefix = self.wasm_path.parent()?.join(name);
         prefix.is_dir().then_some(prefix)
     }
 }
@@ -308,11 +411,18 @@ impl LoadedAddon {
 #[derive(Clone, Default)]
 pub struct AddonModules {
     modules: HashMap<String, LoadedAddon>,
+    /// Placed engines on the app's shared memory, by kind.
+    shared: HashMap<String, LoadedAddon>,
 }
 
 impl AddonModules {
     pub fn get(&self, kind: &str) -> Option<&LoadedAddon> {
         self.modules.get(kind)
+    }
+
+    /// The engine linked at its band slot, importing the app's shared memory.
+    pub fn get_shared(&self, kind: &str) -> Option<&LoadedAddon> {
+        self.shared.get(kind)
     }
 
     pub fn kinds(&self) -> impl Iterator<Item = &str> {
@@ -348,10 +458,12 @@ impl AddonModules {
                     module,
                     runtime_id,
                     wasm_path: path.clone(),
+                    shared: false,
                 },
             );
         }
-        Ok(Self { modules })
+        let shared = HashMap::new();
+        Ok(Self { modules, shared })
     }
 }
 
@@ -384,6 +496,7 @@ fn resolve_addon_module(
     let raw = fs::read(&loaded.wasm_path)
         .with_context(|| format!("read {}", loaded.wasm_path.display()))?;
     let patched = pglite::patch_shared_buffers(&raw, &size)?;
+    let patched = if loaded.shared { crate::merge::share_memory(&patched)? } else { patched };
     let (module, runtime_id) = crate::snapshot::module_from_bytes(engine, &patched)
         .with_context(|| format!("compile postgres shared_buffers={size}"))?;
     Ok(ResolvedAddon {

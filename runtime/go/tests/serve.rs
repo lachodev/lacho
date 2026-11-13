@@ -1532,6 +1532,11 @@ async fn a_merged_go_app_sleeps_wakes_and_reloads_with_all_addons() {
         )
         .unwrap();
         rt.deploy("gin-idle", "d1", &stage, &opts).unwrap();
+        // One module for every thread: engines linked in, data written once.
+        let deployed = std::fs::read(root.join("data/org/gin-idle/current/guest.wasm")).unwrap();
+        for marker in ["__lacho_init_memory", "pg:pgl_initdb", "sqlite:lacho_addon_call", "valkey:lacho_addon_call"] {
+            assert!(deployed.windows(marker.len()).any(|w| w == marker.as_bytes()), "{marker} missing from the deployed module");
+        }
         let serve = |method: &str, path: &str, body: &str| {
             let reply = rt
                 .serve(

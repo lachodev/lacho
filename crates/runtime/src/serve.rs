@@ -146,6 +146,22 @@ impl Runtime {
     /// addon snapshots. The next HTTP restores. Call after a new deploy so
     /// the user does not wait out `main` on the first click.
     pub(crate) fn prepare_boot(&self, app_id: &str) -> Result<(), ServeError> {
+        // A socket guest boots into its accept loop and the image is taken at
+        // its first idle `wait`. No request reaches the app's handlers: a
+        // fake `GET /` would run its side effects (and they would live on in
+        // the image).
+        let lease = self.checkout(app_id, WakeMode::Full)?;
+        if !lease.slot.has_guest {
+            return Err(ServeError::NotDeployed);
+        }
+        let hub = lease.slot.warm.lock().expect("warm slot poisoned").socket_hub();
+        if let Some(hub) = hub {
+            if !self.persist_boot(app_id) && hub.closed() {
+                return Err(ServeError::Guest(GuestFailure::Stopped));
+            }
+            return Ok(());
+        }
+        drop(lease);
         let req = Request {
             method: "GET".into(),
             path: "/".into(),

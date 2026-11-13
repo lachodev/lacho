@@ -24,6 +24,11 @@ pub fn prefix(kind: &str) -> Option<&'static str> {
 
 /// Engine kinds linked into `module`.
 pub fn kinds(module: &wasmtime::Module) -> Vec<&'static str> {
+    // A threaded module runs each engine on a thread of its own, not in
+    // the guest's calls.
+    if crate::merge::is_threaded(module) {
+        return Vec::new();
+    }
     crate::merge::merged_kinds_of(module.exports().map(|e| e.name().to_string()))
 }
 

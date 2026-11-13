@@ -125,6 +125,9 @@ pub(crate) struct Inner {
 
 /// Tables in a guest with every engine linked in (guest, SQLite, Valkey, Postgres).
 const ONE_WASM_TABLES: u32 = 4;
+/// Threads one app's module may run on at once (guest + engines, with room
+/// for more Postgres backends).
+const THREADS_PER_APP: u32 = 8;
 
 pub fn build_engine(max_instances: u32) -> Result<Engine> {
     let mut config = Config::new();
@@ -151,9 +154,12 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     let mut pool = PoolingAllocationConfig::default();
     // A guest component is several core modules. `max_instances` is how many
     // guests run at once. Memory slots stay at that count: each one reserves 4GiB.
-    let modules = max_instances.saturating_mul(4);
+    let modules = max_instances.saturating_mul(4).max(max_instances.saturating_mul(THREADS_PER_APP));
     pool.total_core_instances(modules);
-    pool.total_memories(max_instances);
+    // Every thread of an app's module (guest + one per engine) is an instance;
+    // each holds a GC heap slot for wasm exceptions next to the app's one
+    // shared memory.
+    pool.total_memories(max_instances.saturating_mul(THREADS_PER_APP));
     // One-wasm guests carry a funcref table per merged engine: guest +
     // SQLite + Valkey + Postgres.
     pool.max_tables_per_module(ONE_WASM_TABLES);

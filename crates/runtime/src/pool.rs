@@ -351,8 +351,15 @@ impl Runtime {
                 };
                 let engine = &self.inner.engine;
                 let module = artifacts::load_module(engine, dir)?;
-                let pre = linker.instantiate_pre(&module)?;
-                crate::guest::GuestCode::Core(pre)
+                if crate::guest::imports_shared_memory(&module) {
+                    crate::guest::GuestCode::Shared {
+                        module,
+                        linker: linker.clone(),
+                    }
+                } else {
+                    let pre = linker.instantiate_pre(&module)?;
+                    crate::guest::GuestCode::Core(pre)
+                }
             };
             let vfs = if manifest.vfs_chunks {
                 let chunks = artifacts::current_dir(dir).join("vfs-chunks");
@@ -490,7 +497,7 @@ impl Runtime {
     /// After the deploy warmup request: write images and sleep when the
     /// runtime can dump; otherwise keep the slot warm so the first user
     /// request is not another `_start`.
-    pub(crate) fn persist_boot(&self, app_id: &str) {
+    pub(crate) fn persist_boot(&self, app_id: &str) -> bool {
         let gate = self.gate(app_id);
         let _gate = gate.lock().expect("gate poisoned");
         let Some(slot) = self
@@ -501,7 +508,7 @@ impl Runtime {
             .get(app_id)
             .cloned()
         else {
-            return;
+            return false;
         };
         let deadline = Instant::now() + Duration::from_millis(slot.limits.request_timeout_ms);
         loop {
@@ -514,22 +521,22 @@ impl Runtime {
                 }
                 if !w.is_quiet() {
                     tracing::info!("{app_id}: deploy boot stayed warm; dump not quiet");
-                    return;
+                    return false;
                 }
                 match w.dump_images(&slot.deploy_id, snapshot::never_cancel()) {
                     Ok(Some(files)) => {
                         if let Err(e) = commit_images(app_id, files, snapshot::never_cancel()) {
                             tracing::info!("{app_id}: deploy snapshot write: {e:#}");
-                            return;
+                            return false;
                         }
                     }
                     Ok(None) => {
                         tracing::info!("{app_id}: deploy boot stayed warm (no guest dump)");
-                        return;
+                        return false;
                     }
                     Err(e) => {
                         tracing::info!("{app_id}: deploy snapshot: {e:#}");
-                        return;
+                        return false;
                     }
                 }
                 {
@@ -545,7 +552,7 @@ impl Runtime {
             }
             self.drop_slot(slot);
             self.inner.metrics.evictions.fetch_add(1, Ordering::Relaxed);
-            return;
+            return true;
         }
     }
 

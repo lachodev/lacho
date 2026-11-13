@@ -384,6 +384,19 @@ pub fn patch_go_resume_pc<T>(store: &mut Store<T>, instance: &Instance) -> Resul
         return Ok(());
     };
     let addr = (sp as u32).saturating_sub(8) as usize;
+    if let Some(shared) = instance.get_shared_memory(&mut *store, "memory") {
+        let cells = shared.data();
+        if addr + 6 > cells.len() {
+            bail!("SP-8 is outside guest memory");
+        }
+        let mut patch = [0u8; 6];
+        patch[2..6].copy_from_slice(&pc_f.to_le_bytes());
+        // SAFETY: restore runs before any thread of this memory executes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(patch.as_ptr(), (cells.as_ptr() as *mut u8).add(addr), 6);
+        }
+        return Ok(());
+    }
     let mem = instance
         .get_memory(&mut *store, "memory")
         .context("guest memory")?;

@@ -413,7 +413,43 @@ fn patch_os_wasm(src: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
+/// `sysReserveAlignedSbrk` aligns `bloc` before calling `sbrk` and assumes
+/// `sbrk` returns that `bloc`. With engines growing the shared memory on
+/// other threads `sbrk` may land after their pages, so align whatever it
+/// returns (over-allocate by `align`, free the slack).
+const ALIGNED_SBRK_STOCK: &str = "\t\t// Round up bloc to align, then allocate size.
+\t\tp = alignUp(bloc, align)
+\t\tr := sbrk(p + size - bloc)
+\t\tif r == nil {
+\t\t\tp, size = 0, 0
+\t\t} else if l := p - uintptr(r); l > 0 {
+\t\t\t// Free the area we skipped over for alignment.
+\t\t\tmemFree(r, l)
+\t\t\tmemCheck()
+\t\t}
+";
+const ALIGNED_SBRK_LACHO: &str = "\t\t// Lacho: sbrk may land after pages an engine grew concurrently;
+\t\t// align wherever it lands.
+\t\tr := sbrk(size + align)
+\t\tif r == nil {
+\t\t\tp, size = 0, 0
+\t\t} else {
+\t\t\tp = alignUp(uintptr(r), align)
+\t\t\tif l := p - uintptr(r); l > 0 {
+\t\t\t\tmemFree(r, l)
+\t\t\t}
+\t\t\tif t := uintptr(r) + memRound(size+align) - (p + size); t > 0 {
+\t\t\t\tmemFree(unsafe.Pointer(p+size), t)
+\t\t\t}
+\t\t\tmemCheck()
+\t\t}
+";
+
 fn patch_mem_sbrk(src: &str) -> anyhow::Result<String> {
+    if !src.contains("lachoSyncBloc()") && !src.contains(ALIGNED_SBRK_STOCK) {
+        bail!("mem_sbrk.go: sysReserveAlignedSbrk is not the expected stock code");
+    }
+    let src = &src.replacen(ALIGNED_SBRK_STOCK, ALIGNED_SBRK_LACHO, 1);
     let mut out = String::with_capacity(src.len() + 256);
     let mut sites = 0;
     for line in src.split_inclusive('\n') {

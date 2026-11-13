@@ -2138,7 +2138,7 @@ fn run_idle_rust(stage: &Path) {
         .unwrap();
     // One wasm: the deployed module carries all three engines' entry points.
     let deployed = std::fs::read(root.join("data/org/idle-rust/current/guest.wasm")).unwrap();
-    for marker in ["pg:pgl_initdb", "sqlite:lacho_addon_call", "valkey:lacho_addon_call"] {
+    for marker in ["__lacho_init_memory", "pg:pgl_initdb", "sqlite:lacho_addon_call", "valkey:lacho_addon_call"] {
         assert!(
             deployed.windows(marker.len()).any(|w| w == marker.as_bytes()),
             "{marker} is not linked into the guest"
@@ -2335,5 +2335,206 @@ fn talk(bytes: &[u8]) -> Vec<u8> {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+"#;
+
+/// Nobody waits for a slow query: the app and its engines are one module on
+/// several threads. While one request runs a multi-second Postgres query on
+/// the Postgres thread, other requests (no database, or SQLite on its own
+/// thread) answer right away.
+#[tokio::test]
+async fn a_slow_postgres_query_does_not_block_other_requests() {
+    let root = tmp("slowpg-rust-app");
+    write(&root, &[("Cargo.toml", SLOWPG_CARGO), ("src/main.rs", SLOWPG_MAIN)]);
+    let stage = build_guest(&root, "slowpg-rust").await;
+    tokio::task::spawn_blocking(move || run_slowpg(&stage)).await.unwrap();
+}
+
+fn run_slowpg(stage: &Path) {
+    let toolchain = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+    let addons: HashMap<String, PathBuf> = ["sqlite", "postgres"]
+        .into_iter()
+        .map(|k| (k.to_string(), toolchain.join(format!("lacho-{k}.wasm"))))
+        .collect();
+    let root = tmp("slowpg-rust-run");
+    let rt = std::sync::Arc::new(
+        lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: root.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: addons,
+            module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+        })
+        .unwrap(),
+    );
+    rt.bind_app("slowpg", "org").unwrap();
+    rt.set_policy(
+        "slowpg",
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits {
+                timeout: Some("120s".into()),
+                ..Default::default()
+            },
+            addons: Some(["sqlite", "postgres"].into_iter().map(lacho_runtime::AddonSpec::new).collect()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    rt.deploy("slowpg", "d1", stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    let get = |rt: &lacho_runtime::Runtime, path: &str| -> (u16, String) {
+        let reply = rt
+            .serve(
+                "slowpg",
+                lacho_runtime::Request {
+                    method: "GET".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: vec![("host".into(), "slowpg.test".into())],
+                    body: vec![],
+                },
+            )
+            .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+        (reply.status, String::from_utf8_lossy(&reply.body).into_owned())
+    };
+    // Warm everything up.
+    assert_eq!(get(&rt, "/fast").1, "fast");
+    assert_eq!(get(&rt, "/pg1").1, "1");
+    assert_eq!(get(&rt, "/sql").1, "1");
+
+    let slow_rt = rt.clone();
+    let slow = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        let (status, body) = get(&slow_rt, "/slow");
+        (status, body, t.elapsed())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut worst = std::time::Duration::ZERO;
+    let mut answered = 0;
+    while !slow.is_finished() && answered < 200 {
+        for path in ["/fast", "/sql"] {
+            let t = std::time::Instant::now();
+            let (status, body) = get(&rt, path);
+            let took = t.elapsed();
+            eprintln!("  {path} took {took:?} (slow running: {})", !slow.is_finished());
+            worst = worst.max(took);
+            assert_eq!(status, 200, "{path}: {body}");
+            answered += 1;
+        }
+    }
+    let (status, body, slow_took) = slow.join().unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.starts_with("count="), "{body}");
+    eprintln!("/slow took {slow_took:?}; {answered} other requests meanwhile, worst {worst:?}");
+    assert!(slow_took > std::time::Duration::from_secs(1), "the slow query was not slow ({slow_took:?})");
+    assert!(answered >= 4, "other requests did not get through while /slow ran");
+    assert!(worst < slow_took / 4, "a request waited {worst:?} behind a {slow_took:?} query");
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const SLOWPG_CARGO: &str = r#"
+[package]
+name = "slowpg-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }
+"#;
+
+const SLOWPG_MAIN: &str = r#"
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body = match path.as_str() {
+                "/fast" => "fast".to_string(),
+                "/sql" => {
+                    let c = rusqlite::Connection::open("app.db").unwrap();
+                    c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string())
+                }
+                "/pg1" => pg("SELECT 1").await,
+                "/slow" => format!("count={}", pg("SELECT count(*) FROM generate_series(1, 12000000)").await),
+                _ => "hello".into(),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+        });
+    }
+}
+
+/// One simple query over an async socket; the first column of the first row.
+async fn pg(sql: &str) -> String {
+    let mut q = sql.as_bytes().to_vec();
+    q.push(0);
+    let mut msg = vec![b'Q'];
+    msg.extend_from_slice(&((4 + q.len()) as u32).to_be_bytes());
+    msg.extend_from_slice(&q);
+    let mut s = match tokio::net::TcpStream::connect("127.0.0.1:5432").await {
+        Ok(s) => s,
+        Err(e) => return format!("connect: {e}"),
+    };
+    if let Err(e) = s.write_all(&msg).await {
+        return format!("write: {e}");
+    }
+    let mut raw = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = match s.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => return format!("read: {e}"),
+        };
+        raw.extend_from_slice(&chunk[..n]);
+        if ends_ready(&raw) {
+            break;
+        }
+    }
+    let mut i = 0;
+    while i + 5 <= raw.len() {
+        let len = u32::from_be_bytes(raw[i + 1..i + 5].try_into().unwrap()) as usize;
+        let body = &raw[i + 5..(i + 1 + len).min(raw.len())];
+        match raw[i] {
+            b'D' => {
+                let n = u32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                return String::from_utf8_lossy(&body[6..6 + n]).into_owned();
+            }
+            b'E' => return format!("pg error: {}", String::from_utf8_lossy(body)),
+            _ => {}
+        }
+        i += 1 + len;
+    }
+    "no rows".into()
+}
+
+fn ends_ready(raw: &[u8]) -> bool {
+    let mut i = 0;
+    let mut last = 0u8;
+    while i + 5 <= raw.len() {
+        let len = u32::from_be_bytes(raw[i + 1..i + 5].try_into().unwrap()) as usize;
+        if i + 1 + len > raw.len() {
+            return false;
+        }
+        last = raw[i];
+        i += 1 + len;
+    }
+    last == b'Z'
 }
 "#;

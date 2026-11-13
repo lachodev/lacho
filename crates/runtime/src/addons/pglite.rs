@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use crate::WasmtimeResult;
 use lacho_addon_protocol::{decode_call, encode_call, encode_reply, Call, Reply, Value};
 use rand::RngCore;
-use wasmtime::{Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime::{Engine, Instance, Linker, Module, Store, TypedFunc};
 use wasmtime_wasi::p1;
 use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
 
@@ -116,7 +116,8 @@ pub fn instantiate(
     data_dir: PathBuf,
     prefix_dir: Option<&Path>,
     memory_budget: AppMemoryBudget,
-) -> Result<(Store<AddonStoreState>, Instance, Memory, PgliteAbi)> {
+    app_memory: Option<&wasmtime::SharedMemory>,
+) -> Result<(Store<AddonStoreState>, Instance, super::shared::EngineMemory, PgliteAbi)> {
     prepare_data_dir(&data_dir, prefix_dir)?;
 
     let mut builder = WasiCtxBuilder::new();
@@ -141,19 +142,36 @@ pub fn instantiate(
     let mut linker: Linker<AddonStoreState> = Linker::new(engine);
     p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi)
         .wt().context("link WASI for pglite")?;
+    let prefix = if app_memory.is_some() { crate::merge::PG_EXPORT_PREFIX } else { "" };
+    if let Some(mem) = app_memory {
+        linker.define(&store, "env", "memory", mem.clone()).wt()?;
+        // Postgres in the guest's threaded module: its argv/env come from
+        // `lacho_pg`; the guest's own host calls never run on this thread.
+        add_own_wasi_to_linker(&mut linker)?;
+        linker.define_unknown_imports_as_traps(module).wt()?;
+    }
 
     let instance = linker
         .instantiate(&mut store, module)
         .wt().with_context(|| format!("instantiate pglite wasm kind={kind}"))?;
-    let memory = instance
-        .get_memory(&mut store, "memory")
-        .context("pglite missing memory")?;
+    let memory = match app_memory {
+        Some(mem) => super::shared::EngineMemory::Shared(mem.clone()),
+        None => super::shared::EngineMemory::Own(
+            instance
+                .get_memory(&mut store, "memory")
+                .context("pglite missing memory")?,
+        ),
+    };
 
+    let pgdata = data_dir.join("pglite").join("base");
+    if !prefix.is_empty() {
+        let abi = abi_of(&mut store, &instance, &pgdata, prefix).context("threaded module has no postgres")?;
+        return Ok((store, instance, memory, abi));
+    }
     let interactive_one = instance
         .get_typed_func::<(), ()>(&mut store, "interactive_one")
         .wt().context("pglite missing interactive_one")?;
 
-    let pgdata = data_dir.join("pglite").join("base");
     let abi = PgliteAbi {
         io_base: pgdata.join(".s.PGSQL.5432"),
         interactive_one,
@@ -662,6 +680,7 @@ mod tests {
             data_dir.clone(),
             Some(&prefix),
             budget,
+            None,
         )
         .expect("instantiate");
         open(&mut store, &instance, &data_dir, false).expect("open");
@@ -743,6 +762,7 @@ mod tests {
             data_dir.clone(),
             Some(&prefix),
             budget,
+            None,
         )
         .expect("instantiate");
         open(&mut store, &instance, &data_dir, false).expect("open");
@@ -800,6 +820,7 @@ mod tests {
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("instantiate");
         open(&mut store, &instance, &data_dir, false).expect("open");
@@ -823,6 +844,7 @@ mod tests {
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("re-instantiate");
         open(&mut store, &instance, &data_dir, false).expect("reopen existing PGDATA");
@@ -1025,6 +1047,7 @@ mod tests {
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("instantiate");
         open(&mut store, &instance, &data_dir, false).expect("open");
@@ -1122,6 +1145,7 @@ mod tests {
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("instantiate");
         open(&mut store, &instance, &data_dir, false).expect("open");
@@ -1195,6 +1219,7 @@ mod tests {
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("instantiate");
         open(&mut store, &instance, &data_dir, false).expect("open");
@@ -1251,6 +1276,7 @@ mod tests {
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("instantiate");
         open(&mut store, &instance, &data_dir, false).expect("open");
@@ -1300,6 +1326,7 @@ CREATE TABLE "Insight" (
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("instantiate");
         open(&mut store, &instance, &data_dir, false).expect("open");
@@ -1377,6 +1404,7 @@ CREATE TABLE "Insight" (
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("instantiate");
         open(&mut store, &instance, &data_dir, false).expect("open");
@@ -1435,6 +1463,7 @@ CREATE TABLE "Insight" (
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("re-instantiate");
         let inst_ms = inst_started.elapsed().as_secs_f64() * 1000.0;
@@ -1478,6 +1507,7 @@ CREATE TABLE "Insight" (
             data_dir.clone(),
             Some(&prefix),
             AppMemoryBudget::new(512 * 1024 * 1024),
+            None,
         )
         .expect("cold instantiate");
         open(&mut store, &instance, &data_dir, false).expect("cold open");

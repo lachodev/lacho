@@ -228,8 +228,8 @@ fn compile_raw(
     fs::write(release.join(GUEST_RAW), &raw)?;
     fs::write(release.join(MERGED_FOR), serde_json::to_vec(&attached)?)?;
     let stitched = match crate::merge::find_toolchain() {
-        Some(tc) => crate::merge::stitch_with_toolchain(&raw, &tc, &attached)
-            .with_context(|| format!("stitch addons from {}", tc.display()))?,
+        Some(tc) => crate::merge::prepare_shared_guest(&raw, &tc, &attached)
+            .with_context(|| format!("prepare shared-memory guest from {}", tc.display()))?,
         None => raw,
     };
     let prepared = snapshot::with_snapshot_exports(&stitched).context("prepare guest module")?;
