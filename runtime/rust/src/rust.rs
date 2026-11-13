@@ -11,7 +11,12 @@ use std::{
 use anyhow::{bail, Context};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+/// cdylib (SDK) guests.
 const TARGET: &str = "wasm32-wasip3";
+/// Socket guests (a normal `src/main.rs` bin): a WASI preview 1 core module
+/// importing `lacho_host.*` like a Go guest, so the engines the app attached
+/// can be linked into it and its memory image can sleep and wake.
+const SOCKET_TARGET: &str = "wasm32-wasip1";
 const KEEP_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -20,7 +25,8 @@ const KEEP_ENV: &[&str] = &[
     "RUSTUP_TOOLCHAIN",
     "TMPDIR",
 ];
-const MAX_LOG: usize = 16 << 10;
+/// Build log kept for the user. Large enough for a linker error after its command line.
+const MAX_LOG: usize = 64 << 10;
 
 #[derive(Debug, Clone)]
 pub struct RustConfig {
@@ -57,15 +63,16 @@ pub async fn build(
             cmd.env(k, v);
         }
     }
+    let socket = is_socket_guest(root);
+    let target = if socket { SOCKET_TARGET } else { TARGET };
     cmd.env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_TERM_COLOR", "never")
         .arg("build")
         .arg("--release")
-        .args(["--target", TARGET])
+        .args(["--target", target])
         .arg("--manifest-path")
         .arg(&manifest)
         .args(["--message-format", "json-render-diagnostics"]);
-    let socket = is_socket_guest(root);
     let meta = if socket {
         Some(cargo_metadata(cfg, root).await?)
     } else {
@@ -75,10 +82,15 @@ pub async fn build(
     let sqlite = meta
         .as_ref()
         .and_then(|meta| resolved_pkg(meta, "libsqlite3-sys"));
-    let random = meta
-        .as_ref()
-        .map(|meta| resolved_versions(meta, "getrandom"))
-        .unwrap_or_default();
+    // getrandom is patched only to move preview 1 `random_get` onto preview 3;
+    // on the preview 1 socket target it is native.
+    let random = if socket {
+        Vec::new()
+    } else {
+        meta.as_ref()
+            .map(|meta| resolved_versions(meta, "getrandom"))
+            .unwrap_or_default()
+    };
     let host_api = socket || socket2.is_some() || sqlite.is_some();
     let patched = host_api
         || random
@@ -135,15 +147,20 @@ pub async fn build(
             serde_json::to_string(&shim.to_string_lossy())?
         ));
     }
-    let thread_start = prepare_thread_shim(target_dir).await?;
-    let mut flags = vec![
-        "-C".to_string(),
-        format!("link-arg={}", thread_start.display()),
-        "-C".to_string(),
-        "link-arg=--wrap=__wasilibc_futex_wait".to_string(),
-        "-C".to_string(),
-        "link-arg=--wrap=__wasilibc_futex_wake".to_string(),
-    ];
+    // Cooperative component threads (wasip3 cdylib guests) only. A preview 1
+    // socket guest is single-threaded like a Go guest.
+    let mut flags = Vec::new();
+    if !socket {
+        let thread_start = prepare_thread_shim(target_dir).await?;
+        flags.extend([
+            "-C".to_string(),
+            format!("link-arg={}", thread_start.display()),
+            "-C".to_string(),
+            "link-arg=--wrap=__wasilibc_futex_wait".to_string(),
+            "-C".to_string(),
+            "link-arg=--wrap=__wasilibc_futex_wake".to_string(),
+        ]);
+    }
     if socket {
         flags.push("-C".to_string());
         flags.push("link-arg=--wrap=opendir".to_string());
@@ -153,9 +170,14 @@ pub async fn build(
         flags.push("link-arg=--wrap=closedir".to_string());
     }
     if socket {
-        let (sysroot, wrapper, rustc, linker) = prepare_file_std(target_dir).await?;
+        let (sysroot, wrapper, rustc, _component_ld) = prepare_file_std(target_dir).await?;
+        // A core module: the default wasm-ld, no component wrapper. The host
+        // enters `lacho_resume` after an idle pause and resets the shadow
+        // stack pointer, so both are exported.
         flags.push("-C".to_string());
-        flags.push(format!("linker={}", linker.display()));
+        flags.push("link-arg=--export=lacho_resume".to_string());
+        flags.push("-C".to_string());
+        flags.push("link-arg=--export=__stack_pointer".to_string());
         cmd.env("RUSTC_BOOTSTRAP", "1")
             .env("LACHO_SYSROOT", &sysroot)
             .env("LACHO_RUSTC", &rustc)
@@ -163,7 +185,7 @@ pub async fn build(
             .arg("-Zbuild-std=std,panic_abort");
     }
     cmd.arg("--config").arg(format!(
-        "target.{TARGET}.rustflags={}",
+        "target.{target}.rustflags={}",
         serde_json::to_string(&flags)?
     ));
     if let Some(sdk) = &cfg.sdk {
@@ -348,9 +370,6 @@ async fn prepare_host_api(target_dir: &Path) -> anyhow::Result<()> {
         dest.join("src/lib.rs"),
     )
     .await?;
-    if dest.join("Cargo.toml").is_file() {
-        return Ok(());
-    }
     tokio::fs::write(
         dest.join("Cargo.toml"),
         r#"[package]
@@ -362,7 +381,6 @@ publish = false
 [workspace]
 
 [dependencies]
-wit-bindgen = "0.63"
 "#,
     )
     .await?;
@@ -661,7 +679,8 @@ async fn cargo_metadata(cfg: &RustConfig, root: &Path) -> anyhow::Result<serde_j
         "--format-version",
         "1",
         "--filter-platform",
-        TARGET,
+        // Only socket guests read metadata (to patch tokio, socket2, sqlite).
+        SOCKET_TARGET,
         "--manifest-path",
     ])
     .arg(root.join("Cargo.toml"))
@@ -684,8 +703,16 @@ async fn prepare_file_std(target_dir: &Path) -> anyhow::Result<(PathBuf, PathBuf
     let real = rustc_sysroot().await?;
     let dest = target_dir.join("lacho-sysroot");
     let stamp = dest.join("lacho-std-stamp");
-    if std::fs::read_to_string(&stamp).ok().as_deref() != Some(FILE_STD_STAMP) {
-        if !dest.join("bin/rustc").is_file() {
+    // The copy is only good for the toolchain it came from: a toolchain update
+    // leaves std rlibs of another rustc beside the new ones.
+    let want = format!("{FILE_STD_STAMP}\n{}", rustc_version().await?);
+    if std::fs::read_to_string(&stamp).ok().as_deref() != Some(want.as_str()) {
+        if dest.exists() {
+            tokio::fs::remove_dir_all(&dest)
+                .await
+                .with_context(|| format!("remove stale {}", dest.display()))?;
+        }
+        {
             tokio::fs::create_dir_all(&dest).await?;
             let status = tokio::process::Command::new("rsync")
                 .args(["-a", "--link-dest"])
@@ -709,7 +736,7 @@ async fn prepare_file_std(target_dir: &Path) -> anyhow::Result<(PathBuf, PathBuf
             &dest.join("lib/rustlib/src/rust/library/std/src/sys/fs/unix.rs"),
             patch_fs_unix,
         )?;
-        std::fs::write(&stamp, FILE_STD_STAMP)?;
+        std::fs::write(&stamp, &want)?;
     }
     let wrapper = target_dir.join("lacho-rustc.sh");
     std::fs::write(
@@ -746,6 +773,18 @@ fn find_component_ld(sysroot: &Path) -> anyhow::Result<PathBuf> {
         }
     }
     bail!("wasm-component-ld is not in {}", rustlib.display())
+}
+
+async fn rustc_version() -> anyhow::Result<String> {
+    let mut cmd = tokio::process::Command::new("rustc");
+    cmd.env_clear();
+    for k in KEEP_ENV {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    let out = cmd.arg("-vV").output().await.context("rustc -vV")?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 async fn rustc_sysroot() -> anyhow::Result<PathBuf> {

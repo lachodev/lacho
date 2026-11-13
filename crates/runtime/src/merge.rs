@@ -1185,6 +1185,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A reply that does not fit is kept for the caller's retry: the
+    /// statement must not run twice (a second INSERT would hit the key).
+    #[test]
+    fn placed_sqlite_retry_does_not_run_twice() {
+        let placed_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.toolchain/lacho-sqlite.placed.wasm");
+        let Ok(bytes) = std::fs::read(&placed_path) else {
+            eprintln!("skip");
+            return;
+        };
+        let engine = Engine::default();
+        let module = WtModule::from_binary(&engine, &bytes).expect("placed");
+        let dir = std::env::temp_dir().join(format!("lacho-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut builder = WasiCtxBuilder::new();
+        builder.preopened_dir(&dir, "/sqlite", FsPerms::ReadWrite).unwrap();
+        let mut linker = Linker::<State>::new(&engine);
+        p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi).unwrap();
+        let mut store = Store::new(&engine, State { wasi: builder.build_p1() });
+        let mem_ty = module
+            .imports()
+            .find(|i| i.module() == "env" && i.name() == "memory")
+            .unwrap()
+            .ty()
+            .unwrap_memory()
+            .clone();
+        let memory = wasmtime::Memory::new(&mut store, mem_ty).unwrap();
+        linker.define(&mut store, "env", "memory", memory).unwrap();
+        let instance = linker.instantiate(&mut store, &module).expect("inst");
+        let query = instance
+            .get_typed_func::<(i32, i32, i32, i32, i32, i32, i32), i32>(&mut store, "lacho_sqlite_query")
+            .unwrap();
+        let mut run = |store: &mut Store<State>, sql: &str, cap: i32| -> (i32, u8) {
+            memory.write(&mut *store, 0, sql.as_bytes()).unwrap();
+            let rc = query
+                .call(&mut *store, (0, sql.len() as i32, 0, 0, 4096, cap, 3000))
+                .unwrap();
+            let mut first = [0u8; 1];
+            memory.read(&*store, 4096, &mut first).unwrap();
+            (rc, first[0])
+        };
+        assert_eq!(run(&mut store, "CREATE TABLE t (id INTEGER PRIMARY KEY)", 512).0, 0);
+        let insert = "INSERT INTO t (id) VALUES (1)";
+        assert_eq!(run(&mut store, insert, 1).0, 2, "short buffer");
+        let (rc, status) = run(&mut store, insert, 512);
+        assert_eq!((rc, status), (0, 0), "retry gets the kept reply, not a UNIQUE error");
+        // A later identical statement runs again (and now fails on the key).
+        assert_eq!(run(&mut store, insert, 512), (0, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn one_wasm_sqlite_and_valkey() {
         let sqlite_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -66,7 +66,27 @@ pub struct HostState {
     deploy_id: String,
     runtime_id: String,
     instance: Option<Instance>,
+    /// Shadow stack pointer at a Rust guest's first idle pause. Every
+    /// `lacho_resume` starts from it, so pause/resume cycles do not creep
+    /// down the stack.
+    resume_sp: Option<i32>,
 }
+
+/// A Rust socket guest yielded for an idle image (`lacho_host.pause`). The
+/// host unwinds the call and later enters `lacho_resume`.
+#[derive(Debug)]
+pub(crate) struct GuestPaused;
+
+impl std::fmt::Display for GuestPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("guest paused for an idle image")
+    }
+}
+
+impl std::error::Error for GuestPaused {}
+
+/// Image label holding [`HostState::resume_sp`].
+const LABEL_RESUME_SP: &str = "resume_sp";
 
 /// What the guest asked for during one call.
 #[derive(Default)]
@@ -303,6 +323,20 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
             },
         )?;
     }
+    linker.func_wrap(
+        "lacho_host",
+        "pause",
+        |mut c: Caller<'_, HostState>| -> wasmtime::Result<()> {
+            if c.data().resume_sp.is_none() {
+                if let Some(wasmtime::Extern::Global(sp)) = c.get_export("__stack_pointer") {
+                    if let wasmtime::Val::I32(v) = sp.get(&mut c) {
+                        c.data_mut().resume_sp = Some(v);
+                    }
+                }
+            }
+            Err(wasmtime::Error::new(GuestPaused))
+        },
+    )?;
     linker.func_wrap(
         "lacho_host",
         "try_accept",
@@ -663,6 +697,9 @@ fn dump_socket_store(
     };
     meta.set_label(LABEL_XFER_PTR, store.data().cabi_xfer_ptr as i64);
     meta.set_label(LABEL_XFER_CAP, store.data().cabi_xfer_cap as i64);
+    if let Some(sp) = store.data().resume_sp {
+        meta.set_label(LABEL_RESUME_SP, sp as i64);
+    }
     match snapshot::dump(store, instance, &meta, snapshot::never_cancel())? {
         snapshot::DumpResult::Cancelled => Ok(None),
         snapshot::DumpResult::Bytes(bytes) => Ok(Some(bytes)),
@@ -1397,6 +1434,7 @@ impl GuestInstance {
                 deploy_id: loaded.deploy_id.clone(),
                 runtime_id: loaded.runtime_id.clone(),
                 instance: None,
+                resume_sp: None,
             },
         );
         store.limiter(|s| &mut s.memory_budget);
@@ -1763,6 +1801,7 @@ async fn run_socket_guest(
             deploy_id: deploy_id.clone(),
             runtime_id: runtime_id.clone(),
             instance: None,
+            resume_sp: None,
         },
     );
     store.limiter(|s| &mut s.memory_budget);
@@ -1816,12 +1855,31 @@ async fn run_socket_guest(
     } else {
         None
     };
+    // A Rust guest pauses by trapping out of `lacho_host.pause`; it then
+    // continues in its own `lacho_resume` (a Go guest returns from `_start`).
+    let rust_resume = instance.get_typed_func::<(), ()>(&mut store, "lacho_resume").ok();
+    let mut rust_paused = false;
     loop {
         let _ = store.set_fuel(CALL_FUEL);
-        let call = match (&resume, &start) {
+        let entry = if rust_paused { rust_resume.as_ref() } else { resume.as_ref() };
+        if entry.is_some() {
+            if let Some(sp) = store.data().resume_sp {
+                if let Some(g) = instance.get_global(&mut store, "__stack_pointer") {
+                    let _ = g.set(&mut store, wasmtime::Val::I32(sp));
+                }
+            }
+        }
+        let call = match (entry, &start) {
             (Some(resume), _) => resume.call_async(&mut store, ()).await,
             (None, Some(start)) => start.call_async(&mut store, ()).await,
             (None, None) => unreachable!("socket guest needs _start or lacho_resume"),
+        };
+        let call = match call {
+            Err(e) if e.downcast_ref::<GuestPaused>().is_some() => {
+                rust_paused = rust_resume.is_some();
+                Ok(())
+            }
+            other => other,
         };
         match call {
             Ok(()) => {
@@ -1839,7 +1897,7 @@ async fn run_socket_guest(
                 if hub.took_idle_dump() || hub.closed() {
                     return Ok(());
                 }
-                if resume.is_some() {
+                if resume.is_some() || rust_paused {
                     continue;
                 }
                 return Ok(());
@@ -1900,6 +1958,7 @@ fn restore_socket_guest(
     let data = store.data_mut();
     data.cabi_xfer_ptr = meta.label(LABEL_XFER_PTR).unwrap_or(0) as i32;
     data.cabi_xfer_cap = meta.label(LABEL_XFER_CAP).unwrap_or(0) as i32;
+    data.resume_sp = meta.label(LABEL_RESUME_SP).map(|v| v as i32);
     Ok(true)
 }
 

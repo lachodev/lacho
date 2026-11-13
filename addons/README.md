@@ -21,8 +21,10 @@ Postgres uses the same sibling slot and `addon_call` routing. The vendored
 
 ## One wasm (guest + engines in one module, one memory)
 
-Socket guests (Go) that import `lacho_host.{sqlite_exec,valkey_wire,postgres_wire}`
-get the engines **linked into the guest module at deploy** (`crates/runtime/src/merge.rs`
+Socket guests — Go, and normal Rust programs (a `src/main.rs` bin, built for
+`wasm32-wasip1` with the tokio/socket2/libsqlite3 shims) — import
+`lacho_host.{sqlite_exec,valkey_wire,postgres_wire}` and get the engines the app
+attached **linked into the guest module at deploy** (`crates/runtime/src/merge.rs`
 `stitch`). Calls are in-module: pointers are addresses in the shared memory, nothing
 is copied between heaps and there is no host hop. Layout (`ENGINE_BAND`):
 
@@ -49,6 +51,11 @@ Postgres is built from Electric's `pglite-build` tree with: a real CMA array
 export, and **real setjmp/longjmp** (`-mllvm -wasm-enable-sjlj -lsetjmp`, then
 `wasm-opt --translate-to-exnref` for Wasmtime's exception handling), so
 `elog(ERROR)` unwinds inside Postgres instead of trapping the module.
+
+Idle: the guest yields at its top-level wait (Go `lachoIdlePause`; Rust
+`lacho_host.pause` from the tokio shim's executor, resumed in `lacho_resume`),
+the host flushes the engines and writes one memory image with the WASI fd table
+and every funcref table; wake restores it and the engines resume as they were.
 
 The Go runtime is patched by overlay (`runtime/go`): `osinit` does not claim
 pages past the Go heap start, and every `mem_sbrk.go` path syncs `bloc` with the

@@ -140,13 +140,40 @@ impl Runtime {
             let value = fut.await;
             *slot.lock().expect("main") = Some(value);
         });
+        let done = Arc::clone(&out);
+        *MAIN_DONE.lock().expect("main") = Some(Box::new(move || {
+            done.lock().map(|v| v.is_some()).unwrap_or(true)
+        }));
         loop {
             drive();
             if let Some(value) = out.lock().expect("main").take() {
+                *MAIN_DONE.lock().expect("main") = None;
                 return value;
             }
-            park::park();
+            park::park_top();
         }
+    }
+}
+
+/// True once `block_on`'s future finished. Set while the program runs.
+static MAIN_DONE: Mutex<Option<Box<dyn Fn() -> bool + Send>>> = Mutex::new(None);
+
+/// Entered by the host after a pause (idle image or not). Continues
+/// `block_on`'s loop: every task is in the queue, nothing lived on the stack.
+/// When the program's main future finishes, the process exits like `main`
+/// returning.
+#[no_mangle]
+pub extern "C" fn lacho_resume() {
+    loop {
+        drive();
+        let done = MAIN_DONE
+            .lock()
+            .map(|f| f.as_ref().map_or(true, |f| f()))
+            .unwrap_or(true);
+        if done {
+            std::process::exit(0);
+        }
+        park::park_top();
     }
 }
 

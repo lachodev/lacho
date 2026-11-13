@@ -235,17 +235,30 @@ pub unsafe extern "C" fn lacho_valkey_wire(
     } else {
         guest_bytes(in_ptr, in_len)
     };
-    let reply = match wire_bytes(&input) {
-        Ok(bytes) => bytes,
-        Err(_) => return -1,
+    // The caller retries a short buffer with the same bytes: hand back the
+    // kept reply instead of running the commands (INCR, SET...) again.
+    let kept = PENDING.lock().ok().and_then(|mut g| g.take()).and_then(|(k, reply)| (k == input).then_some(reply));
+    let reply = match kept {
+        Some(reply) => reply,
+        None => match wire_bytes(&input) {
+            Ok(bytes) => bytes,
+            Err(_) => return -1,
+        },
     };
     guest_write(n_out, &(reply.len() as i32).to_le_bytes());
     if reply.len() > out_cap as usize {
+        if let Ok(mut g) = PENDING.lock() {
+            *g = Some((input, reply));
+        }
         return 2;
     }
     guest_write(out_ptr, &reply);
     0
 }
+
+/// One reply that did not fit, for the caller's immediate retry. Any other
+/// call drops it.
+static PENDING: Mutex<Option<(Vec<u8>, Vec<u8>)>> = Mutex::new(None);
 
 fn guest_bytes(ptr: i32, len: i32) -> Vec<u8> {
     let mut out = vec![0u8; len as usize];

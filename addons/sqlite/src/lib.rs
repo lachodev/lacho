@@ -276,15 +276,25 @@ pub unsafe extern "C" fn lacho_sqlite_query(
         return write_frame(out_ptr, out_cap, n_out, &error_frame("open failed"));
     }
     let sql_bytes = guest_bytes(sql_ptr, sql_len);
+    let params_bytes = if params_len <= 0 || params_ptr < 0 {
+        Vec::new()
+    } else {
+        guest_bytes(params_ptr, params_len)
+    };
+    // The caller retries a short buffer with the same request: hand back the
+    // kept reply instead of running the statement a second time.
+    let key = retry_key(&sql_bytes, &params_bytes);
+    if let Some(frame) = take_pending(&key) {
+        return write_kept(out_ptr, out_cap, n_out, key, frame);
+    }
     let sql = match std::str::from_utf8(&sql_bytes) {
         Ok(sql) => sql,
         Err(_) => return write_frame(out_ptr, out_cap, n_out, &error_frame("sql is not utf-8")),
     };
-    let params = if params_len <= 0 || params_ptr < 0 {
+    let params = if params_bytes.is_empty() {
         Vec::new()
     } else {
-        let bytes = guest_bytes(params_ptr, params_len);
-        match decode_params(&bytes) {
+        match decode_params(&params_bytes) {
             Ok(params) => params,
             Err(message) => return write_frame(out_ptr, out_cap, n_out, &error_frame(message)),
         }
@@ -293,7 +303,38 @@ pub unsafe extern "C" fn lacho_sqlite_query(
         Ok(value) => ok_frame(&value),
         Err(e) => error_frame(&format!("{e:#}")),
     };
-    write_frame(out_ptr, out_cap, n_out, &frame)
+    write_kept(out_ptr, out_cap, n_out, key, frame)
+}
+
+/// One reply that did not fit, for the caller's immediate retry.
+static PENDING: Mutex<Option<(Vec<u8>, Vec<u8>)>> = Mutex::new(None);
+
+fn retry_key(sql: &[u8], params: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(sql.len() + params.len() + 4);
+    key.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+    key.extend_from_slice(sql);
+    key.extend_from_slice(params);
+    key
+}
+
+/// The kept reply when `key` is the retried request. Any other call drops it,
+/// so a later identical statement runs again.
+fn take_pending(key: &[u8]) -> Option<Vec<u8>> {
+    let mut guard = PENDING.lock().ok()?;
+    match guard.take() {
+        Some((k, frame)) if k == key => Some(frame),
+        _ => None,
+    }
+}
+
+fn write_kept(out_ptr: i32, out_cap: i32, n_out: i32, key: Vec<u8>, frame: Vec<u8>) -> i32 {
+    let rc = write_frame(out_ptr, out_cap, n_out, &frame);
+    if rc == 2 {
+        if let Ok(mut guard) = PENDING.lock() {
+            *guard = Some((key, frame));
+        }
+    }
+    rc
 }
 
 fn guest_bytes(ptr: i32, len: i32) -> Vec<u8> {

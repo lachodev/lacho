@@ -2083,3 +2083,257 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 "#;
+
+/// One wasm, full idle cycle for a normal Rust program: SQLite (rusqlite),
+/// Postgres and Valkey (plain sockets) are linked into its module. It writes
+/// to all three, sleeps (memory image), wakes hot with its data, keeps
+/// writing, sleeps again, then reloads (no image) and boots cold from files.
+#[tokio::test]
+async fn a_merged_rust_app_sleeps_wakes_and_reloads_with_all_addons() {
+    let root = tmp("idle-rust-app");
+    write(&root, &[("Cargo.toml", IDLE_CARGO), ("src/main.rs", IDLE_MAIN)]);
+    let stage = build_guest(&root, "idle-rust").await;
+    tokio::task::spawn_blocking(move || run_idle_rust(&stage))
+        .await
+        .unwrap();
+}
+
+fn run_idle_rust(stage: &Path) {
+    let toolchain = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+    let addons: HashMap<String, PathBuf> = ["sqlite", "valkey", "postgres"]
+        .into_iter()
+        .map(|k| (k.to_string(), toolchain.join(format!("lacho-{k}.wasm"))))
+        .collect();
+    let root = tmp("idle-rust-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: addons,
+        module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+    })
+    .unwrap();
+    rt.bind_app("idle-rust", "org").unwrap();
+    rt.set_policy(
+        "idle-rust",
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits {
+                timeout: Some("120s".into()),
+                ..Default::default()
+            },
+            addons: Some(
+                ["sqlite", "valkey", "postgres"]
+                    .into_iter()
+                    .map(lacho_runtime::AddonSpec::new)
+                    .collect(),
+            ),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    rt.deploy("idle-rust", "d1", stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    // One wasm: the deployed module carries all three engines' entry points.
+    let deployed = std::fs::read(root.join("data/org/idle-rust/current/guest.wasm")).unwrap();
+    for marker in ["pg:pgl_initdb", "sqlite:lacho_addon_call", "valkey:lacho_addon_call"] {
+        assert!(
+            deployed.windows(marker.len()).any(|w| w == marker.as_bytes()),
+            "{marker} is not linked into the guest"
+        );
+    }
+    let serve = |method: &str, path: &str, body: &str| -> (u16, String, bool) {
+        let reply = rt
+            .serve(
+                "idle-rust",
+                lacho_runtime::Request {
+                    method: method.into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: vec![
+                        ("host".into(), "idle-rust.test".into()),
+                        ("content-length".into(), body.len().to_string()),
+                    ],
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+        (reply.status, String::from_utf8_lossy(&reply.body).into_owned(), reply.meta.cold)
+    };
+    let state = || (serve("GET", "/sql", "").1, serve("GET", "/pg", "").1, serve("GET", "/kv", "").1);
+
+    // Hot: write to all three engines.
+    assert_eq!(serve("POST", "/sql", "sql-one").1, "ok");
+    assert_eq!(serve("POST", "/pg", "pg-one").1, "1");
+    assert_eq!(serve("POST", "/kv", "blue").1, "1");
+    assert_eq!(state(), ("sql-one".into(), "pg-one".into(), "blue".into()));
+
+    // Idle: one memory image for the program and its engines. Wake restores it.
+    rt.sleep("idle-rust");
+    let (status, body, cold) = serve("GET", "/pg", "");
+    assert!(cold, "sleep must drop the warm slot");
+    assert_eq!((status, body.as_str()), (200, "pg-one"), "postgres after wake");
+    assert_eq!(state(), ("sql-one".into(), "pg-one".into(), "blue".into()), "after wake");
+
+    // Keep writing after the wake, then chain another image.
+    assert_eq!(serve("POST", "/sql", "sql-two").1, "ok");
+    assert_eq!(serve("POST", "/pg", "pg-two").1, "2");
+    assert_eq!(serve("POST", "/kv", "red").1, "2");
+    rt.sleep("idle-rust");
+    let want = ("sql-one,sql-two".to_string(), "pg-one,pg-two".to_string(), "red".to_string());
+    assert_eq!(state(), want, "second wake");
+    for _ in 0..20 {
+        // Many pause/resume cycles must not exhaust the stack.
+        rt.sleep("idle-rust");
+        assert_eq!(serve("GET", "/kv", "").1, "red");
+    }
+
+    // Reload: no image, cold boot from the engines' files.
+    rt.reload("idle-rust");
+    let (_, _, cold) = serve("GET", "/sql", "");
+    assert!(cold, "reload boots fresh");
+    assert_eq!(state(), want, "files after reload");
+    assert_eq!(serve("POST", "/pg", "pg-three").1, "3");
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const IDLE_CARGO: &str = r#"
+[package]
+name = "idle-rust-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }
+"#;
+
+const IDLE_MAIN: &str = r#"
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let body = match read_http(&mut sock).await {
+            Ok((method, path, body)) => route(&method, &path, &body),
+            Err(e) => format!("bad request: {e}"),
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.flush().await.unwrap();
+    }
+}
+
+async fn read_http(sock: &mut tokio::net::TcpStream) -> Result<(String, String, String), String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = sock.read(&mut buf).await.map_err(|e| e.to_string())?;
+    buf.truncate(n);
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or("no headers")?;
+    let head = std::str::from_utf8(&buf[..end]).map_err(|e| e.to_string())?;
+    let mut parts = head.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/").to_string();
+    let body = String::from_utf8_lossy(&buf[end + 4..]).into_owned();
+    Ok((method, path, body))
+}
+
+fn route(method: &str, path: &str, body: &str) -> String {
+    let r = match (method, path) {
+        ("POST", "/sql") => sql(|c| c.execute("INSERT INTO notes (body) VALUES (?1)", [body]).map(|_| "ok".to_string())),
+        ("GET", "/sql") => sql(|c| {
+            let mut st = c.prepare("SELECT body FROM notes ORDER BY rowid")?;
+            let rows: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            Ok(rows.join(","))
+        }),
+        ("POST", "/pg") => {
+            let _ = pg_rows("CREATE TABLE IF NOT EXISTS notes (id SERIAL PRIMARY KEY, body TEXT NOT NULL)");
+            pg_rows(&format!("INSERT INTO notes (body) VALUES ('{}') RETURNING id", body.replace('\'', "''")))
+        }
+        ("GET", "/pg") => pg_rows("SELECT body FROM notes ORDER BY id"),
+        ("POST", "/kv") => {
+            let _ = talk(&resp(&["SET", "color", body]));
+            let n = text(&talk(&resp(&["INCR", "writes"])));
+            Ok(n.trim_start_matches(':').trim().to_string())
+        }
+        ("GET", "/kv") => {
+            let got = text(&talk(&resp(&["GET", "color"])));
+            Ok(got.lines().nth(1).unwrap_or("").to_string())
+        }
+        _ => Ok("hello".into()),
+    };
+    r.unwrap_or_else(|e| format!("error: {e}"))
+}
+
+fn sql(f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<String>) -> Result<String, String> {
+    let c = rusqlite::Connection::open("app.db").map_err(|e| e.to_string())?;
+    c.execute("CREATE TABLE IF NOT EXISTS notes (body TEXT)", []).map_err(|e| e.to_string())?;
+    f(&c).map_err(|e| e.to_string())
+}
+
+/// Simple query; the text of every DataRow's first column, joined by ",".
+fn pg_rows(sql: &str) -> Result<String, String> {
+    let mut q = sql.as_bytes().to_vec();
+    q.push(0);
+    let mut msg = vec![b'Q'];
+    msg.extend_from_slice(&((4 + q.len()) as u32).to_be_bytes());
+    msg.extend_from_slice(&q);
+    let raw = talk(&msg);
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i + 5 <= raw.len() {
+        let tag = raw[i];
+        let len = u32::from_be_bytes(raw[i + 1..i + 5].try_into().unwrap()) as usize;
+        let body = raw.get(i + 5..i + 1 + len).ok_or("short reply")?;
+        match tag {
+            b'D' => {
+                let n = u32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                rows.push(String::from_utf8_lossy(&body[6..6 + n]).into_owned());
+            }
+            b'E' => return Err(String::from_utf8_lossy(body).into_owned()),
+            _ => {}
+        }
+        i += 1 + len;
+    }
+    Ok(rows.join(","))
+}
+
+fn resp(args: &[&str]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for a in args {
+        out.extend_from_slice(format!("${}\r\n{a}\r\n", a.len()).as_bytes());
+    }
+    out
+}
+
+fn talk(bytes: &[u8]) -> Vec<u8> {
+    let socket = match socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)) {
+        Ok(s) => s,
+        Err(e) => return format!("socket: {e}").into_bytes(),
+    };
+    let addr: std::net::SocketAddr = "127.0.0.1:5432".parse().unwrap();
+    if let Err(e) = socket.connect(&addr.into()) {
+        return format!("connect: {e}").into_bytes();
+    }
+    if let Err(e) = socket.send(bytes) {
+        return format!("send: {e}").into_bytes();
+    }
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 65536];
+    match socket.recv(&mut buf) {
+        Ok(n) => buf[..n].iter().map(|b| unsafe { b.assume_init() }).collect(),
+        Err(e) => format!("recv: {e}").into_bytes(),
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+"#;
