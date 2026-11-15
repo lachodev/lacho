@@ -65,6 +65,10 @@ pub(crate) struct EngineJob {
     pub reply: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
 }
 
+/// How long the guest executor waits for host file or SQLite work before
+/// the guest parks on it.
+const FAST_JOB_WAIT: Duration = Duration::from_micros(250);
+
 enum Job {
     Running,
     Done(Vec<u8>),
@@ -106,6 +110,8 @@ pub(crate) struct SockHub {
     delay_ms: AtomicU64,
     /// Core `_start` guests dump from inside `wait`.
     core_snapshot: AtomicBool,
+    /// The guest has called `wait` at least once: it is up and listening.
+    reached_wait: AtomicBool,
     idle_dumped: AtomicBool,
     workers: crate::workers::Workers,
     file_ops: AtomicU64,
@@ -136,6 +142,7 @@ impl SockHub {
             files,
             delay_ms: AtomicU64::new(0),
             core_snapshot: AtomicBool::new(false),
+            reached_wait: AtomicBool::new(false),
             idle_dumped: AtomicBool::new(false),
             workers: crate::workers::Workers::shared(),
             file_ops: AtomicU64::new(0),
@@ -147,6 +154,33 @@ impl SockHub {
 
     pub(crate) fn enable_core_snapshot(&self) {
         self.core_snapshot.store(true, Ordering::Release);
+    }
+
+    /// Wait until the guest first parks in `wait` (booted and listening),
+    /// it stops, or `timeout` passes. `true` when it reached `wait`.
+    pub(crate) fn wait_until_listening(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        loop {
+            if self.reached_wait.load(Ordering::Acquire) {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if g.closed || now >= deadline {
+                return false;
+            }
+            g = self
+                .cv
+                .wait_timeout(g, (deadline - now).min(Duration::from_millis(20)))
+                .expect("socket hub poisoned")
+                .0;
+        }
+    }
+
+    fn note_wait(&self) {
+        if !self.reached_wait.swap(true, Ordering::AcqRel) {
+            self.wake_waiters();
+        }
     }
 
     pub(crate) fn core_snapshot(&self) -> bool {
@@ -378,12 +412,34 @@ impl SockHub {
             let hub = Arc::clone(self);
             self.workers
                 .spawn(Box::new(move || hub.finish_job(id, work())));
+            // A page-cache read or a small query is done in microseconds.
+            // Waiting that long lets the guest's first poll take the reply
+            // instead of parking and waking for it. Slower work stays queued
+            // and the guest parks as before; the executor waits at most this.
+            self.wait_job_briefly(id, FAST_JOB_WAIT);
         } else {
             let hub = Arc::clone(self);
             self.workers
                 .after(delay, Box::new(move || hub.finish_job(id, work())));
         }
         Ok(id)
+    }
+
+    /// Wait up to `budget` for job `id` to finish. Returns either way.
+    fn wait_job_briefly(&self, id: u32, budget: Duration) {
+        let deadline = std::time::Instant::now() + budget;
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        while matches!(g.jobs.get(&id), Some(Job::Running)) && !g.closed {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            g = self
+                .cv
+                .wait_timeout(g, deadline - now)
+                .expect("socket hub poisoned")
+                .0;
+        }
     }
 
     fn finish_job(&self, id: u32, result: Result<Vec<u8>, anyhow::Error>) {
@@ -481,6 +537,7 @@ impl SockHub {
     }
 
     pub(crate) fn wait_kind(&self) -> WaitKind {
+        self.note_wait();
         let mut g = self.inner.lock().expect("socket hub poisoned");
         loop {
             if !g.engine.is_empty() && !g.closed {
@@ -516,6 +573,7 @@ impl SockHub {
 
     /// Same as [`Self::wait_kind`], but the guest future yields instead of parking a thread.
     pub(crate) async fn wait_kind_async(&self) -> WaitKind {
+        self.note_wait();
         loop {
             let notified = self.ready.notified();
             tokio::pin!(notified);

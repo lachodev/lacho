@@ -156,6 +156,20 @@ impl Runtime {
         }
         let hub = lease.slot.warm.lock().expect("warm slot poisoned").socket_hub();
         if let Some(hub) = hub {
+            let boot = Duration::from_millis(
+                lease
+                    .slot
+                    .limits
+                    .boot_timeout_ms
+                    .max(lease.slot.limits.request_timeout_ms),
+            );
+            if !hub.wait_until_listening(boot) {
+                if hub.closed() {
+                    return Err(ServeError::Guest(GuestFailure::Stopped));
+                }
+                return Err(ServeError::Guest(GuestFailure::Timeout));
+            }
+            drop(lease);
             if !self.persist_boot(app_id) && hub.closed() {
                 return Err(ServeError::Guest(GuestFailure::Stopped));
             }
