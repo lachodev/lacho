@@ -100,6 +100,22 @@ their own wire files `.s.PGSQL.5432-N.*`).
   work.
 - One checkpoint at a time (an `LWLock` around `CreateCheckPoint`).
 
+### Settings
+
+`postgresql.conf` and `postgresql.auto.conf` (`ALTER SYSTEM`) apply, as in
+Postgres. The host's settings (`LOW_GUC` in `pglite.rs`) are at the end of the
+file: they go into `postgresql.conf.sample` before initdb, so the first boot
+runs with them. The engine's command line (`WASM_PGOPTS`) wins over the file
+for the settings it names: shared_buffers, work_mem, temp_buffers,
+wal_buffers, min_wal_size. Backends start with Postgres' default
+`search_path` (`"$user", public`).
+
+The leader writes the settings a new session of it gets
+(`global/config_exec_params`); an attached backend starts from those, not
+from the files, as an exec'd child of a postmaster does. A setting that needs
+a restart (`max_connections`) waits for one; shared memory stays sized as the
+leader sized it.
+
 ### Connections
 
 - `sock.rs` names the guest connection in every Postgres `wire` call;
@@ -141,6 +157,9 @@ Run on the final code unless noted.
 | `pg_terminate_backend`: `57P01` to its client, its transaction and locks gone, the connection carries on with a new backend | `a_terminated_backend_leaves_and_its_connection_gets_a_new_one` |
 | `53300` past the last backend, served again once one closes | `connections_past_the_last_backend_are_refused` |
 | `NOTIFY` reaches a listening connection | `notify_reaches_a_listening_connection` |
+| `postgresql.conf` reaches the leader and attached backends on first boot and after a restart; `ALTER SYSTEM SET max_connections` waits for a restart and new backends still attach | `the_config_file_reaches_every_backend` (fails on the engine before) |
+| a connection creates its tables in `public`; `DISCARD ALL` returns to the default `search_path` | `a_connection_creates_its_tables_in_public` (fails on the engine before: `pg_catalog`) |
+| a named extended-protocol portal, half read, goes on after sleep and wake | `a_named_portal_survives_sleep_and_wake` |
 | open transactions, prepared statements and settings survive sleep and wake | `sessions_survive_sleep_and_wake` |
 | the same in a deployed **Rust** app: separate transactions, a lock wait that resolves, a reported deadlock, all of it after sleep/wake, a closed connection rolled back | `runtime/rust/tests/build.rs` `postgres_connections_have_their_own_transactions` |
 | the same in a deployed **Go** app | `runtime/go/tests/serve.rs` `go_postgres_connections_have_their_own_transactions` |
@@ -149,15 +168,23 @@ Run on the final code unless noted.
 | crash recovery: every backend dropped without shutdown, one backend replays the WAL of all | spike driver |
 
 The five suites on the final code (2026-11-18, one after another):
-`lacho-runtime` lib 125 passed, `axum_e2e` 10, `guest_e2e` 13,
+`lacho-runtime` lib 129 passed, `axum_e2e` 10, `guest_e2e` 13,
 `lacho-builder --test build` 25 (1 ignored: it fetches from the npm
-registry), `lacho-go --test serve` 21. All pass, none failed.
+registry), `lacho-go --test serve` 22. In the first build-suite run of that
+set, `a_rust_file_walk_does_not_park_per_stat` (no Postgres) took 41 ms
+against its 20 ms limit; it passed 5 runs alone, 3 beside the Postgres
+connections test, and the whole build suite run again.
 
 The first full run found a host bug, since fixed: the image flush ran the
 leader's `CHECKPOINT` without its turn and with another backend's static range
 in place, so a flush during a running query hung
 (`a_slow_postgres_query_does_not_block_other_requests`). Every direct call into
 the engine now takes its turn (`AddonInstance::enter`).
+
+Found and fixed with the settings: attached backends ran with
+`search_path = pg_catalog`, so an unqualified `CREATE TABLE` on a connection
+made the table in `pg_catalog`; the first boot's leader kept bootstrap's
+`client_min_messages = debug3` and sent DEBUG messages to every client.
 
 Three inherited defects were found and fixed on the way: a backend was never
 entered in the invalidation array (`sinvaladt.c`), so another backend's
@@ -176,12 +203,11 @@ pid 0, invisible in `pg_stat_activity`); timeouts were switched off.
   that wait ends (lock holders are other connections of the same app, so the
   app is busy anyway). Not tested with a client that holds a lock and goes
   idle for hours.
-- **Extended-protocol sessions across sleep** (named portals) were not tested;
-  prepared statements via `PREPARE` were.
-- **`postgresql.conf` is not applied by our build at start** (inherited):
-  the backend runs with the defaults plus its command line
-  (`WASM_PGOPTS`), so `max_connections` is 100 and `LOW_GUC` in `pglite.rs`
-  has no effect there. The pool needs 9 `PGPROC`s and gets 100. Not fixed.
+- **Time zones.** The build ships no time zone database
+  (`share/postgresql/timezone`): only GMT and fixed offsets work, and
+  `SET TIME ZONE 'Europe/Istanbul'` fails. The host sets GMT.
+- **`pg_reload_conf()`** is not wired: a setting changed in the file applies
+  at the next restart, not at a reload.
 - **Valkey and SQLite** are unchanged.
 - The spike driver's checks run on one thread; the host's turn hand-off is
   covered by the tests above, not by the driver.

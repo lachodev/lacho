@@ -476,6 +476,85 @@ fn sessions_survive_sleep_and_wake() {
     assert_eq!(app.conn(3).rows("SELECT v FROM t WHERE id = 2"), s(&["open at sleep"]));
 }
 
+/// Extended-protocol messages, as a driver sends them.
+fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn parse_message(statement: &str, sql: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(statement.as_bytes());
+    body.push(0);
+    body.extend_from_slice(sql.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    message(b'P', &body)
+}
+
+fn bind_message(portal: &str, statement: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    for name in [portal, statement] {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+    }
+    // No parameter formats, no parameters, no result formats.
+    body.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    message(b'B', &body)
+}
+
+fn execute_message(portal: &str, max_rows: u32) -> Vec<u8> {
+    let mut body = portal.as_bytes().to_vec();
+    body.push(0);
+    body.extend_from_slice(&max_rows.to_be_bytes());
+    message(b'E', &body)
+}
+
+fn sync_message() -> Vec<u8> {
+    message(b'S', &[])
+}
+
+/// A named portal of the extended protocol, half read, goes on reading after
+/// the app slept and woke.
+#[test]
+fn a_named_portal_survives_sleep_and_wake() {
+    let Some(app) = App::cold("portal") else { return };
+    let a = app.conn(1);
+    a.rows("CREATE TABLE t (id int PRIMARY KEY)");
+    a.rows("INSERT INTO t SELECT generate_series(1, 5)");
+    a.rows("BEGIN");
+    let first = a.wire(
+        [parse_message("ids", "SELECT id FROM t ORDER BY id"), bind_message("p", "ids"), execute_message("p", 2), sync_message()].concat(),
+    );
+    assert_eq!((first.error, first.rows, first.status), (None, s(&["1", "2"]), Some('T')));
+
+    app.bundle.flush_files().expect("flush");
+    let images = app
+        .bundle
+        .dump_all(&app.dir, "deploy", crate::snapshot::never_cancel())
+        .expect("dump")
+        .expect("no backend is inside a call");
+    for (path, bytes) in &images {
+        crate::snapshot::write_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
+    }
+    let memory = app.memory_image();
+    let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());
+    std::mem::forget(app);
+
+    let app = App::wake(engine, module, dir, Some(&memory));
+    let a = app.conn(1);
+    let next = a.wire([execute_message("p", 2), sync_message()].concat());
+    assert_eq!((next.error, next.rows, next.status), (None, s(&["3", "4"]), Some('T')), "the portal goes on");
+    let rest = a.wire([execute_message("p", 0), sync_message()].concat());
+    assert_eq!((rest.error, rest.rows), (None, s(&["5"])));
+    // The prepared statement is there too.
+    let again = a.wire([bind_message("q", "ids"), execute_message("q", 1), sync_message()].concat());
+    assert_eq!((again.error, again.rows), (None, s(&["1"])));
+    assert_eq!(a.sql("COMMIT").status, Some('I'));
+}
+
 /// Every backend keeps its own copy of the module's writable static memory,
 /// from `pgl_private_start` on. Data before it would be one copy for all of
 /// them: the marker must be the first byte of .data (the last data segment).
@@ -501,4 +580,63 @@ fn the_private_range_starts_at_the_first_writable_byte() {
     }
     let (at, first) = last.expect("postgres has data segments");
     assert_eq!(first, [0x50, 0x4c, 0, 0], ".data at {at:#x} does not start with pgl_private_start_marker");
+}
+
+/// `postgresql.conf` and `ALTER SYSTEM` reach every backend. Attached
+/// backends run with the leader's settings, as an exec'd child of a
+/// postmaster does, so a change that needs a restart waits for one.
+#[test]
+fn the_config_file_reaches_every_backend() {
+    let settings = "SELECT name || '=' || setting || ' ' || source FROM pg_settings \
+                    WHERE name IN ('max_connections', 'maintenance_work_mem', 'max_wal_size', 'TimeZone') ORDER BY name";
+    // Every one from a config file (`postgresql.conf`, `ALTER SYSTEM`'s
+    // `postgresql.auto.conf`), none a default.
+    let want = |max_connections: &str| {
+        vec![
+            // The build has no time zone database: GMT, from the host's settings.
+            "TimeZone=GMT configuration file".to_string(),
+            "maintenance_work_mem=16384 configuration file".to_string(),
+            format!("max_connections={max_connections} configuration file"),
+            "max_wal_size=1024 configuration file".to_string(),
+        ]
+    };
+    let Some(app) = App::cold("config") else { return };
+    assert_eq!(rows_on_leader(&app, settings), want("16"), "first boot, the leader");
+    assert_eq!(app.conn(1).rows(settings), want("16"), "first boot, an attached backend");
+
+    app.conn(1).rows("ALTER SYSTEM SET max_connections = 20");
+    // A backend that attaches now runs with the leader's 16 (it would not
+    // attach at all with 20: its shared memory is sized for 16).
+    assert_eq!(app.conn(2).rows("SHOW max_connections"), s(&["16"]), "needs a restart");
+
+    let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());
+    app.bundle.prepare_drop();
+    std::mem::forget(app);
+    let app = App::wake(engine, module, dir, None);
+    assert_eq!(rows_on_leader(&app, settings), want("20"), "after a restart, the leader");
+    assert_eq!(app.conn(1).rows(settings), want("20"), "after a restart, an attached backend");
+}
+
+fn rows_on_leader(app: &App, sql: &str) -> Vec<String> {
+    let reply = call(&app.bundle, "wire", vec![("bytes".into(), Value::Bytes(super::pgwire::encode_query(sql)))]).unwrap();
+    let answer = parse(&reply);
+    assert_eq!(answer.error, None, "leader: {sql}");
+    answer.rows
+}
+
+/// A connection runs with Postgres' default `search_path`: what it creates
+/// goes to `public`, and a session reset comes back to it.
+#[test]
+fn a_connection_creates_its_tables_in_public() {
+    let Some(app) = App::cold("public") else { return };
+    let (a, b) = (app.conn(1), app.conn(2));
+    assert_eq!(a.rows("SHOW search_path"), s(&["\"$user\", public"]));
+    a.rows("CREATE TABLE made_here (id int)");
+    assert_eq!(a.rows("SELECT schemaname FROM pg_tables WHERE tablename = 'made_here'"), s(&["public"]));
+    assert_eq!(b.rows("SELECT count(*) FROM public.made_here"), s(&["0"]));
+    b.rows("SET search_path TO pg_catalog");
+    b.rows("DISCARD ALL");
+    assert_eq!(b.rows("SHOW search_path"), s(&["\"$user\", public"]), "a reset comes back to the default");
+    // The host's own statements (the leader) see the same tables.
+    assert_eq!(rows_on_leader(&app, "SELECT count(*) FROM made_here"), s(&["0"]));
 }

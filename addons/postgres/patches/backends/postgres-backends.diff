@@ -73,7 +73,7 @@
  SUBDIRS += win32
 --- a/src/backend/port/pgl_backend.c
 +++ b/src/backend/port/pgl_backend.c
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,276 @@
 +/*-------------------------------------------------------------------------
 + *
 + * pgl_backend.c
@@ -125,6 +125,7 @@
 +int			pgl_cfi_countdown = PGL_CFI_INTERVAL;
 +int			pgl_backend_state = 0;
 +bool		pgl_attached_backend = false;
++bool		pgl_settings_from_leader = false;
 +int			pgl_slot = 0;
 +void		(*pgl_exit_hook) (void) = NULL;
 +
@@ -916,6 +917,130 @@
  	{
  		/*
  		 * We don't yet have an aux-process resource owner, but StartupXLOG
+--- a/src/backend/utils/misc/guc.c
++++ b/src/backend/utils/misc/guc.c
+@@ -48,6 +48,7 @@
+ #include "utils/builtins.h"
+ #include "utils/conffiles.h"
+ #include "utils/guc_tables.h"
++#include "port/pgl_backend.h"
+ #include "utils/memutils.h"
+ #include "utils/timestamp.h"
+ 
+@@ -56,7 +57,7 @@
+ #define HBA_FILENAME	"pg_hba.conf"
+ #define IDENT_FILENAME	"pg_ident.conf"
+ 
+-#ifdef EXEC_BACKEND
++#if defined(EXEC_BACKEND) || defined(__wasi__)
+ #define CONFIG_EXEC_PARAMS "global/config_exec_params"
+ #define CONFIG_EXEC_PARAMS_NEW "global/config_exec_params.new"
+ #endif
+@@ -1860,7 +1861,12 @@
+ 	 * Read the configuration file for the first time.  This time only the
+ 	 * data_directory parameter is picked up to determine the data directory,
+ 	 * so that we can read the PG_AUTOCONF_FILENAME file next time.
++	 *
++	 * Lacho: an attached backend takes the leader's settings instead
++	 * (read_nondefault_variables), as an EXEC_BACKEND child does.
+ 	 */
++	if (!pgl_settings_from_leader)
++		ProcessConfigFile(PGC_POSTMASTER);
+ 
+ 	/*
+ 	 * If the data_directory GUC variable has been set, use that as DataDir;
+@@ -1901,6 +1907,8 @@
+ 	 * since we have to determine the DataDir before we can find the autoconf
+ 	 * file, the alternatives seem worse.)
+ 	 */
++	if (!pgl_settings_from_leader)
++		ProcessConfigFile(PGC_POSTMASTER);
+ 
+ 
+ 	/*
+@@ -5570,7 +5578,7 @@
+ }
+ 
+ 
+-#ifdef EXEC_BACKEND
++#if defined(EXEC_BACKEND) || defined(__wasi__)
+ 
+ /*
+  *	These routines dump out all non-default GUC options into a binary
+@@ -5652,6 +5660,60 @@
+ 	fwrite(&gconf->srole, 1, sizeof(gconf->srole), fp);
+ }
+ 
++#if defined(__wasi__)
++/*
++ * Lacho: the leader is a session as well as the server. Attached backends
++ * start from its reset values, what a new session of it gets; never from
++ * what its own session SET (on first boot that is still initdb's).
++ */
++static void
++write_one_reset_variable(FILE *fp, struct config_generic *gconf)
++{
++	bool		same = gconf->source == gconf->reset_source;
++	int			sourceline = same ? gconf->sourceline : 0;
++
++	Assert(gconf->reset_source != PGC_S_DEFAULT);
++
++	fprintf(fp, "%s", gconf->name);
++	fputc(0, fp);
++
++	switch (gconf->vartype)
++	{
++		case PGC_BOOL:
++			fprintf(fp, "%s", ((struct config_bool *) gconf)->reset_val ? "true" : "false");
++			break;
++		case PGC_INT:
++			fprintf(fp, "%d", ((struct config_int *) gconf)->reset_val);
++			break;
++		case PGC_REAL:
++			fprintf(fp, "%.17g", ((struct config_real *) gconf)->reset_val);
++			break;
++		case PGC_STRING:
++			if (((struct config_string *) gconf)->reset_val)
++				fprintf(fp, "%s", ((struct config_string *) gconf)->reset_val);
++			break;
++		case PGC_ENUM:
++			{
++				struct config_enum *conf = (struct config_enum *) gconf;
++
++				fprintf(fp, "%s", config_enum_lookup_by_value(conf, conf->reset_val));
++			}
++			break;
++	}
++
++	fputc(0, fp);
++
++	if (same && gconf->sourcefile)
++		fprintf(fp, "%s", gconf->sourcefile);
++	fputc(0, fp);
++
++	fwrite(&sourceline, 1, sizeof(sourceline), fp);
++	fwrite(&gconf->reset_source, 1, sizeof(gconf->reset_source), fp);
++	fwrite(&gconf->reset_scontext, 1, sizeof(gconf->reset_scontext), fp);
++	fwrite(&gconf->reset_srole, 1, sizeof(gconf->reset_srole), fp);
++}
++#endif
++
+ void
+ write_nondefault_variables(GucContext context)
+ {
+@@ -5682,7 +5744,12 @@
+ 		struct config_generic *gconf = dlist_container(struct config_generic,
+ 													   nondef_link, iter.cur);
+ 
++#if defined(__wasi__)
++		if (gconf->reset_source != PGC_S_DEFAULT)
++			write_one_reset_variable(fp, gconf);
++#else
+ 		write_one_nondefault_variable(fp, gconf);
++#endif
+ 	}
+ 
+ 	if (FreeFile(fp))
 --- a/src/backend/utils/misc/timeout.c
 +++ b/src/backend/utils/misc/timeout.c
 @@ -20,6 +20,7 @@
@@ -1034,7 +1159,7 @@
  #else
 --- a/src/include/port/pgl_backend.h
 +++ b/src/include/port/pgl_backend.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,77 @@
 +/*-------------------------------------------------------------------------
 + *
 + * pgl_backend.h
@@ -1085,6 +1210,8 @@
 +
 +/* This backend attached to shared memory another backend created. */
 +extern bool pgl_attached_backend;
++/* An attached backend takes the leader's settings, not the config file. */
++extern bool pgl_settings_from_leader;
 +
 +/* 0 for the backend that created the cluster's shared memory. */
 +extern int	pgl_slot;
@@ -1154,6 +1281,17 @@
          FAKE_KEY = 666;
          return (int)FAKE_KEY;
      } else {
+--- a/src/include/utils/guc.h
++++ b/src/include/utils/guc.h
+@@ -416,7 +416,7 @@
+ extern char *guc_strdup(int elevel, const char *src);
+ extern void guc_free(void *ptr);
+ 
+-#ifdef EXEC_BACKEND
++#if defined(EXEC_BACKEND) || defined(__wasi__)
+ extern void write_nondefault_variables(GucContext context);
+ extern void read_nondefault_variables(void);
+ #endif
 --- a/src/port/pgsleep.c
 +++ b/src/port/pgsleep.c
 @@ -12,6 +12,10 @@

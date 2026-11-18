@@ -23,10 +23,12 @@ use crate::memory_budget::AppMemoryBudget;
 /// Pool size baked into a Postgres module when the addon does not set one.
 pub const DEFAULT_SHARED_BUFFERS: &str = "16MB";
 
+// The host's settings, at the end of `postgresql.conf` (last one wins).
 // `max_connections` has to cover the leader and every attached backend
-// (`backends::MAX_BACKENDS`). Our own build does not apply this file at start
-// (it runs with the defaults and its command line: `max_connections` 100);
-// the sibling build does.
+// (`backends::MAX_BACKENDS`). `max_wal_size` keeps the default: initdb writes
+// 64MB, which would checkpoint far more often. Settings the engine also gets
+// on its command line (`WASM_PGOPTS`: shared_buffers, work_mem, temp_buffers,
+// wal_buffers) are decided there; the command line wins over the file.
 const LOW_GUC: &str = "\
 shared_buffers = 16MB
 work_mem = 1MB
@@ -34,7 +36,10 @@ temp_buffers = 1MB
 maintenance_work_mem = 16MB
 wal_buffers = 512kB
 max_connections = 16
+max_wal_size = 1GB
 autovacuum = off
+timezone = 'GMT'
+log_timezone = 'GMT'
 ";
 
 pub fn module_is_pglite(module: &Module) -> bool {
@@ -67,6 +72,12 @@ pub fn prepare_data_dir(data_dir: &Path, prefix_dir: Option<&Path>) -> Result<()
     }
     write_urandom(&data_dir.join("dev"))?;
     fs::create_dir_all(data_dir.join("pglite").join("base")).context("create PGDATA")?;
+    // initdb copies the sample into `postgresql.conf`: with the host's
+    // settings in it, the first boot already runs with them.
+    let sample = data_dir.join("pglite/share/postgresql/postgresql.conf.sample");
+    if sample.is_file() {
+        append_low_gucs(&sample)?;
+    }
     Ok(())
 }
 
@@ -663,7 +674,9 @@ pub fn patch_shared_buffers(wasm: &[u8], size: &str) -> Result<Vec<u8>> {
 
 fn append_low_gucs(path: &Path) -> Result<()> {
     let existing = fs::read_to_string(path).unwrap_or_default();
-    if existing.contains("shared_buffers = 16MB") {
+    // The whole current block: a file with an older one gets this one after
+    // it, and the last setting wins.
+    if existing.contains(LOW_GUC) {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
@@ -761,6 +774,23 @@ mod tests {
     use crate::memory_budget::AppMemoryBudget;
     use lacho_addon_protocol::{encode_call, Call, Reply};
     use wasmtime::{Config, Engine, Module, Store};
+
+    /// The host's settings go at the end once; a file with an older block
+    /// gets the current one after it.
+    #[test]
+    fn the_host_settings_are_appended_once_and_replace_an_older_block() {
+        let dir = std::env::temp_dir().join(format!("lacho-pg-conf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("postgresql.conf");
+        let older = "max_connections = 25\nshared_buffers = 16MB\nmax_connections = 16\nautovacuum = off\n";
+        fs::write(&conf, older).unwrap();
+        append_low_gucs(&conf).unwrap();
+        append_low_gucs(&conf).unwrap();
+        let text = fs::read_to_string(&conf).unwrap();
+        assert_eq!(text, format!("{older}{LOW_GUC}"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// A Postgres with one backend and files of its own (the sibling build).
     #[allow(clippy::type_complexity)]
