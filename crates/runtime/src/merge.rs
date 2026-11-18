@@ -387,6 +387,18 @@ pub fn merge_into_with(
     if let (Some(prefix), Some(ss)) = (addon_prefix, s.start) {
         exports.export(&format!("{prefix}__lacho_start"), wasm_encoder::ExportKind::Func, maps.func[1][ss as usize]);
     }
+    // The guest's own start alone, for its main thread (the merged start
+    // also runs the engines'). Kept through later merges.
+    // Only the program's own start: after the first merge the guest side's
+    // start is an engine's, and GUEST_START is already exported (or absent).
+    let merged_before = ["lacho_sqlite_query", "lacho_valkey_wire", "lacho_postgres_wire"]
+        .iter()
+        .try_fold(false, |any, name| exports_named(guest, name).map(|hit| any || hit))?;
+    if let (Some(gs), false) = (g.start, merged_before) {
+        if !exports_named(guest, GUEST_START)? {
+            exports.export(GUEST_START, wasm_encoder::ExportKind::Func, maps.func[0][gs as usize]);
+        }
+    }
 
     let mut module = Module::new();
     module.section(&types);
@@ -466,10 +478,12 @@ fn function_names(wasm: &[u8]) -> Result<Vec<(u32, String)>> {
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn merge_sqlite(guest: &[u8], sqlite: &[u8]) -> Result<Vec<u8>> {
     merge_into_with(guest, sqlite, "sqlite_exec", "lacho_sqlite_query", Some(SQLITE_EXPORT_PREFIX))
 }
 
+#[cfg(test)]
 pub fn merge_valkey(guest: &[u8], valkey: &[u8]) -> Result<Vec<u8>> {
     merge_into_with(guest, valkey, "valkey_wire", "lacho_valkey_wire", Some(VALKEY_EXPORT_PREFIX))
 }
@@ -479,23 +493,7 @@ pub const SQLITE_EXPORT_PREFIX: &str = "sqlite:";
 /// Prefix of Valkey's own exports.
 pub const VALKEY_EXPORT_PREFIX: &str = "valkey:";
 
-/// Engine kinds linked into this guest module, from their prefixed exports.
-pub fn merged_kinds_of(exports: impl Iterator<Item = String>) -> Vec<&'static str> {
-    let mut kinds = Vec::new();
-    for name in exports {
-        for (prefix, kind, marker) in [
-            (SQLITE_EXPORT_PREFIX, "sqlite", "lacho_addon_call"),
-            (VALKEY_EXPORT_PREFIX, "valkey", "lacho_addon_call"),
-            (PG_EXPORT_PREFIX, "postgres", "pgl_initdb"),
-        ] {
-            if name.strip_prefix(prefix) == Some(marker) && !kinds.contains(&kind) {
-                kinds.push(kind);
-            }
-        }
-    }
-    kinds
-}
-
+#[cfg(test)]
 pub fn merge_postgres(guest: &[u8], postgres: &[u8]) -> Result<Vec<u8>> {
     let own = rename_imports(postgres, "wasi_snapshot_preview1", PG_OWN_WASI, PG_WASI_MODULE)?;
     merge_into_with(guest, &own, "postgres_wire", "lacho_postgres_wire", Some(PG_EXPORT_PREFIX))
@@ -539,7 +537,10 @@ pub fn prepare_shared_guest(guest: &[u8], toolchain: &std::path::Path, attached:
         .map(String::as_str)
         .filter(|k| slot_of(k).is_some())
         .collect();
-    if kinds.is_empty() || !crate::guest::wasm_is_socket_guest(guest) {
+    if !crate::guest::wasm_is_socket_guest(guest) {
+        return Ok(guest.to_vec());
+    }
+    if kinds.is_empty() {
         return Ok(guest.to_vec());
     }
     let mut engines = Vec::new();
@@ -558,6 +559,15 @@ pub fn prepare_shared_guest(guest: &[u8], toolchain: &std::path::Path, attached:
         end = end.max(placed_end(&wasm)?);
         engines.push((*kind, wasm));
     }
+    // A threads build imports its (shared) memory; the merge links engines
+    // against a defined one, and `thread_ready` makes it the app's import again.
+    let guest_defined;
+    let guest = if imports_shared_memory_bytes(guest)? {
+        guest_defined = define_memory(guest)?;
+        &guest_defined[..]
+    } else {
+        guest
+    };
     if !guest_below_band(guest)? {
         tracing::warn!("threads: guest memory reaches the engine band; engines keep their own memories");
         return Ok(guest.to_vec());
@@ -579,9 +589,97 @@ pub fn prepare_shared_guest(guest: &[u8], toolchain: &std::path::Path, attached:
     thread_ready(&out)
 }
 
-/// A module made by [`thread_ready`]: one module for every thread of an app.
-pub fn is_threaded(module: &wasmtime::Module) -> bool {
-    module.get_export("__lacho_init_memory").is_some()
+/// The guest's own start function in a merged module.
+pub const GUEST_START: &str = "__lacho_guest_start";
+
+fn exports_named(wasm: &[u8], name: &str) -> Result<bool> {
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Payload::ExportSection(section) = payload? {
+            for export in section {
+                if export?.name == name {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Turn the module's memory import into a memory it defines, same limits.
+/// The reverse of [`share_memory`]; memory index 0 either way.
+pub fn define_memory(wasm: &[u8]) -> Result<Vec<u8>> {
+    let mut memory: Option<MemoryType> = None;
+    let mut out = Module::new();
+    let mut pending = false;
+    for payload in Parser::new(0).parse_all(wasm) {
+        let payload = payload?;
+        if let Payload::ImportSection(section) = &payload {
+            let mut imports = ImportSection::new();
+            for group in section.clone() {
+                for item in group?.into_iter() {
+                    let (_, import) = item?;
+                    if let TypeRef::Memory(m) = import.ty {
+                        if memory.is_some() {
+                            bail!("module imports more than one memory");
+                        }
+                        memory = Some(MemoryType {
+                            minimum: m.initial,
+                            maximum: m.maximum,
+                            memory64: m.memory64,
+                            shared: m.shared,
+                            page_size_log2: m.page_size_log2,
+                        });
+                        continue;
+                    }
+                    let ty = wasm_encoder::reencode::RoundtripReencoder
+                        .entity_type(import.ty)
+                        .map_err(|e| anyhow!("{e:?}"))?;
+                    imports.import(import.module, import.name, ty);
+                }
+            }
+            out.section(&imports);
+            pending = memory.is_some();
+            continue;
+        }
+        let Some((id, range)) = payload.as_section() else {
+            continue;
+        };
+        // The memory section goes after types, imports, functions and tables.
+        if pending && !matches!(id, 0 | 1 | 2 | 3 | 4) {
+            let mut memories = MemorySection::new();
+            memories.memory(memory.expect("memory"));
+            out.section(&memories);
+            pending = false;
+        }
+        if id == 5 {
+            bail!("module both imports and defines a memory");
+        }
+        out.section(&wasm_encoder::RawSection {
+            id,
+            data: &wasm[range.start as usize..range.end as usize],
+        });
+    }
+    if memory.is_none() {
+        return Ok(wasm.to_vec());
+    }
+    Ok(out.finish())
+}
+
+/// The module imports a shared memory (a threads build).
+pub(crate) fn imports_shared_memory_bytes(wasm: &[u8]) -> Result<bool> {
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Payload::ImportSection(section) = payload? {
+            for group in section {
+                for item in group?.into_iter() {
+                    let (_, import) = item?;
+                    if let TypeRef::Memory(m) = import.ty {
+                        return Ok(m.shared);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Pages of every app's shared memory (4 GiB, the wasm32 limit). Shared
@@ -832,6 +930,7 @@ pub fn thread_ready(wasm: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Minimum pages a shared-memory module imports.
+#[cfg(test)]
 pub fn import_min_pages(wasm: &[u8]) -> Option<u64> {
     for payload in Parser::new(0).parse_all(wasm).flatten() {
         if let Payload::ImportSection(section) = payload {
@@ -941,6 +1040,7 @@ const PG_OWN_WASI: &[&str] = &["args_get", "args_sizes_get", "environ_get", "env
 
 /// True when this Postgres build can share the guest's memory as-is: it imports
 /// memory, keeps data above `PG_MIN_BASE`, and has the in-module wire export.
+#[cfg(test)]
 pub fn postgres_is_placed(wasm: &[u8]) -> bool {
     let Ok(s) = scan(wasm, "postgres_wire", "lacho_postgres_wire") else {
         return false;
@@ -977,6 +1077,7 @@ pub const VALKEY_SLOT: (u64, u64) = (72 * MIB, 80 * MIB);
 pub const POSTGRES_SLOT: (u64, u64) = (80 * MIB, 4096 * MIB);
 
 /// Lowest address Postgres data may start at.
+#[cfg(test)]
 pub const PG_MIN_BASE: u64 = POSTGRES_SLOT.0;
 
 /// Engine data and libc heap sit inside `slot`.
@@ -1094,95 +1195,25 @@ pub fn rename_imports(wasm: &[u8], module: &str, names: &[&str], to_module: &str
     Ok(out.finish())
 }
 
-/// Stitch placed addons into a guest. HTTP stays a host `exchange`.
-pub fn stitch(
-    guest: &[u8],
-    sqlite: Option<&[u8]>,
-    valkey: Option<&[u8]>,
-    postgres: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-    // All engines in their slots and the guest below the band, or nothing is
-    // merged and every engine stays a sibling (never a half layout).
-    let slots = [(sqlite, SQLITE_SLOT, "sqlite"), (valkey, VALKEY_SLOT, "valkey"), (postgres, POSTGRES_SLOT, "postgres")];
-    for (engine, slot, name) in slots {
-        if let Some(w) = engine {
-            if !engine_in_slot(w, slot) {
-                tracing::warn!("one-wasm: {name} is not linked in its slot {slot:?}; keeping sibling addons");
-                return Ok(guest.to_vec());
-            }
-        }
-    }
-    if !guest_below_band(guest)? {
-        tracing::warn!("one-wasm: guest memory reaches the engine band at {ENGINE_BAND}; keeping sibling addons");
-        return Ok(guest.to_vec());
-    }
-    let mut out = guest.to_vec();
-    let mut have_sql = false;
-    let mut have_vk = false;
-    let mut pg_end = None;
-    if let Some(sql) = sqlite {
-        if crate::link::imports_sqlite_exec(&out) {
-            out = merge_sqlite(&out, sql)?;
-            have_sql = true;
-        }
-    }
-    if let Some(vk) = valkey {
-        if imports_named(&out, "valkey_wire") {
-            out = merge_valkey(&out, vk)?;
-            have_vk = true;
-        }
-    }
-    if let Some(pg) = postgres {
-        if imports_named(&out, "postgres_wire") {
-            if !postgres_is_placed(pg) {
-                bail!("postgres wasm is not placed (needs --import-memory, --global-base>={PG_MIN_BASE}, __heap_end)");
-            }
-            out = merge_postgres(&out, pg)?;
-            pg_end = Some(placed_end(pg)?);
-        }
-    }
-    let end = guest_static_end(&out)?;
-    // The Go heap starts after the highest merged engine's `__heap_end`.
-    let addon_end = if let Some(pg_end) = pg_end {
-        pg_end
-    } else if have_vk {
-        placed_end(valkey.unwrap_or_default())?
-    } else if have_sql {
-        placed_end(sqlite.unwrap_or_default())?
-    } else {
-        end
-    };
-    let _ = patch_addon_end(&mut out, addon_end.max(end));
-    Ok(out)
-}
-
 /// Our own pglite build, linked in place (`addons/postgres/build-pglite.sh`).
-pub const POSTGRES_OWN_WASM: &str = "lacho-postgres.own.wasm";
+/// This build serves each connection on a backend of its own and asks the
+/// host for `engine_wait` / `engine_wake` / `engine_yield`. It has a name of
+/// its own, so a checkout whose host does not answer those keeps the build
+/// it has (`lacho-postgres.own.wasm`).
+pub const POSTGRES_OWN_WASM: &str = "lacho-postgres.backends.wasm";
+
+/// A module for several threads from `guest` with our Postgres linked in:
+/// what [`prepare_shared_guest`] makes of a socket guest with Postgres.
+#[cfg(test)]
+pub(crate) fn threaded_with_postgres(guest: &[u8], postgres: &[u8]) -> Result<Vec<u8>> {
+    let pg = crate::addons::pglite::patch_shared_buffers(postgres, crate::addons::pglite::DEFAULT_SHARED_BUFFERS)?;
+    let own = rename_imports(&pg, "wasi_snapshot_preview1", PG_OWN_WASI, PG_WASI_MODULE)?;
+    let merged = merge_into_with(guest, &own, KEEP_HOST_IMPORT, "lacho_postgres_wire", Some(PG_EXPORT_PREFIX))?;
+    thread_ready(&merged)
+}
 /// Share/lib tree that matches [`POSTGRES_OWN_WASM`].
 pub const POSTGRES_OWN_PREFIX: &str = "pglite-own-prefix";
 
-/// Read placed addon wasms from a toolchain dir and stitch them into `guest`.
-/// Postgres comes from our own build, linked at its base; Electric's stock
-/// binary is never slid.
-/// Only engines `attached` to the app (its addon policy) are linked in; a
-/// guest that imports an engine it was not given keeps the host import.
-pub fn stitch_with_toolchain(
-    guest: &[u8],
-    toolchain: &std::path::Path,
-    attached: &[String],
-) -> Result<Vec<u8>> {
-    let want = |kind: &str| attached.iter().any(|a| a == kind);
-    let sqlite = want("sqlite").then(|| read_opt(toolchain.join("lacho-sqlite.placed.wasm"))).flatten();
-    let valkey = want("valkey").then(|| read_opt(toolchain.join("lacho-valkey.placed.wasm"))).flatten();
-    let postgres = want("postgres").then(|| read_opt(toolchain.join(POSTGRES_OWN_WASM))).flatten();
-    stitch(guest, sqlite.as_deref(), valkey.as_deref(), postgres.as_deref())
-}
-
-fn read_opt(path: std::path::PathBuf) -> Option<Vec<u8>> {
-    std::fs::read(path).ok()
-}
-
-/// True when this guest already contains a stitched engine export.
 #[cfg(test)]
 pub fn has_merged_engine(wasm: &[u8], export: &str) -> bool {
     for payload in Parser::new(0).parse_all(wasm).flatten() {
@@ -1218,6 +1249,7 @@ pub fn find_toolchain() -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(test)]
 fn imports_named(wasm: &[u8], name: &str) -> bool {
     for payload in Parser::new(0).parse_all(wasm).flatten() {
         let Payload::ImportSection(imports) = payload else {
@@ -1424,6 +1456,30 @@ mod tests {
         wasi: WasiP1Ctx,
     }
 
+    /// SQLite yields between its threads (`lacho_host.engine_yield`). These
+    /// tests run it on one.
+    fn link_yield<T: 'static>(linker: &mut Linker<T>) {
+        linker.func_wrap("lacho_host", "engine_yield", || {}).unwrap();
+    }
+
+    /// What our Postgres build asks of the host about its other backends,
+    /// for a Postgres that has none: nothing to yield to, nobody to wake,
+    /// and a wait only passes time.
+    fn link_lone_engine<T: 'static>(linker: &mut Linker<T>) {
+        linker.allow_shadowing(true);
+        linker.func_wrap("lacho_host", "engine_yield", || {}).unwrap();
+        linker.func_wrap("lacho_host", "engine_wake", |_: i32, _: i32| -> i32 { 0 }).unwrap();
+        linker
+            .func_wrap("lacho_host", "engine_wait", |_: i32, _: i32, timeout_us: i64| -> wasmtime::Result<i32> {
+                if timeout_us < 0 {
+                    return Err(wasmtime::Error::msg("a lone backend waits and nothing can wake it"));
+                }
+                std::thread::sleep(std::time::Duration::from_micros(timeout_us as u64));
+                Ok(2)
+            })
+            .unwrap();
+    }
+
     #[test]
     fn one_wasm_selects_one_without_a_copy() {
         let placed_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1454,7 +1510,7 @@ mod tests {
         let base = guest_static_end(&guest).expect("end");
         assert_eq!(base, 65536);
         let merged = merge_sqlite(&guest, &placed).expect("merge");
-        assert!(!crate::link::imports_sqlite_exec(&merged));
+        assert!(!imports_named(&merged, "sqlite_exec"));
         let mut memories = 0;
         for payload in wasmparser::Parser::new(0).parse_all(&merged) {
             if let Ok(wasmparser::Payload::MemorySection(section)) = payload {
@@ -1476,6 +1532,7 @@ mod tests {
             .expect("preopen");
         let mut linker = Linker::<State>::new(&engine);
         p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi).expect("wasi");
+        link_yield(&mut linker);
         let mut store = Store::new(&engine, State { wasi: builder.build_p1() });
         let instance = linker.instantiate(&mut store, &module).expect("instantiate");
         let memory = instance.get_memory(&mut store, "memory").expect("memory");
@@ -1510,6 +1567,7 @@ mod tests {
             .unwrap();
         let mut linker = Linker::<State>::new(&engine);
         p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi).unwrap();
+        link_yield(&mut linker);
         let mut store = Store::new(&engine, State { wasi: builder.build_p1() });
         let mem_ty = module
             .imports()
@@ -1555,6 +1613,7 @@ mod tests {
         builder.preopened_dir(&dir, "/sqlite", FsPerms::ReadWrite).unwrap();
         let mut linker = Linker::<State>::new(&engine);
         p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi).unwrap();
+        link_yield(&mut linker);
         let mut store = Store::new(&engine, State { wasi: builder.build_p1() });
         let mem_ty = module
             .imports()
@@ -1569,7 +1628,7 @@ mod tests {
         let query = instance
             .get_typed_func::<(i32, i32, i32, i32, i32, i32, i32), i32>(&mut store, "lacho_sqlite_query")
             .unwrap();
-        let mut run = |store: &mut Store<State>, sql: &str, cap: i32| -> (i32, u8) {
+        let run = |store: &mut Store<State>, sql: &str, cap: i32| -> (i32, u8) {
             memory.write(&mut *store, 0, sql.as_bytes()).unwrap();
             let rc = query
                 .call(&mut *store, (0, sql.len() as i32, 0, 0, 4096, cap, 3000))
@@ -1633,7 +1692,7 @@ mod tests {
         .expect("wat");
         let with_sql = merge_sqlite(&guest, &sqlite).expect("merge sqlite");
         let merged = merge_valkey(&with_sql, &valkey).expect("merge valkey");
-        assert!(!crate::link::imports_sqlite_exec(&merged));
+        assert!(!imports_named(&merged, "sqlite_exec"));
         let mut memories = 0;
         for payload in wasmparser::Parser::new(0).parse_all(&merged) {
             if let Ok(wasmparser::Payload::MemorySection(section)) = payload {
@@ -1656,6 +1715,7 @@ mod tests {
             .unwrap();
         let mut linker = Linker::<State>::new(&engine);
         p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi).unwrap();
+        link_yield(&mut linker);
         let mut store = Store::new(&engine, State { wasi: builder.build_p1() });
         let instance = linker.instantiate(&mut store, &module).expect("instantiate");
         let memory = instance.get_memory(&mut store, "memory").expect("memory");
@@ -1734,7 +1794,9 @@ mod tests {
         crate::addons::pglite::apply_mounts(&mut builder, &dir).expect("mounts");
         let mut linker = Linker::<State>::new(&engine);
         p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi).unwrap();
+        link_yield(&mut linker);
         crate::addons::pglite::add_own_wasi_to_linker(&mut linker).unwrap();
+        link_lone_engine(&mut linker);
         let mut store = Store::new(&engine, State { wasi: builder.build_p1() });
         // Production engine has epoch interruption; give the test a deadline.
         store.set_epoch_deadline(u64::MAX / 4);
@@ -1769,7 +1831,7 @@ mod tests {
         let call = instance
             .get_typed_func::<(i32, i32, i32), i32>(&mut store, "pg")
             .unwrap();
-        let mut wire = |store: &mut Store<State>, msg: &[u8]| -> Vec<u8> {
+        let wire = |store: &mut Store<State>, msg: &[u8]| -> Vec<u8> {
             memory.write(&mut *store, 0x10000, msg).unwrap();
             let mut rc = call.call(&mut *store, (0x10000, msg.len() as i32, 16)).unwrap();
             let mut n = [0u8; 4];
@@ -1951,6 +2013,7 @@ mod tests {
             let mut linker = Linker::<State>::new(&engine);
             p1::add_to_linker_sync(&mut linker, |s| &mut s.wasi).unwrap();
             crate::addons::pglite::add_own_wasi_to_linker(&mut linker).unwrap();
+            link_lone_engine(&mut linker);
             match postgres_wire {
                 Some((jobs, tx)) => {
                     linker
@@ -2008,7 +2071,7 @@ mod tests {
             // The engine path production uses (file transport), then CHECKPOINT.
             let opened = opened.and_then(|()| {
                 let pgdata = dir_b.join("pglite").join("base");
-                let abi = crate::addons::pglite::abi_of(&mut store_b, &b, &pgdata, PG_EXPORT_PREFIX).ok_or("abi")?;
+                let abi = crate::addons::pglite::abi_of(&mut store_b, &b, &pgdata, PG_EXPORT_PREFIX, 0).ok_or("abi")?;
                 for sql in ["CREATE TABLE IF NOT EXISTS f (id int)", "INSERT INTO f VALUES (1)", "CHECKPOINT"] {
                     let req = lacho_addon_protocol::encode_call(&lacho_addon_protocol::Call {
                         method: "sql".into(),
@@ -2176,61 +2239,4 @@ mod tests {
         });
         assert_eq!(mem.size(), 5);
     }
-
-    #[test]
-    fn one_wasm_merges_sqlite_and_valkey_for_deploy() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
-        let Ok(sqlite) = std::fs::read(root.join("lacho-sqlite.placed.wasm")) else {
-            eprintln!("skip: placed sqlite");
-            return;
-        };
-        let Ok(valkey) = std::fs::read(root.join("lacho-valkey.placed.wasm")) else {
-            eprintln!("skip: placed valkey");
-            return;
-        };
-        let guest = wat::parse_str(
-            r#"
-            (module
-              (import "lacho_host" "sqlite_exec"
-                (func $sql (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
-              (import "lacho_host" "valkey_wire"
-                (func $vk (param i32 i32 i32 i32 i32 i32) (result i32)))
-              (import "lacho_host" "postgres_wire"
-                (func $pg (param i32 i32 i32 i32 i32 i32) (result i32)))
-              (memory (export "memory") 1)
-              (func (export "ok") (result i32)
-                i32.const 0))
-            "#,
-        )
-        .expect("wat");
-        let all: Vec<String> = ["sqlite", "valkey", "postgres"].map(String::from).to_vec();
-        // Nothing attached: nothing is linked in.
-        let bare = stitch_with_toolchain(&guest, &root, &[]).expect("stitch none");
-        assert!(imports_named(&bare, "sqlite_exec") && imports_named(&bare, "valkey_wire"));
-        let merged = stitch_with_toolchain(
-            &guest,
-            &root,
-            &all,
-        )
-        .unwrap_or_else(|_| stitch(&guest, Some(&sqlite), Some(&valkey), None).expect("stitch"));
-        assert!(!imports_named(&merged, "sqlite_exec"));
-        assert!(!imports_named(&merged, "valkey_wire"));
-        assert!(has_merged_engine(&merged, "lacho_sqlite_query"));
-        assert!(has_merged_engine(&merged, "lacho_valkey_wire"));
-        // All three or the deploy stays as it was: Postgres merges when our own
-        // placed build is in the toolchain.
-        let own_pg = root.join(POSTGRES_OWN_WASM).is_file();
-        assert_eq!(imports_named(&merged, "postgres_wire"), !own_pg);
-        assert_eq!(has_merged_engine(&merged, "lacho_postgres_wire"), own_pg);
-        let mut memories = 0;
-        for payload in wasmparser::Parser::new(0).parse_all(&merged) {
-            if let Ok(wasmparser::Payload::MemorySection(section)) = payload {
-                memories += section.count();
-            }
-        }
-        assert_eq!(memories, 1);
-        let engine = Engine::default();
-        WtModule::from_binary(&engine, &merged).expect("validate stitched module");
-    }
 }
-

@@ -1,0 +1,1183 @@
+--- a/src/backend/commands/async.c
++++ b/src/backend/commands/async.c
+@@ -1651,7 +1651,7 @@
+ 		 * NotifyQueueLock; which is unlikely but certainly possible. So we
+ 		 * just log a low-level debug message if it happens.
+ 		 */
+-#if defined(__EMSCRIPTEN__) || defined(__wasi__)
++#if defined(__EMSCRIPTEN__)
+         HandleNotifyInterrupt();
+ #else
+ 		if (SendProcSignal(pid, PROCSIG_NOTIFY_INTERRUPT, procnos[i]) < 0)
+--- a/src/backend/libpq/pqcomm.c
++++ b/src/backend/libpq/pqcomm.c
+@@ -143,9 +143,35 @@
+ /* Lacho: CMA transfer zone is a real array, not memory address 1, so the
+  * module can be placed above another program in one shared memory. Old
+  * address `a` in [1, CMA) maps to pgl_cma + (a - 1). */
+-#define PGL_CMA_SIZE (CMA_MB * 1024 * 1024)
+-__attribute__((aligned(16), used)) char pgl_cma[PGL_CMA_SIZE];
+-#define PGL_CMA_AT(a) (&pgl_cma[(a) - 1])
++/*
++ * It is pages of its own (sbrk), allocated on first use, so it is not part
++ * of the static memory a backend has to keep while another one runs. A
++ * backend the host reaches through files gets one page.
++ */
++char *pgl_cma = NULL;
++int pgl_cma_bytes = CMA_MB * 1024 * 1024;
++
++void
++pgl_cma_init(void)
++{
++	if (pgl_cma == NULL)
++	{
++		void *mem = sbrk((pgl_cma_bytes + 65535) & ~65535);
++
++		if (mem == (void *) -1)
++			elog(FATAL, "could not allocate the wire transfer zone");
++		pgl_cma = mem;
++	}
++}
++
++static inline char *
++pgl_cma_base(void)
++{
++	if (unlikely(pgl_cma == NULL))
++		pgl_cma_init();
++	return pgl_cma;
++}
++#define PGL_CMA_AT(a) (&pgl_cma_base()[(a) - 1])
+ #else
+ #define PGL_CMA_AT(a) ((char *)(a))
+ #endif
+@@ -1229,7 +1255,7 @@
+             PqSendPointer = 0;
+             PqSendBuffer_save = PqSendBuffer;
+             PqSendBuffer = PGL_CMA_AT(2 + cma_rsize);
+-            PqSendBufferSize = (CMA_MB*1024*1024) - (int)(PqSendBuffer - PGL_CMA_AT(1)) - 1;
++            PqSendBufferSize = pgl_cma_bytes - (int)(PqSendBuffer - PGL_CMA_AT(1)) - 1;
+         }
+     }
+ #if PDEBUG
+--- a/src/backend/port/Makefile
++++ b/src/backend/port/Makefile
+@@ -25,7 +25,8 @@
+ 	$(TAS) \
+ 	atomics.o \
+ 	pg_sema.o \
+-	pg_shmem.o
++	pg_shmem.o \
++	pgl_backend.o
+ 
+ ifeq ($(PORTNAME), win32)
+ SUBDIRS += win32
+--- a/src/backend/port/pgl_backend.c
++++ b/src/backend/port/pgl_backend.c
+@@ -0,0 +1,275 @@
++/*-------------------------------------------------------------------------
++ *
++ * pgl_backend.c
++ *	  Lacho: what backends in one wasm memory need from each other.
++ *
++ * A slot per PGPROC in shared memory holds what the kernel would hold for a
++ * process: the signals sent to it and a counter others bump to wake it.
++ * Signals are delivered when the backend next checks for interrupts or
++ * finishes a wait, as in the Windows port (pgwin32_dispatch_queued_signals).
++ *
++ * src/backend/port/pgl_backend.c
++ *
++ *-------------------------------------------------------------------------
++ */
++#include "postgres.h"
++
++#if defined(__wasi__)
++
++#include <signal.h>
++#include <unistd.h>
++
++#include "miscadmin.h"
++#include "port/pgl_backend.h"
++#include "storage/ipc.h"
++#include "storage/latch.h"
++#include "storage/lwlock.h"
++#include "storage/proc.h"
++#include "storage/procsignal.h"
++#include "storage/shmem.h"
++#include "tcop/tcopprot.h"
++
++typedef struct PglProcSlot
++{
++	volatile int wakeups;		/* bumped by whoever wants this backend awake */
++	volatile int waiting;		/* it sleeps in engine_wait on wakeups */
++	volatile uint32 pending;	/* bit per signal number sent to it */
++	int			pid;			/* 0: no backend here */
++} PglProcSlot;
++
++typedef struct PglShared
++{
++	int			nslots;
++	LWLock		checkpoint_lock;	/* one checkpoint at a time */
++	PglProcSlot slots[FLEXIBLE_ARRAY_MEMBER];
++} PglShared;
++
++static PglShared *pgl_shared = NULL;
++
++int			pgl_cfi_countdown = PGL_CFI_INTERVAL;
++int			pgl_backend_state = 0;
++bool		pgl_attached_backend = false;
++int			pgl_slot = 0;
++void		(*pgl_exit_hook) (void) = NULL;
++
++/* Waited on before this backend has a PGPROC; nobody else can wake it. */
++static volatile int pgl_local_wakeups = 0;
++
++static int
++pgl_nslots(void)
++{
++	return MaxBackends + NUM_AUXILIARY_PROCS;
++}
++
++Size
++PglSharedSize(void)
++{
++	return add_size(offsetof(PglShared, slots),
++					mul_size(sizeof(PglProcSlot), pgl_nslots()));
++}
++
++/* Create or attach. Called with the other shared structures. */
++void
++PglSharedInit(void)
++{
++	bool		found;
++
++	pgl_shared = (PglShared *)
++		ShmemInitStruct("Lacho backends", PglSharedSize(), &found);
++	if (!found)
++	{
++		memset(pgl_shared, 0, PglSharedSize());
++		pgl_shared->nslots = pgl_nslots();
++		LWLockInitialize(&pgl_shared->checkpoint_lock, LWLockNewTrancheId());
++	}
++}
++
++LWLock *
++pgl_checkpoint_lock(void)
++{
++	return pgl_shared ? &pgl_shared->checkpoint_lock : NULL;
++}
++
++static PglProcSlot *
++pgl_my_slot(void)
++{
++	if (pgl_shared == NULL || MyProc == NULL)
++		return NULL;
++	if (MyProcNumber < 0 || MyProcNumber >= pgl_shared->nslots)
++		return NULL;
++	return &pgl_shared->slots[MyProcNumber];
++}
++
++static void
++pgl_backend_unregister(int code, Datum arg)
++{
++	PglProcSlot *slot = pgl_my_slot();
++
++	if (slot != NULL)
++	{
++		slot->pid = 0;
++		slot->pending = 0;
++	}
++}
++
++/*
++ * This backend has a PGPROC and can see the shared structures: take its
++ * slot. Other backends can signal and wake it from here on.
++ */
++void
++pgl_backend_register(void)
++{
++	PglProcSlot *slot = pgl_my_slot();
++
++	if (slot == NULL)
++		elog(FATAL, "backend has no slot in shared memory");
++	slot->pending = 0;
++	slot->waiting = 0;
++	slot->pid = MyProcPid;
++	on_shmem_exit(pgl_backend_unregister, 0);
++	pgl_backend_state = 1;
++}
++
++static void
++pgl_wake_slot(PglProcSlot *slot)
++{
++	/* The bump makes a wait that is about to start return at once. */
++	slot->wakeups++;
++	if (slot->waiting)
++		(void) lacho_engine_wake(&slot->wakeups, INT_MAX);
++}
++
++/* SetLatch() on a latch another backend may be sleeping on. */
++void
++pgl_wake_latch_owner(Latch *latch)
++{
++	int			pid = latch->owner_pid;
++
++	if (pgl_shared == NULL || pid == 0)
++		return;
++
++	/* A PGPROC's latch: the slot is the PGPROC's number. */
++	if (ProcGlobal != NULL &&
++		(char *) latch >= (char *) ProcGlobal->allProcs &&
++		(char *) latch < (char *) (ProcGlobal->allProcs + ProcGlobal->allProcCount))
++	{
++		int			procno = (int) (((char *) latch - (char *) ProcGlobal->allProcs) / sizeof(PGPROC));
++
++		if (procno < pgl_shared->nslots)
++		{
++			pgl_wake_slot(&pgl_shared->slots[procno]);
++			return;
++		}
++	}
++
++	for (int i = 0; i < pgl_shared->nslots; i++)
++	{
++		if (pgl_shared->slots[i].pid == pid)
++		{
++			pgl_wake_slot(&pgl_shared->slots[i]);
++			return;
++		}
++	}
++}
++
++/*
++ * kill(2) between backends. Signal 0 only tests that the backend exists.
++ * The target runs its handler at its next interrupt check or wait.
++ */
++int
++pgl_kill(int pid, int sig)
++{
++	if (pgl_shared != NULL && pid > 0 && sig >= 0 && sig < 32)
++	{
++		for (int i = 0; i < pgl_shared->nslots; i++)
++		{
++			PglProcSlot *slot = &pgl_shared->slots[i];
++
++			if (slot->pid != pid)
++				continue;
++			if (sig != 0)
++			{
++				slot->pending |= ((uint32) 1 << sig);
++				pgl_wake_slot(slot);
++			}
++			return 0;
++		}
++	}
++	errno = ESRCH;
++	return -1;
++}
++
++/* Run the handlers of the signals sent to this backend. */
++void
++pgl_dispatch_signals(void)
++{
++	PglProcSlot *slot = pgl_my_slot();
++	uint32		pending;
++
++	if (slot == NULL || slot->pending == 0)
++		return;
++	pending = slot->pending;
++	slot->pending = 0;
++
++	if (pending & ((uint32) 1 << SIGUSR1))
++		procsignal_sigusr1_handler(SIGUSR1);
++	if (pending & ((uint32) 1 << SIGINT))
++		StatementCancelHandler(SIGINT);
++	if (pending & ((uint32) 1 << SIGTERM))
++		die(SIGTERM);
++}
++
++/*
++ * From CHECK_FOR_INTERRUPTS(), once per PGL_CFI_INTERVAL checks: what a
++ * kernel would have interrupted us for. Always returns 0.
++ */
++int
++pgl_cfi_tick(void)
++{
++	pgl_cfi_countdown = PGL_CFI_INTERVAL;
++	pgl_alarm_check();
++	pgl_dispatch_signals();
++
++	/*
++	 * Another backend may run here: we hold no LWLock (holding one holds off
++	 * interrupts) and are not in a critical section.
++	 */
++	if (InterruptHoldoffCount == 0 && CritSectionCount == 0)
++		lacho_engine_yield();
++	return 0;
++}
++
++/*
++ * Sleep until another backend wakes this one, a signal or timeout arrives,
++ * or timeout_ms has passed (< 0: no limit). May return early; the caller
++ * rechecks what it waits for.
++ */
++void
++pgl_wait(Latch *latch, long timeout_ms)
++{
++	PglProcSlot *slot = pgl_my_slot();
++	volatile int *word = slot ? &slot->wakeups : &pgl_local_wakeups;
++	int			seen = *word;
++	long long	us = timeout_ms < 0 ? -1 : (long long) timeout_ms * 1000;
++	long long	alarm;
++
++	pgl_alarm_check();
++	pgl_dispatch_signals();
++	if (latch != NULL && latch->is_set)
++		return;
++
++	alarm = pgl_alarm_remaining_us();
++	if (alarm >= 0 && (us < 0 || alarm < us))
++		us = alarm;
++
++	if (slot != NULL)
++		slot->waiting = 1;
++	(void) lacho_engine_wait(word, seen, us);
++	if (slot != NULL)
++		slot->waiting = 0;
++
++	pgl_alarm_check();
++	pgl_dispatch_signals();
++}
++
++#endif							/* __wasi__ */
+--- a/src/backend/port/sysv_sema.c
++++ b/src/backend/port/sysv_sema.c
+@@ -14,6 +14,99 @@
+  */
+ #include "postgres.h"
+ 
++#if defined(__wasi__)
++/*
++ * Lacho: semaphores for backends that are instances on one wasm memory.
++ * A semaphore is a counter in shared memory; a backend that finds it at
++ * zero sleeps in the host until another one raises it. Backends take turns,
++ * so the counter needs no atomic operations.
++ */
++#include "miscadmin.h"
++#include "port/pgl_backend.h"
++#include "storage/ipc.h"
++#include "storage/pg_sema.h"
++#include "storage/shmem.h"
++
++typedef struct PGSemaphoreData
++{
++	volatile int count;
++	volatile int waiters;
++} PGSemaphoreData;
++
++static PGSemaphore sharedSemas; /* array in shared memory */
++static int	numSems;			/* handed out so far */
++static int	maxSems;
++
++Size
++PGSemaphoreShmemSize(int maxSemas)
++{
++	return mul_size(maxSemas, sizeof(PGSemaphoreData));
++}
++
++void
++PGReserveSemaphores(int maxSemas)
++{
++	sharedSemas = (PGSemaphore) ShmemAllocUnlocked(PGSemaphoreShmemSize(maxSemas));
++	numSems = 0;
++	maxSems = maxSemas;
++}
++
++PGSemaphore
++PGSemaphoreCreate(void)
++{
++	PGSemaphore sema;
++
++	if (numSems >= maxSems)
++		elog(PANIC, "too many semaphores created");
++	sema = &sharedSemas[numSems++];
++	sema->count = 1;
++	sema->waiters = 0;
++	return sema;
++}
++
++void
++PGSemaphoreReset(PGSemaphore sema)
++{
++	sema->count = 0;
++}
++
++void
++PGSemaphoreLock(PGSemaphore sema)
++{
++	for (;;)
++	{
++		if (sema->count > 0)
++		{
++			sema->count--;
++			return;
++		}
++		sema->waiters++;
++		(void) lacho_engine_wait(&sema->count, 0, -1);
++		sema->waiters--;
++	}
++}
++
++void
++PGSemaphoreUnlock(PGSemaphore sema)
++{
++	sema->count++;
++	if (sema->waiters > 0)
++		(void) lacho_engine_wake(&sema->count, 1);
++}
++
++bool
++PGSemaphoreTryLock(PGSemaphore sema)
++{
++	if (sema->count > 0)
++	{
++		sema->count--;
++		return true;
++	}
++	return false;
++}
++
++#else							/* !__wasi__ */
++
+ #include <signal.h>
+ #include <unistd.h>
+ #include <sys/file.h>
+@@ -517,3 +610,5 @@
+ 
+ 	return true;
+ }
++
++#endif							/* !__wasi__ */
+--- a/src/backend/postmaster/checkpointer.c
++++ b/src/backend/postmaster/checkpointer.c
+@@ -59,6 +59,7 @@
+ #include "utils/guc.h"
+ #include "utils/memutils.h"
+ #include "utils/resowner.h"
++#include "port/pgl_backend.h"
+ 
+ 
+ /*----------
+@@ -955,7 +956,19 @@
+ 		 * There's no point in doing slow checkpoints in a standalone backend,
+ 		 * because there's no other backends the checkpoint could disrupt.
+ 		 */
++#if defined(__wasi__)
++		/* Lacho: there may be other backends; they checkpoint in turn. */
++		LWLock	   *one_at_a_time = pgl_checkpoint_lock();
++		bool		took = one_at_a_time != NULL && !LWLockHeldByMe(one_at_a_time);
++
++		if (took)
++			LWLockAcquire(one_at_a_time, LW_EXCLUSIVE);
++		CreateCheckPoint(flags | CHECKPOINT_IMMEDIATE);
++		if (took)
++			LWLockRelease(one_at_a_time);
++#else
+ 		CreateCheckPoint(flags | CHECKPOINT_IMMEDIATE);
++#endif
+ 
+ 		/* Free all smgr objects, as CheckpointerMain() normally would. */
+ 		smgrdestroyall();
+--- a/src/backend/storage/ipc/dsm.c
++++ b/src/backend/storage/ipc/dsm.c
+@@ -136,6 +136,10 @@
+  * reference counted; instead, it lasts for the postmaster's entire
+  * life cycle.  For simplicity, it doesn't have a dsm_segment object either.
+  */
++#if defined(__wasi__)
++#include "port/pgl_backend.h"
++#endif
++
+ static dsm_handle dsm_control_handle;
+ static dsm_control_header *dsm_control;
+ static Size dsm_control_mapped_size = 0;
+@@ -422,8 +426,14 @@
+ static void
+ dsm_backend_startup(void)
+ {
+-#ifdef EXEC_BACKEND
++#if defined(EXEC_BACKEND) || defined(__wasi__)
++	/* Lacho: a backend that attached to existing shared memory maps the
++	 * control segment the same way an exec'd child does. */
++#if defined(__wasi__)
++	if (pgl_attached_backend)
++#else
+ 	if (IsUnderPostmaster)
++#endif
+ 	{
+ 		void	   *control_address = NULL;
+ 
+@@ -449,7 +459,7 @@
+ 	dsm_init_done = true;
+ }
+ 
+-#ifdef EXEC_BACKEND
++#if defined(EXEC_BACKEND) || defined(__wasi__)
+ /*
+  * When running under EXEC_BACKEND, we get a callback here when the main
+  * shared memory segment is re-attached, so that we can record the control
+--- a/src/backend/storage/ipc/dsm_impl.c
++++ b/src/backend/storage/ipc/dsm_impl.c
+@@ -155,6 +155,137 @@
+  * silently return false.
+  *-----
+  */
++#if defined(__wasi__)
++#include "storage/shmem.h"
++
++/*
++ * Lacho: every backend is an instance on one linear memory, so a segment is
++ * a run of that memory's pages (sbrk) at one address for all of them, and
++ * attaching is looking the address up. The handle table is in the main
++ * shared memory segment. Pages of a destroyed segment are kept for the next
++ * one that fits; linear memory cannot be given back.
++ *
++ * Nothing here waits once the table exists, and backends take turns, so no
++ * lock is taken.
++ */
++#define LACHO_DSM_SLOTS 256
++
++typedef struct LachoDsmSlot
++{
++	dsm_handle	handle;			/* 0: not in use */
++	void	   *address;		/* NULL: never allocated */
++	Size		size;			/* bytes of pages behind address */
++} LachoDsmSlot;
++
++static LachoDsmSlot *lacho_dsm_slots = NULL;
++
++static bool
++dsm_impl_lacho(dsm_op op, dsm_handle handle, Size request_size,
++			   void **impl_private, void **mapped_address, Size *mapped_size,
++			   int elevel)
++{
++	LachoDsmSlot *slot = NULL;
++	LachoDsmSlot *fits = NULL;	/* free, with enough pages already */
++	LachoDsmSlot *empty = NULL; /* free, never allocated */
++	Size		pages = (request_size + 65535) & ~((Size) 65535);
++	int			i;
++
++	if (lacho_dsm_slots == NULL)
++	{
++		bool		found;
++
++		lacho_dsm_slots = ShmemInitStruct("Lacho DSM segments",
++										  sizeof(LachoDsmSlot) * LACHO_DSM_SLOTS,
++										  &found);
++		if (!found)
++			memset(lacho_dsm_slots, 0, sizeof(LachoDsmSlot) * LACHO_DSM_SLOTS);
++	}
++
++	for (i = 0; i < LACHO_DSM_SLOTS; i++)
++	{
++		LachoDsmSlot *s = &lacho_dsm_slots[i];
++
++		if (s->handle != 0)
++		{
++			if (s->handle == handle)
++				slot = s;
++		}
++		else if (s->address == NULL)
++		{
++			if (empty == NULL)
++				empty = s;
++		}
++		else if (s->size >= pages && (fits == NULL || s->size < fits->size))
++			fits = s;
++	}
++
++	switch (op)
++	{
++		case DSM_OP_CREATE:
++			if (slot != NULL)
++				return false;	/* name collision: the caller picks another */
++			if (fits != NULL)
++				memset(fits->address, 0, request_size);
++			else if (empty != NULL)
++			{
++				void	   *mem = sbrk(pages);
++
++				if (mem == (void *) -1)
++				{
++					ereport(elevel,
++							(errcode(ERRCODE_OUT_OF_MEMORY),
++							 errmsg("could not grow memory for a shared memory segment of %zu bytes",
++									request_size)));
++					return false;
++				}
++				fits = empty;
++				fits->address = mem;
++				fits->size = pages;
++			}
++			else
++			{
++				ereport(elevel,
++						(errcode(ERRCODE_OUT_OF_MEMORY),
++						 errmsg("too many dynamic shared memory segments")));
++				return false;
++			}
++			fits->handle = handle;
++			*mapped_address = fits->address;
++			*mapped_size = request_size;
++			*impl_private = fits;
++			return true;
++
++		case DSM_OP_ATTACH:
++			if (slot == NULL)
++			{
++				ereport(elevel,
++						(errcode(ERRCODE_UNDEFINED_OBJECT),
++						 errmsg("dynamic shared memory segment %u does not exist", handle)));
++				return false;
++			}
++			*mapped_address = slot->address;
++			*mapped_size = slot->size;
++			*impl_private = slot;
++			return true;
++
++		case DSM_OP_DETACH:
++			*mapped_address = NULL;
++			*mapped_size = 0;
++			*impl_private = NULL;
++			return true;
++
++		case DSM_OP_DESTROY:
++			if (slot != NULL)
++				slot->handle = 0;
++			*mapped_address = NULL;
++			*mapped_size = 0;
++			*impl_private = NULL;
++			return true;
++	}
++	return false;
++}
++#endif
++
+ bool
+ dsm_impl_op(dsm_op op, dsm_handle handle, Size request_size,
+ 			void **impl_private, void **mapped_address, Size *mapped_size,
+@@ -164,6 +295,11 @@
+ 	Assert((op != DSM_OP_CREATE && op != DSM_OP_ATTACH) ||
+ 		   (*mapped_address == NULL && *mapped_size == 0));
+ 
++#if defined(__wasi__)
++	return dsm_impl_lacho(op, handle, request_size, impl_private,
++						  mapped_address, mapped_size, elevel);
++#endif
++
+ 	switch (dynamic_shared_memory_type)
+ 	{
+ #ifdef USE_DSM_POSIX
+--- a/src/backend/storage/ipc/ipc.c
++++ b/src/backend/storage/ipc/ipc.c
+@@ -30,6 +30,7 @@
+ #include "storage/dsm.h"
+ #include "storage/ipc.h"
+ #include "tcop/tcopprot.h"
++#include "port/pgl_backend.h"
+ 
+ 
+ /*
+@@ -139,6 +140,16 @@
+ 		}
+ 		on_proc_exit_index = save_on_proc_exit_index;
+ 		*/
++	} else if (pgl_attached_backend && pgl_backend_state == 1) {
++		/*
++		 * Lacho: an attached backend leaves as a backend does: it aborts
++		 * its transaction and gives back its locks and its PGPROC. The host
++		 * then drops the instance.
++		 */
++		pgl_backend_state = 2;
++		proc_exit_prepare(code);
++		if (pgl_exit_hook)
++			pgl_exit_hook();
+ 	} else {
+ 		proc_exit_inprogress = true;
+ 		fprintf(stderr,"# proc_exit(%d) ignored at 118:%s\n",code, __FILE__);
+@@ -411,7 +422,8 @@
+         if (on_shmem_exit_index >= MAX_ON_EXITS) {
+             PDEBUG("# 412:" __FILE__ " on_shmem_exit(pg_on_exit_callback function, Datum arg) OVERFLOW");
+         }
+-    } else {
++    } else if (!pgl_attached_backend) {
++        /* Lacho: an attached backend keeps its callbacks; it does exit. */
+         PDEBUG("# 415:" __FILE__ " on_shmem_exit(pg_on_exit_callback function, Datum arg) STUB");
+         return;
+     }
+--- a/src/backend/storage/ipc/ipci.c
++++ b/src/backend/storage/ipc/ipci.c
+@@ -52,6 +52,7 @@
+ #include "storage/spin.h"
+ #include "utils/guc.h"
+ #include "utils/injection_point.h"
++#include "port/pgl_backend.h"
+ 
+ /* GUCs */
+ int			shared_memory_type = DEFAULT_SHARED_MEMORY_TYPE;
+@@ -151,6 +152,11 @@
+ 	size = add_size(size, StatsShmemSize());
+ 	size = add_size(size, WaitEventCustomShmemSize());
+ 	size = add_size(size, InjectionPointShmemSize());
++#if defined(__wasi__)
++	/* Lacho: per-backend signal slots, and the dynamic segment table. */
++	size = add_size(size, PglSharedSize());
++	size = add_size(size, 8192);
++#endif
+ 	size = add_size(size, SlotSyncShmemSize());
+ #ifdef EXEC_BACKEND
+ 	size = add_size(size, ShmemBackendArraySize());
+@@ -357,7 +363,23 @@
+ 	StatsShmemInit();
+ 	WaitEventCustomShmemInit();
+ 	InjectionPointShmemInit();
++#if defined(__wasi__)
++	PglSharedInit();
++#endif
++}
++
++#if defined(__wasi__)
++/*
++ * Lacho: set this backend's local pointers to the shared structures another
++ * backend created (what AttachSharedMemoryStructs does under EXEC_BACKEND).
++ * The caller holds a PGPROC and has IsUnderPostmaster set for the call.
++ */
++void
++pgl_attach_shmem_structs(void)
++{
++	CreateOrAttachShmemStructs();
+ }
++#endif
+ 
+ /*
+  * InitializeShmemGUCs
+--- a/src/backend/storage/ipc/latch.c
++++ b/src/backend/storage/ipc/latch.c
+@@ -62,6 +62,7 @@
+ #include "storage/pmsignal.h"
+ #include "utils/memutils.h"
+ #include "utils/resowner.h"
++#include "port/pgl_backend.h"
+ 
+ /*
+  * Select the fd readiness primitive to use. Normally the "most modern"
+@@ -680,6 +681,13 @@
+ 	 * not the top, so that they'll correctly process latch-setting events
+ 	 * that happen before they enter the loop.
+ 	 */
++#if defined(__wasi__)
++	/* Lacho: another backend sleeps in the host, not in poll(); we are
++	 * awake ourselves. */
++	if (latch->owner_pid != MyProcPid)
++		pgl_wake_latch_owner(latch);
++	return;
++#endif
+ 	owner_pid = latch->owner_pid;
+ 	if (owner_pid == 0)
+ 		return;
+@@ -1864,6 +1872,19 @@
+ 	WaitEvent  *cur_event;
+ 	struct pollfd *cur_pollfd;
+ 
++#if defined(__wasi__)
++	/*
++	 * Lacho: the host parks this backend until another one wakes it, a
++	 * signal or timeout arrives, or the time is up. The caller's loop
++	 * rechecks the latch and the time left. Sockets are never waited on:
++	 * the client's bytes are in place before the backend runs.
++	 */
++	if (cur_timeout == 0)
++		return -1;
++	pgl_wait(set->latch, cur_timeout);
++	return 0;
++#endif
++
+ 	/* Sleep */
+ 	rc = poll(set->pollfds, set->nevents, (int) cur_timeout);
+ 
+--- a/src/backend/storage/ipc/procsignal.c
++++ b/src/backend/storage/ipc/procsignal.c
+@@ -32,6 +32,7 @@
+ #include "storage/smgr.h"
+ #include "tcop/tcopprot.h"
+ #include "utils/memutils.h"
++#include "port/pgl_backend.h"
+ 
+ /*
+  * The SIGUSR1 signal is multiplexed to support signaling multiple event
+--- a/src/backend/storage/ipc/signalfuncs.c
++++ b/src/backend/storage/ipc/signalfuncs.c
+@@ -24,6 +24,7 @@
+ #include "storage/proc.h"
+ #include "storage/procarray.h"
+ #include "utils/acl.h"
++#include "port/pgl_backend.h"
+ #include "utils/fmgrprotos.h"
+ 
+ 
+@@ -98,10 +99,9 @@
+ 	 */
+ 
+ 	/* If we have setsid(), signal the backend's whole process group */
+-#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+-#   if PGDEBUG
+-    printf("# 103: FIXME: kill(pid=%d, sig=%d) ", pid, sig);
+-#   endif
++#if defined(__wasi__)
++	if (kill(pid, sig))
++#elif defined(__EMSCRIPTEN__)
+     if (0)
+ #elif defined(HAVE_SETSID)
+ 	if (kill(-pid, sig))
+--- a/src/backend/storage/ipc/sinvaladt.c
++++ b/src/backend/storage/ipc/sinvaladt.c
+@@ -288,7 +288,23 @@
+ 	 * set hasMessages appropriately.
+ 	 */
+ 	LWLockAcquire(SInvalWriteLock, LW_EXCLUSIVE);
+-#if defined(__EMSCRIPTEN__) || defined(__wasi__)
++#if defined(__wasi__)
++	/*
++	 * Lacho: a backend must be in pgprocnos, or the others' invalidation
++	 * messages never reach it. One process may come here more than once
++	 * (initdb's bootstrap and single-user passes run in the leader): its
++	 * entry is then in place already.
++	 */
++	oldPid = stateP->procPid;
++	if (oldPid != 0 && oldPid != MyProcPid)
++	{
++		LWLockRelease(SInvalWriteLock);
++		elog(ERROR, "sinval slot for backend %d is already in use by process %d",
++			 MyProcNumber, (int) oldPid);
++	}
++	if (oldPid == 0)
++		shmInvalBuffer->pgprocnos[shmInvalBuffer->numProcs++] = MyProcNumber;
++#elif defined(__EMSCRIPTEN__)
+     (void)oldPid;
+ #else
+ 	oldPid = stateP->procPid;
+--- a/src/backend/storage/lmgr/proc.c
++++ b/src/backend/storage/lmgr/proc.c
+@@ -72,11 +72,11 @@
+  * relatively infrequently (only at backend startup or shutdown) and not for
+  * very long, so a spinlock is okay.
+  */
+-NON_EXEC_STATIC slock_t *ProcStructLock = NULL;
++slock_t    *ProcStructLock = NULL;
+ 
+ /* Pointers to shared-memory structures */
+ PROC_HDR   *ProcGlobal = NULL;
+-NON_EXEC_STATIC PGPROC *AuxiliaryProcs = NULL;
++PGPROC	   *AuxiliaryProcs = NULL;
+ PGPROC	   *PreparedXactProcs = NULL;
+ 
+ /* If we are waiting for a lock, this points to the associated LOCALLOCK */
+--- a/src/backend/utils/error/elog.c
++++ b/src/backend/utils/error/elog.c
+@@ -598,7 +598,8 @@
+ 		 * worthy of panic, depending on which subprocess returns it.
+ 		 */
+ #if defined(__EMSCRIPTEN__) || defined(__wasi__)
+-        puts("# 600: proc_exit(FATAL) ignored\r\n");
++        /* Lacho: releases an attached backend's PGPROC; a no-op otherwise. */
++        proc_exit(1);
+ #else
+ 		proc_exit(1);
+ #endif
+--- a/src/backend/utils/init/postinit.c
++++ b/src/backend/utils/init/postinit.c
+@@ -66,6 +66,7 @@
+ #include "utils/snapmgr.h"
+ #include "utils/syscache.h"
+ #include "utils/timeout.h"
++#include "port/pgl_backend.h"
+ 
+ static HeapTuple GetDatabaseTuple(const char *dbname);
+ static HeapTuple GetDatabaseTupleByOid(Oid dboid);
+@@ -788,8 +789,11 @@
+ 	 * the XLOG machinery, and register to have it closed down at exit. In
+ 	 * other cases, the startup process is responsible for starting up the
+ 	 * XLOG machinery, and the checkpointer for closing it down.
++	 *
++	 * Lacho: a backend that attached to another backend's shared memory
++	 * finds the cluster running, as a postmaster child does.
+ 	 */
+-	if (!IsUnderPostmaster)
++	if (!IsUnderPostmaster && !pgl_attached_backend)
+ 	{
+ 		/*
+ 		 * We don't yet have an aux-process resource owner, but StartupXLOG
+--- a/src/backend/utils/misc/timeout.c
++++ b/src/backend/utils/misc/timeout.c
+@@ -20,6 +20,7 @@
+ #include "storage/latch.h"
+ #include "utils/timeout.h"
+ #include "utils/timestamp.h"
++#include "port/pgl_backend.h"
+ 
+ 
+ /* Data about any one timeout reason */
+@@ -76,6 +77,11 @@
+  * false, so that can change asynchronously even when alarm_enabled is false.
+  */
+ static volatile sig_atomic_t signal_pending = false;
++
++#if defined(__wasi__)
++/* Lacho: when the nearest active timeout is due; 0 with none. */
++static TimestampTz pgl_alarm_due_at = 0;
++#endif
+ static volatile TimestampTz signal_due_at = 0;
+ 
+ 
+@@ -116,7 +122,7 @@
+ insert_timeout(TimeoutId id, int index)
+ {
+ 	int			i;
+-#if defined(__EMSCRIPTEN__) || defined(__wasi__)
++#if defined(__EMSCRIPTEN__)
+     if (!insert_timeout_warned) //(index<0)
+     {
+         insert_timeout_warned = true;
+@@ -221,8 +227,19 @@
+ schedule_alarm(TimestampTz now)
+ {
+ #if defined(__wasi__)
+-    puts("# 224: schedule_alarm(TimestampTz now)");
+-    (void)signal_due_at;
++	/*
++	 * Lacho: there is no SIGALRM. The nearest timeout is looked at when the
++	 * backend checks for interrupts and around every wait (pgl_alarm_check).
++	 */
++	(void) now;
++	(void) signal_due_at;
++	if (num_active_timeouts > 0)
++	{
++		enable_alarm();
++		pgl_alarm_due_at = active_timeouts[0]->fin_time;
++	}
++	else
++		pgl_alarm_due_at = 0;
+ #else
+ 	if (num_active_timeouts > 0)
+ 	{
+@@ -369,7 +386,40 @@
+ /*****************************************************************************
+  * Signal handler
+  *****************************************************************************/
++
++#if defined(__wasi__)
++static void handle_sig_alarm(SIGNAL_ARGS);
++
++/* Run the timeouts that are due, as the SIGALRM handler would. */
++void
++pgl_alarm_check(void)
++{
++	if (pgl_alarm_due_at == 0)
++		return;
++	if (num_active_timeouts == 0)
++	{
++		pgl_alarm_due_at = 0;
++		return;
++	}
++	if (!alarm_enabled || GetCurrentTimestamp() < pgl_alarm_due_at)
++		return;
++	pgl_alarm_due_at = 0;
++	handle_sig_alarm(SIGALRM);
++}
+ 
++/* Microseconds until the nearest timeout, or -1 with none pending. */
++long long
++pgl_alarm_remaining_us(void)
++{
++	TimestampTz now;
++
++	if (pgl_alarm_due_at == 0 || num_active_timeouts == 0)
++		return -1;
++	now = GetCurrentTimestamp();
++	return now >= pgl_alarm_due_at ? 0 : (long long) (pgl_alarm_due_at - now);
++}
++#endif
++
+ /*
+  * Signal handler for SIGALRM
+  *
+--- a/src/include/miscadmin.h
++++ b/src/include/miscadmin.h
+@@ -109,7 +109,18 @@
+ extern void ProcessInterrupts(void);
+ 
+ /* Test whether an interrupt is pending */
+-#ifndef WIN32
++#if defined(__wasi__)
++/*
++ * Lacho: no kernel interrupts a wasm backend. Every PGL_CFI_INTERVAL checks
++ * it looks at the signals other backends sent it and at its timeouts, and
++ * lets another backend run (pgl_backend.c).
++ */
++extern PGDLLIMPORT int pgl_cfi_countdown;
++extern int	pgl_cfi_tick(void);
++#define INTERRUPTS_PENDING_CONDITION() \
++	(unlikely(--pgl_cfi_countdown < 0) ? pgl_cfi_tick() : 0, \
++	 unlikely(InterruptPending))
++#elif !defined(WIN32)
+ #define INTERRUPTS_PENDING_CONDITION() \
+ 	(unlikely(InterruptPending))
+ #else
+--- a/src/include/port/pgl_backend.h
++++ b/src/include/port/pgl_backend.h
+@@ -0,0 +1,75 @@
++/*-------------------------------------------------------------------------
++ *
++ * pgl_backend.h
++ *	  Lacho: several Postgres backends in one wasm linear memory.
++ *
++ * Every backend is an instance of the same module on the app's memory. They
++ * share the Postgres shared memory segment and are otherwise processes to
++ * each other. What a kernel gives processes comes from the host instead:
++ * blocking and waking (a futex), and from this file: signals and timers.
++ *
++ * src/include/port/pgl_backend.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef PGL_BACKEND_H
++#define PGL_BACKEND_H
++
++#if defined(__wasi__)
++
++/*
++ * The host's futex. engine_wait gives up this backend's turn, sleeps until
++ * a wake on addr or until timeout_us has passed (< 0: no limit), and takes
++ * a turn again. It returns at once when *addr != expected.
++ * Returns 0 woken, 1 value differed, 2 timed out.
++ */
++__attribute__((import_module("lacho_host"), import_name("engine_wait")))
++extern int	lacho_engine_wait(volatile int *addr, int expected, long long timeout_us);
++
++/* Wake up to count backends waiting on addr. Returns how many. */
++__attribute__((import_module("lacho_host"), import_name("engine_wake")))
++extern int	lacho_engine_wake(volatile int *addr, int count);
++
++/* Let another backend run if one has waited long enough. */
++__attribute__((import_module("lacho_host"), import_name("engine_yield")))
++extern void lacho_engine_yield(void);
++
++struct Latch;
++struct LWLock;
++
++/* CHECK_FOR_INTERRUPTS() calls pgl_cfi_tick() once per this many checks. */
++#define PGL_CFI_INTERVAL 256
++
++/* 0 not started, 1 running, 2 exited (its PGPROC is released) */
++extern int	pgl_backend_state;
++
++/* Called when an attached backend exits, after its cleanup. */
++extern void (*pgl_exit_hook) (void);
++
++/* This backend attached to shared memory another backend created. */
++extern bool pgl_attached_backend;
++
++/* 0 for the backend that created the cluster's shared memory. */
++extern int	pgl_slot;
++
++extern Size PglSharedSize(void);
++extern void PglSharedInit(void);
++
++extern void pgl_backend_register(void);
++extern void pgl_dispatch_signals(void);
++extern void pgl_wait(struct Latch *latch, long timeout_ms);
++extern void pgl_wake_latch_owner(struct Latch *latch);
++extern int	pgl_kill(int pid, int sig);
++extern struct LWLock *pgl_checkpoint_lock(void);
++
++/* timeout.c */
++extern void pgl_alarm_check(void);
++extern long long pgl_alarm_remaining_us(void);
++
++/* signals between backends go through shared memory, not the kernel */
++#undef kill
++#define kill(pid, sig) pgl_kill(pid, sig)
++
++#endif							/* __wasi__ */
++
++#endif							/* PGL_BACKEND_H */
+--- a/src/include/port/wasm_common.h
++++ b/src/include/port/wasm_common.h
+@@ -25,10 +25,13 @@
+ /* --------------- how to configure those when installed ? ---------------- */
+ 
+ // socket emulation via file, need to go in PGDATA for nodefs mount in web mode
+-#define PGS_ILOCK "/tmp/pglite/base/.s.PGSQL.5432.lock.in"
+-#define PGS_IN    "/tmp/pglite/base/.s.PGSQL.5432.in"
+-#define PGS_OLOCK "/tmp/pglite/base/.s.PGSQL.5432.lock.out"
+-#define PGS_OUT   "/tmp/pglite/base/.s.PGSQL.5432.out"
++/* Lacho: one set of files per backend. Slot 0 keeps the plain names; slot N
++ * uses .s.PGSQL.5432-N. */
++extern const char *pgl_sock_path(int which);
++#define PGS_ILOCK pgl_sock_path(0)
++#define PGS_IN    pgl_sock_path(1)
++#define PGS_OLOCK pgl_sock_path(2)
++#define PGS_OUT   pgl_sock_path(3)
+ 
+ 
+ 
+@@ -64,7 +67,8 @@
+         "-c", "synchronous_commit=on",\
+         "-c", "wal_buffers=4MB",\
+         "-c", "min_wal_size=80MB",\
+-        "-c", "shared_buffers=128MB"
++        "-c", "shared_buffers=128MB",\
++        "-c", "shared_memory_type=sysv"
+ 
+ // we want client and server in the same lib for now.
+ #if defined(PG_INITDB) && defined(PG_MAIN)
+@@ -208,7 +212,12 @@
+ shmget (key_t __key, size_t __size, int __shmflg) {
+ 	printf("# FIXING: int shmget (key_t __key=%d, size_t __size=%zu, int __shmflg=%d) pagesize default=%d\n", __key, __size, __shmflg, getpagesize());
+     if (!FAKE_KEY) {
+-    	FAKE_SHM =  malloc(__size);
++    	/* Lacho: the shared segment gets pages of its own (memory.grow), away
++    	 * from this backend's private heap, so other backends can attach to
++    	 * it at the same address. */
++    	FAKE_SHM = sbrk((__size + 65535) & ~((size_t) 65535));
++    	if (FAKE_SHM == (void *) -1)
++    		return -1;
+         FAKE_KEY = 666;
+         return (int)FAKE_KEY;
+     } else {
+--- a/src/port/pgsleep.c
++++ b/src/port/pgsleep.c
+@@ -12,6 +12,10 @@
+  */
+ #include "c.h"
+ 
++#if defined(__wasi__) && !defined(FRONTEND)
++#include "port/pgl_backend.h"
++#endif
++
+ #include <time.h>
+ 
+ /*
+@@ -42,6 +46,13 @@
+ {
+ 	if (microsec > 0)
+ 	{
++#if defined(__wasi__) && !defined(FRONTEND)
++		/* Lacho: sleep in the host, so other backends run meanwhile. */
++		static volatile int nobody_wakes = 0;
++
++		(void) lacho_engine_wait(&nobody_wakes, 0, microsec);
++		return;
++#endif
+ #ifndef WIN32
+ 		struct timespec delay;
+ 

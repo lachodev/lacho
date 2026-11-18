@@ -12,18 +12,107 @@
 //! SQLite methods (decoded from the generic call packet):
 //! - `exec` args: `{ sql: text, params: list }`
 //! - `checkpoint` — fold the WAL into `db.sqlite` so a file copy is complete
+//!
+//! Several queries at once: the database is in WAL mode with one primary
+//! connection and a few read-only ones (`lacho_addon_call_on`, one host
+//! thread each). The host runs one of those threads at a time and they hand
+//! over every [`YIELD_EVERY`] VM steps, so a slow query does not hold up
+//! the others.
 
+use std::cell::UnsafeCell;
+use std::ffi::c_int;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, bail, Context, Result};
 use lacho_addon_protocol::{decode_call, encode_reply, Call, Reply, Value};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params_from_iter, Connection};
+use rusqlite::{ffi, params_from_iter, Connection, OpenFlags, Statement};
 
 const DB_PATH: &str = "/sqlite/db.sqlite";
 
-static DB: Mutex<Option<Connection>> = Mutex::new(None);
+/// Connections to the one database. Slot 0 is the primary: every write,
+/// every transaction and every statement that changes connection state runs
+/// there. The others only read, each on a thread of its own.
+const SLOTS: usize = 4;
+/// C stack of a reader slot's thread (the primary has the module's own).
+const READER_STACK: usize = 256 * 1024;
+/// VM steps between two yields to the app's other queries.
+const YIELD_EVERY: c_int = 1000;
+/// `lacho_addon_call_on`: this statement has to run on the primary.
+const NEEDS_PRIMARY: i32 = -9;
+
+/// The host runs one thread of this engine at a time and switches between
+/// them only inside [`engine_yield`], so a slot is touched by one thread and
+/// nothing here is entered twice at once.
+struct Slots {
+    conns: UnsafeCell<[Option<Connection>; SLOTS]>,
+    stacks: UnsafeCell<[usize; SLOTS]>,
+}
+
+unsafe impl Sync for Slots {}
+
+static SLOTS_STATE: Slots = Slots {
+    conns: UnsafeCell::new([const { None }; SLOTS]),
+    stacks: UnsafeCell::new([0; SLOTS]),
+};
+
+/// The primary has an open transaction: readers would not see its writes.
+static PRIMARY_IN_TXN: AtomicBool = AtomicBool::new(false);
+/// The primary's connection state differs from a fresh one (an attached
+/// database, a temp object, a session PRAGMA): only it can answer.
+static READERS_OFF: AtomicBool = AtomicBool::new(false);
+
+#[link(wasm_import_module = "lacho_host")]
+extern "C" {
+    /// Let another thread of this engine run. Returns when it is this
+    /// thread's turn again.
+    fn engine_yield();
+}
+
+extern "C" {
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+}
+
+/// `fcntl` for SQLite's unix VFS. WASI has no advisory file locks, and this
+/// engine is the only process that opens the database: lock requests succeed
+/// (SQLite still tracks locks between its own connections).
+unsafe extern "C" fn lacho_fcntl(fd: c_int, cmd: c_int, va: *const c_int) -> c_int {
+    // F_GETLK, F_SETLK, F_SETLKW as sqlite3.c defines them for WASI.
+    const LOCK_CMDS: [c_int; 3] = [12, 13, 14];
+    // F_SETFD and F_SETFL take an int.
+    const INT_CMDS: [c_int; 2] = [2, 4];
+    if LOCK_CMDS.contains(&cmd) {
+        return 0;
+    }
+    let arg = if INT_CMDS.contains(&cmd) && !va.is_null() { *va } else { 0 };
+    fcntl(fd, cmd, arg)
+}
+
+/// The VFS that keeps the wal-index on the heap, with [`lacho_fcntl`].
+fn use_excl_vfs() -> Result<()> {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    unsafe {
+        let vfs = ffi::sqlite3_vfs_find(c"unix-excl".as_ptr());
+        if vfs.is_null() {
+            bail!("sqlite has no unix-excl vfs");
+        }
+        let set = (*vfs).xSetSystemCall.ok_or_else(|| anyhow!("unix-excl has no system call table"))?;
+        let call: unsafe extern "C" fn() = std::mem::transmute(
+            lacho_fcntl as unsafe extern "C" fn(c_int, c_int, *const c_int) -> c_int,
+        );
+        let rc = set(vfs, c"fcntl".as_ptr(), Some(call));
+        if rc != ffi::SQLITE_OK {
+            bail!("sqlite refused the fcntl override ({rc})");
+        }
+    }
+    DONE.store(true, Ordering::Relaxed);
+    Ok(())
+}
 
 fn wire_to_sql(v: &Value) -> Result<SqlValue> {
     Ok(match v {
@@ -52,50 +141,188 @@ fn row_to_wire(row: &rusqlite::Row<'_>) -> Result<Vec<Value>> {
     Ok(values)
 }
 
+fn conn(slot: usize) -> Option<&'static Connection> {
+    // SAFETY: see [`Slots`].
+    unsafe { (&(*SLOTS_STATE.conns.get()))[slot].as_ref() }
+}
+
+/// A busy database: let the thread that holds it run, then try again.
+fn busy(tries: i32) -> bool {
+    unsafe { engine_yield() };
+    tries < 10_000
+}
+
+/// Open `slot`'s connection (once).
+fn open_conn(slot: usize) -> Result<&'static Connection> {
+    if let Some(conn) = conn(slot) {
+        return Ok(conn);
+    }
+    use_excl_vfs()?;
+    let conn = Connection::open_with_flags_and_vfs(DB_PATH, OpenFlags::default(), "unix-excl")
+        .with_context(|| format!("open {DB_PATH}"))?;
+    conn.busy_handler(Some(busy)).context("busy handler")?;
+    if slot == 0 {
+        // WAL: readers on the other slots never wait for a write here, and a
+        // write never waits for them.
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .context("journal_mode")?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            bail!("sqlite journal_mode is `{mode}`, not wal");
+        }
+        conn.pragma_update(None, "synchronous", "FULL")
+            .context("synchronous")?;
+        eprintln!("[lacho-sqlite] open {DB_PATH} journal_mode={mode}");
+    } else {
+        conn.pragma_update(None, "query_only", "ON").context("query_only")?;
+        conn.pragma_update(None, "cache_size", -512).context("cache_size")?;
+    }
+    conn.progress_handler(
+        YIELD_EVERY,
+        Some(|| {
+            unsafe { engine_yield() };
+            false
+        }),
+    );
+    // SAFETY: see [`Slots`].
+    unsafe {
+        (&mut (*SLOTS_STATE.conns.get()))[slot] = Some(conn);
+    }
+    Ok(self::conn(slot).expect("just opened"))
+}
+
 fn open_db() -> Result<()> {
-    let mut guard = DB.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-    if guard.is_some() {
+    if conn(0).is_some() {
         return Ok(());
     }
-
+    // Left by builds that locked the database with a dot-file.
     let _ = std::fs::remove_dir_all(format!("{DB_PATH}.lock"));
+    open_conn(0).map(|_| ())
+}
 
-    let conn = Connection::open(DB_PATH).with_context(|| format!("open {DB_PATH}"))?;
-
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
-        .context("journal_mode")?;
-    let _lock: String = conn
-        .query_row("PRAGMA locking_mode=EXCLUSIVE", [], |r| r.get(0))
-        .context("locking_mode")?;
-    conn.pragma_update(None, "synchronous", "FULL")
-        .context("synchronous")?;
-    conn.execute_batch("BEGIN IMMEDIATE; COMMIT;")
-        .context("begin")?;
-
-    eprintln!("[lacho-sqlite] open {DB_PATH} journal_mode={mode}");
-    *guard = Some(conn);
-    Ok(())
+fn take_conns() -> [Option<Connection>; SLOTS] {
+    PRIMARY_IN_TXN.store(false, Ordering::Relaxed);
+    READERS_OFF.store(false, Ordering::Relaxed);
+    // SAFETY: see [`Slots`].
+    unsafe { std::mem::replace(&mut *SLOTS_STATE.conns.get(), [const { None }; SLOTS]) }
 }
 
 fn close_db() -> Result<()> {
-    let mut guard = DB.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-    *guard = None;
+    let mut conns = take_conns();
+    // Readers first: the last connection to close folds the WAL.
+    for slot in (0..SLOTS).rev() {
+        conns[slot] = None;
+    }
     Ok(())
 }
 
+/// The connections belong to a memory image whose files are gone from this
+/// process: drop them without touching those files.
 fn abandon_db() -> Result<()> {
-    let mut guard = DB.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-    if let Some(conn) = guard.take() {
+    for conn in take_conns().into_iter().flatten() {
         std::mem::forget(conn);
     }
     let _ = std::fs::remove_dir_all(format!("{DB_PATH}.lock"));
     Ok(())
 }
 
+/// The statement's first word, upper case.
+fn first_word(sql: &str) -> String {
+    sql.trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// PRAGMAs that set something only the database file or the primary's own
+/// bookkeeping holds; a reader's answers stay the same after them.
+const FILE_PRAGMAS: [&str; 16] = [
+    "journal_mode",
+    "synchronous",
+    "wal_autocheckpoint",
+    "wal_checkpoint",
+    "busy_timeout",
+    "foreign_keys",
+    "cache_size",
+    "optimize",
+    "user_version",
+    "application_id",
+    "auto_vacuum",
+    "journal_size_limit",
+    "mmap_size",
+    "page_size",
+    "secure_delete",
+    "incremental_vacuum",
+];
+
+/// The primary is about to run `sql`: does it change what only this
+/// connection sees?
+fn changes_session(sql: &str) -> bool {
+    let word = first_word(sql);
+    match word.as_str() {
+        "ATTACH" | "DETACH" => true,
+        "CREATE" => {
+            let upper = sql.to_ascii_uppercase();
+            upper.contains(" TEMP ") || upper.contains(" TEMPORARY ")
+        }
+        "PRAGMA" => {
+            if !sql.contains('=') && !sql.contains('(') {
+                return false;
+            }
+            let lower = sql.to_ascii_lowercase();
+            let rest = lower.trim_start().trim_start_matches("pragma").trim_start();
+            let ident = rest.split(['=', '(', ' ', ';']).next().unwrap_or("");
+            let name = ident.rsplit('.').next().unwrap_or(ident);
+            // Out of WAL, a reader would hold the database against a write.
+            if name == "journal_mode" && !lower.contains("wal") {
+                return true;
+            }
+            !FILE_PRAGMAS.contains(&name)
+        }
+        _ => false,
+    }
+}
+
+/// A reader may try `sql`: a plain read while the primary has no open
+/// transaction and no state of its own.
+fn reader_may_try(sql: &str) -> bool {
+    if PRIMARY_IN_TXN.load(Ordering::Relaxed) || READERS_OFF.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !matches!(first_word(sql).as_str(), "SELECT" | "WITH" | "VALUES" | "EXPLAIN") {
+        return false;
+    }
+    // These read the connection that wrote, not the database.
+    let lower = sql.to_ascii_lowercase();
+    !(lower.contains("last_insert_rowid") || lower.contains("changes("))
+}
+
+fn sql_params(params: &[Value]) -> Result<Vec<SqlValue>> {
+    params.iter().map(wire_to_sql).collect()
+}
+
+fn run_query(stmt: &mut Statement<'_>, params: &[SqlValue]) -> Result<Value> {
+    let cols: Vec<Value> = stmt
+        .column_names()
+        .iter()
+        .map(|s| Value::Text((*s).as_bytes().to_vec()))
+        .collect();
+    let mut rows_out = Vec::new();
+    let mut rows = stmt.query(params_from_iter(params.iter()))?;
+    while let Some(row) = rows.next()? {
+        rows_out.push(Value::List(row_to_wire(row)?));
+    }
+    Ok(Value::Map(vec![
+        ("columns".into(), Value::List(cols)),
+        ("rows".into(), Value::List(rows_out)),
+        ("changes".into(), Value::Integer(0)),
+        ("last_insert_rowid".into(), Value::Integer(0)),
+    ]))
+}
+
 fn run_stmt(conn: &Connection, sql: &str, params: &[Value]) -> Result<Value> {
-    let sql_params: Result<Vec<SqlValue>> = params.iter().map(wire_to_sql).collect();
-    let sql_params = sql_params?;
+    let sql_params = sql_params(params)?;
     let trimmed = sql.trim_start();
     let upper = trimmed.to_ascii_uppercase();
     let is_query = upper.starts_with("SELECT")
@@ -105,22 +332,7 @@ fn run_stmt(conn: &Connection, sql: &str, params: &[Value]) -> Result<Value> {
 
     if is_query {
         let mut stmt = conn.prepare(sql)?;
-        let cols: Vec<Value> = stmt
-            .column_names()
-            .iter()
-            .map(|s| Value::Text((*s).as_bytes().to_vec()))
-            .collect();
-        let mut rows_out = Vec::new();
-        let mut rows = stmt.query(params_from_iter(sql_params.iter()))?;
-        while let Some(row) = rows.next()? {
-            rows_out.push(Value::List(row_to_wire(row)?));
-        }
-        Ok(Value::Map(vec![
-            ("columns".into(), Value::List(cols)),
-            ("rows".into(), Value::List(rows_out)),
-            ("changes".into(), Value::Integer(0)),
-            ("last_insert_rowid".into(), Value::Integer(0)),
-        ]))
+        run_query(&mut stmt, &sql_params)
     } else if params.is_empty() {
         conn.execute_batch(sql)?;
         Ok(Value::Map(vec![
@@ -146,29 +358,57 @@ fn run_stmt(conn: &Connection, sql: &str, params: &[Value]) -> Result<Value> {
     }
 }
 
+/// One statement on the primary.
+fn exec_primary(sql: &str, params: &[Value]) -> Result<Value> {
+    let conn = conn(0).ok_or_else(|| anyhow!("sqlite is not open"))?;
+    if changes_session(sql) {
+        READERS_OFF.store(true, Ordering::Relaxed);
+    }
+    let result = run_stmt(conn, sql, params);
+    PRIMARY_IN_TXN.store(!conn.is_autocommit(), Ordering::Relaxed);
+    result
+}
+
+/// One read on a reader slot. `None`: the primary has to run it (not a plain
+/// read, or anything went wrong here; the primary gives the real answer).
+fn exec_reader(slot: usize, sql: &str, params: &[Value]) -> Option<Value> {
+    if !reader_may_try(sql) {
+        return None;
+    }
+    let conn = open_conn(slot).ok()?;
+    let mut stmt = conn.prepare(sql).ok()?;
+    if !stmt.readonly() {
+        return None;
+    }
+    let params = sql_params(params).ok()?;
+    run_query(&mut stmt, &params).ok()
+}
+
+fn exec_args(call: &Call) -> Result<(String, Vec<Value>)> {
+    let sql = call
+        .args
+        .map_get("sql")
+        .and_then(Value::as_text_str)
+        .ok_or_else(|| anyhow!("exec requires sql text"))?;
+    if sql.is_empty() {
+        bail!("empty sql");
+    }
+    let params = match call.args.map_get("params") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::List(values)) => values.clone(),
+        Some(_) => bail!("exec params must be a list"),
+    };
+    Ok((sql.to_string(), params))
+}
+
 fn handle_call(call: &Call) -> Result<Value> {
     match call.method.as_str() {
         "exec" => {
-            let sql = call
-                .args
-                .map_get("sql")
-                .and_then(Value::as_text_str)
-                .ok_or_else(|| anyhow!("exec requires sql text"))?;
-            if sql.is_empty() {
-                bail!("empty sql");
-            }
-            let params = match call.args.map_get("params") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::List(values)) => values.clone(),
-                Some(_) => bail!("exec params must be a list"),
-            };
-            let guard = DB.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-            let conn = guard.as_ref().ok_or_else(|| anyhow!("not open"))?;
-            run_stmt(conn, &sql, &params)
+            let (sql, params) = exec_args(call)?;
+            exec_primary(&sql, &params)
         }
         "checkpoint" => {
-            let guard = DB.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-            let conn = guard.as_ref().ok_or_else(|| anyhow!("not open"))?;
+            let conn = conn(0).ok_or_else(|| anyhow!("not open"))?;
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
             Ok(Value::Null)
         }
@@ -228,12 +468,7 @@ pub extern "C" fn lacho_addon_call(
     if in_ptr.is_null() || in_len == 0 {
         return write_out(out_ptr, out_cap, &encode_error("empty request"));
     }
-    if DB
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|_| ()))
-        .is_none()
-    {
+    if conn(0).is_none() {
         return -2;
     }
 
@@ -255,6 +490,71 @@ pub extern "C" fn lacho_addon_call(
             &encode_error(format!("encode reply: {e}")),
         ),
     }
+}
+
+/// [`lacho_addon_call`] on connection `slot`, from that slot's thread. A
+/// reader slot answers plain reads; for anything else it returns
+/// `NEEDS_PRIMARY` and has changed nothing.
+#[no_mangle]
+pub extern "C" fn lacho_addon_call_on(
+    slot: u32,
+    in_ptr: *const u8,
+    in_len: u32,
+    out_ptr: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    let slot = slot as usize;
+    if slot == 0 {
+        return lacho_addon_call(in_ptr, in_len, out_ptr, out_cap);
+    }
+    if slot >= SLOTS || in_ptr.is_null() || in_len == 0 || conn(0).is_none() {
+        return NEEDS_PRIMARY;
+    }
+    let input = unsafe { slice::from_raw_parts(in_ptr, in_len as usize) };
+    let Ok(call) = decode_call(input) else {
+        return NEEDS_PRIMARY;
+    };
+    if call.method != "exec" {
+        return NEEDS_PRIMARY;
+    }
+    let Ok((sql, params)) = exec_args(&call) else {
+        return NEEDS_PRIMARY;
+    };
+    let Some(value) = exec_reader(slot, &sql, &params) else {
+        return NEEDS_PRIMARY;
+    };
+    match encode_reply(&Reply::Ok(value)) {
+        Ok(bytes) => write_out(out_ptr, out_cap, &bytes),
+        Err(_) => NEEDS_PRIMARY,
+    }
+}
+
+/// Top of the C stack for `slot`'s thread; 0 for the primary (it runs on
+/// the module's own stack) or a slot that does not exist. The same address
+/// every time, so it also holds after a memory image comes back.
+#[no_mangle]
+pub extern "C" fn lacho_addon_stack(slot: u32) -> i32 {
+    let slot = slot as usize;
+    if slot == 0 || slot >= SLOTS {
+        return 0;
+    }
+    // SAFETY: see [`Slots`].
+    let stacks = unsafe { &mut *SLOTS_STATE.stacks.get() };
+    if stacks[slot] == 0 {
+        let base = lacho_addon_alloc(READER_STACK as u32) as usize;
+        if base == 0 {
+            return 0;
+        }
+        // The stack grows down; 16-byte aligned like the linker's own.
+        stacks[slot] = (base + READER_STACK) & !15;
+    }
+    stacks[slot] as i32
+}
+
+/// Reader slots this engine has, beside the primary.
+#[no_mangle]
+pub extern "C" fn lacho_addon_readers() -> i32 {
+    (SLOTS - 1) as i32
 }
 
 /// Guest frame in, guest frame out. Pointers are this module's memory.
@@ -352,9 +652,7 @@ fn guest_bytes(ptr: i32, len: i32) -> Vec<u8> {
 }
 
 fn exec_sql(sql: &str, params: &[Value]) -> Result<Value> {
-    let guard = DB.lock().map_err(|_| anyhow!("db lock poisoned"))?;
-    let conn = guard.as_ref().ok_or_else(|| anyhow!("sqlite is not open"))?;
-    run_stmt(conn, sql, params)
+    exec_primary(sql, params)
 }
 
 fn write_frame(out_ptr: i32, out_cap: i32, n_out: i32, frame: &[u8]) -> i32 {

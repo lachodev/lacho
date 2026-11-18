@@ -202,6 +202,11 @@ fn compile_guest(
     compile_raw(engine, linker, raw, release, attached)
 }
 
+/// A component-model binary (layer 1), not a core module.
+fn is_component(wasm: &[u8]) -> bool {
+    wasm.len() >= 8 && wasm[..4] == *b"\0asm" && wasm[4..8] == [0x0d, 0x00, 0x01, 0x00]
+}
+
 fn compile_raw(
     engine: &Engine,
     linker: &Linker<HostState>,
@@ -209,18 +214,8 @@ fn compile_raw(
     release: &Path,
     attached: &[String],
 ) -> Result<GuestManifest> {
-    if crate::component_guest::is_component(&raw) {
-        let component = crate::component_guest::compile(engine, &raw)?;
-        let runtime_id = hex::encode(Sha256::digest(&raw));
-        fs::write(release.join("guest.wasm"), &raw)?;
-        fs::write(
-            release.join("guest.cwasm"),
-            component.serialize().wt().context("serialize compiled guest")?,
-        )?;
-        return Ok(GuestManifest {
-            runtime_id,
-            wasm_bytes: raw.len() as u64,
-        });
+    if is_component(&raw) {
+        bail!("guest.wasm is a WASI component; Lacho runs core wasm modules (wasm32-wasip1)");
     }
     let mut attached: Vec<String> = attached.to_vec();
     attached.sort();
@@ -231,6 +226,13 @@ fn compile_raw(
         Some(tc) => crate::merge::prepare_shared_guest(&raw, &tc, &attached)
             .with_context(|| format!("prepare shared-memory guest from {}", tc.display()))?,
         None => raw,
+    };
+    // A threads build (merged or not) imports the app's shared memory, of the
+    // app memory's type.
+    let stitched = if crate::merge::imports_shared_memory_bytes(&stitched)? {
+        crate::merge::share_memory(&stitched)?
+    } else {
+        stitched
     };
     let prepared = snapshot::with_snapshot_exports(&stitched).context("prepare guest module")?;
     let module = Module::from_binary(engine, &prepared).wt().context("compile guest module")?;

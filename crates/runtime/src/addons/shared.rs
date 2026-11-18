@@ -45,10 +45,6 @@ impl MemoryGate {
         cv.notify_all();
     }
 
-    pub fn is_open(&self) -> bool {
-        *self.0 .0.lock().expect("memory gate") == GateState::Open
-    }
-
     /// Wait until the memory image is in place.
     pub fn wait(&self, timeout: Duration) -> Result<()> {
         let (lock, cv) = &*self.0;

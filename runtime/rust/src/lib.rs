@@ -12,7 +12,7 @@ mod spa;
 
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 use async_trait::async_trait;
 use lacho_core::builder::{
     BuildOutput, BuildRequest, Builder, CompileRequest, Language, PrebuiltBuilder, ProjectFile,
@@ -183,6 +183,12 @@ impl Builder for SourceBuilder {
             log.push_str("static: public/\n");
         }
 
+        let spa = project.spa.unwrap_or(built_ui && server.is_none());
+        // A root `index.html` is the site itself; only a UI directory beside
+        // the program gives way to it.
+        if server.is_some() && !html {
+            guest_owns_root(&static_dir, spa, &mut log).await?;
+        }
         if let Some(idx) = server {
             self.compile(idx, root, req.stage, req.app_id, &mut log, req.on_log)
                 .await?;
@@ -190,7 +196,7 @@ impl Builder for SourceBuilder {
 
         Ok(BuildOutput {
             options: DeployOptions {
-                spa: project.spa.unwrap_or(built_ui && server.is_none()),
+                spa,
                 static_prefixes: project.static_prefixes,
                 guest_prefixes: project.guest_prefixes,
                 not_found: project.not_found,
@@ -278,13 +284,17 @@ impl SourceBuilder {
                 .await?;
         }
         let has_server = server.is_some();
+        let spa = project.spa.unwrap_or(built_ui && !has_server);
+        if has_server {
+            guest_owns_root(&static_dir, spa, &mut log).await?;
+        }
         if let Some((dir, idx)) = server {
             self.compile(idx, &dir, req.stage, req.app_id, &mut log, req.on_log)
                 .await?;
         }
         Ok(BuildOutput {
             options: DeployOptions {
-                spa: project.spa.unwrap_or(built_ui && !has_server),
+                spa,
                 static_prefixes: project.static_prefixes.clone(),
                 guest_prefixes: project.guest_prefixes.clone(),
                 not_found: project.not_found.clone(),
@@ -367,6 +377,25 @@ async fn copy_site(root: &std::path::Path, dst: &std::path::Path) -> anyhow::Res
             tokio::fs::copy(e.path(), dst.join(&*name)).await?;
         }
     }
+    Ok(())
+}
+
+/// The edge serves a static file before the guest. Without `spa` the program
+/// owns every page, so a staged root `index.html` would answer `/` in its
+/// place. The other UI files stay static.
+async fn guest_owns_root(
+    static_dir: &std::path::Path,
+    spa: bool,
+    log: &mut String,
+) -> anyhow::Result<()> {
+    let index = static_dir.join("index.html");
+    if spa || !index.is_file() {
+        return Ok(());
+    }
+    tokio::fs::remove_file(&index)
+        .await
+        .with_context(|| format!("remove {}", index.display()))?;
+    log.push_str("static: index.html left to the program (not a spa)\n");
     Ok(())
 }
 

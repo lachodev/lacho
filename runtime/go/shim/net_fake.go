@@ -44,6 +44,12 @@ func lachoRespond(id int32, ptr *byte, n int32) int32
 //go:wasmimport lacho_host dial
 func lachoDial() int32
 
+// The guest closed outbound connection id. A database that keeps a session
+// per connection ends it.
+//
+//go:wasmimport lacho_host hangup
+func lachoHangup(id int32)
+
 //go:wasmimport lacho_host exchange
 func lachoExchange(id int32, class int32, ptr *byte, n int32, out *byte, outCap int32, nOut *int32) int32
 
@@ -140,6 +146,7 @@ type fakeNetFD struct {
 	outgoing     []byte
 	sent         bool
 	started      bool
+	hungUp       bool // the host was told this dialed connection is closed
 	flushed      int
 	round        int
 	mu           sync.Mutex
@@ -327,6 +334,10 @@ func (ffd *fakeNetFD) Close() error {
 		ffd.finish()
 	} else if ffd.kind == kindDial {
 		_ = ffd.exchange()
+		if !ffd.hungUp {
+			ffd.hungUp = true
+			lachoHangup(ffd.id)
+		}
 	}
 	return nil
 }

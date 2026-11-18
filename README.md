@@ -8,7 +8,7 @@ GitHub is optional. Create an app and deploy a directory, or link a repository a
 
 ## Run
 
-The Rust toolchain is pinned in `rust-toolchain.toml` (beta, target `wasm32-wasip3`). Set `[builder] go = true` to compile Go apps with the `go` binary on `PATH`.
+The Rust toolchain is pinned in `rust-toolchain.toml` (beta, targets `wasm32-wasip1` and `wasm32-wasip1-threads`). Set `[builder] go = true` to compile Go apps with the `go` binary on `PATH`.
 
 ```bash
 cargo run -p lacho -- serve

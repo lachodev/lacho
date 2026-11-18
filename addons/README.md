@@ -22,11 +22,13 @@ Postgres uses the same sibling slot and `addon_call` routing. The vendored
 ## One wasm (guest + engines in one module, one memory)
 
 Socket guests — Go, and normal Rust programs (a `src/main.rs` bin, built for
-`wasm32-wasip1` with the tokio/socket2/libsqlite3 shims) — import
-`lacho_host.{sqlite_exec,valkey_wire,postgres_wire}` and get the engines the app
-attached **linked into the guest module at deploy** (`crates/runtime/src/merge.rs`
-`stitch`). Calls are in-module: pointers are addresses in the shared memory, nothing
-is copied between heaps and there is no host hop. Layout (`ENGINE_BAND`):
+`wasm32-wasip1-threads` with the tokio/socket2/libsqlite3 shims) — get the engines
+the app attached **linked into the guest module at deploy**
+(`crates/runtime/src/merge.rs` `prepare_shared_guest`). The module runs on one
+shared memory: the guest on its thread, each engine on a thread of its own, so a
+database call never blocks the app. The guest keeps its
+`lacho_host.{sqlite_exec,valkey_wire,postgres_wire}` calls; the host passes them
+to the engine's thread. Layout (`ENGINE_BAND`):
 
 | range | owner |
 |---|---|
@@ -66,6 +68,24 @@ Merged engines keep their data dirs and mounts (`/sqlite`, `/valkey`,
 console and libSQL HTTP calls run inside the guest's `wait` on its own store.
 Before an idle dump the host flushes them (Valkey `save`, SQLite `checkpoint`,
 Postgres `CHECKPOINT`).
+
+## SQLite: several queries at once
+
+The database is in WAL mode with one primary connection and three read-only
+ones, each on a host thread of its own (`EnginePool` in
+`crates/runtime/src/addons/mod.rs`). A statement goes to a free reader first; it
+answers a plain read and declines everything else (writes, transactions, PRAGMAs,
+anything while the primary has an open transaction), which then runs on the
+primary. Readers never wait for a write and a write never waits for them.
+
+SQLite is built without threads, so the host runs one of its threads at a time
+(`addons/turns.rs`) and they hand over every 1,000 VM steps
+(`lacho_host.engine_yield`). A slow query shares the engine with the others
+instead of holding them up; it does not use a second core.
+
+The build turns WAL on for WASI (`sqlite-wal.sh`) and uses SQLite's `unix-excl`
+VFS, which keeps the wal-index on the heap, with file locks answered in process:
+this engine is the only one that opens the database.
 
 ## Resource accounting
 

@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -39,7 +39,6 @@ struct HubInner {
     dump: DumpState,
     next_id: u32,
     closed: bool,
-    engine: VecDeque<EngineJob>,
 }
 
 enum DumpState {
@@ -53,21 +52,15 @@ pub(crate) enum WaitKind {
     Closed,
     Ready,
     Dump,
-    /// An engine merged into the guest (Postgres) has host jobs to run.
-    Engine,
-}
-
-/// One addon-protocol packet for an engine merged into the guest. Run by the
-/// guest's own `wait` import, on its store, between guest steps.
-pub(crate) struct EngineJob {
-    pub kind: String,
-    pub packet: Vec<u8>,
-    pub reply: std::sync::mpsc::SyncSender<Result<Vec<u8>, String>>,
 }
 
 /// How long the guest executor waits for host file or SQLite work before
 /// the guest parks on it.
 const FAST_JOB_WAIT: Duration = Duration::from_micros(250);
+
+/// How long an idle image waits for the guest's threads to park. A thread
+/// still busy then keeps the app awake; the ones already unwound rewind.
+const THREAD_PARK_LIMIT: Duration = Duration::from_secs(2);
 
 enum Job {
     Running,
@@ -89,14 +82,6 @@ pub(crate) enum IoReply {
     Failed,
 }
 
-/// Milliseconds a WASI directory read spends on the blocking pool.
-#[no_mangle]
-pub static LACHO_WASI_BLOCK_MS: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn clear_wasi_block() {
-    LACHO_WASI_BLOCK_MS.store(0, Ordering::Relaxed);
-}
-
 /// Shared by the guest thread, which blocks inside a host import, and the
 /// request thread, which only touches this queue.
 pub(crate) struct SockHub {
@@ -113,6 +98,14 @@ pub(crate) struct SockHub {
     /// The guest has called `wait` at least once: it is up and listening.
     reached_wait: AtomicBool,
     idle_dumped: AtomicBool,
+    /// Threads the guest started (`wasi.thread-spawn`) that are still running.
+    guest_threads: std::sync::atomic::AtomicUsize,
+    /// Guest threads unwound into memory for an image, not yet rewound.
+    parked_threads: std::sync::atomic::AtomicUsize,
+    /// The guest's threads can unwind (an Asyncify build).
+    threads_unwind: AtomicBool,
+    /// When the current image was asked for.
+    dump_asked: Mutex<Option<std::time::Instant>>,
     workers: crate::workers::Workers,
     file_ops: AtomicU64,
     sqlite_ops: AtomicU64,
@@ -133,7 +126,6 @@ impl SockHub {
                 dump: DumpState::Idle,
                 next_id: 0,
                 closed: false,
-                engine: VecDeque::new(),
             }),
             cv: Condvar::new(),
             ready: tokio::sync::Notify::new(),
@@ -144,6 +136,10 @@ impl SockHub {
             core_snapshot: AtomicBool::new(false),
             reached_wait: AtomicBool::new(false),
             idle_dumped: AtomicBool::new(false),
+            guest_threads: std::sync::atomic::AtomicUsize::new(0),
+            parked_threads: std::sync::atomic::AtomicUsize::new(0),
+            threads_unwind: AtomicBool::new(false),
+            dump_asked: Mutex::new(None),
             workers: crate::workers::Workers::shared(),
             file_ops: AtomicU64::new(0),
             sqlite_ops: AtomicU64::new(0),
@@ -177,6 +173,64 @@ impl SockHub {
         }
     }
 
+    pub(crate) fn thread_started(&self) {
+        self.guest_threads.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn thread_stopped(&self) {
+        self.guest_threads.fetch_sub(1, Ordering::AcqRel);
+        self.wake_waiters();
+    }
+
+    pub(crate) fn live_threads(&self) -> usize {
+        self.guest_threads.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_threads_unwind(&self, yes: bool) {
+        self.threads_unwind.store(yes, Ordering::Release);
+    }
+
+    pub(crate) fn add_parked(&self, n: usize) {
+        self.parked_threads.fetch_add(n, Ordering::AcqRel);
+        self.wake_waiters();
+    }
+
+    pub(crate) fn take_parked(&self, n: usize) {
+        self.parked_threads.fetch_sub(n, Ordering::AcqRel);
+    }
+
+    pub(crate) fn parked_threads(&self) -> usize {
+        self.parked_threads.load(Ordering::Acquire)
+    }
+
+    /// A guest thread parked on a futex should unwind now: an image is wanted.
+    pub(crate) fn thread_should_park(&self) -> bool {
+        self.threads_unwind.load(Ordering::Acquire) && self.wants_dump()
+    }
+
+    /// While an image waits for the guest's threads to unwind. `None` when it
+    /// can go ahead, `Some(true)` to keep waiting, `Some(false)` to give up.
+    fn threads_hold_dump(&self) -> Option<bool> {
+        if self.live_threads() == 0 {
+            return None;
+        }
+        if !self.threads_unwind.load(Ordering::Acquire) {
+            return Some(false);
+        }
+        let asked = *self.dump_asked.lock().expect("dump time poisoned");
+        Some(asked.is_none_or(|t| t.elapsed() < THREAD_PARK_LIMIT))
+    }
+
+    /// Block this (guest) thread until job `id` is no longer running or the
+    /// app stops. Only a guest thread other than the main one calls this: it
+    /// has no other work to run meanwhile.
+    pub(crate) fn wait_job(&self, id: u32) {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        while matches!(g.jobs.get(&id), Some(Job::Running)) && !g.closed {
+            g = self.cv.wait(g).expect("socket hub poisoned");
+        }
+    }
+
     fn note_wait(&self) {
         if !self.reached_wait.swap(true, Ordering::AcqRel) {
             self.wake_waiters();
@@ -203,44 +257,11 @@ impl SockHub {
         self.ready.notify_waiters();
     }
 
-    /// Run `packet` on the engine merged into this guest; blocks the caller
-    /// (a request thread) until the guest's `wait` serves it.
-    pub(crate) fn engine_call(
-        &self,
-        kind: &str,
-        packet: Vec<u8>,
-        timeout: std::time::Duration,
-    ) -> Result<Vec<u8>, String> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        {
-            let mut g = self.inner.lock().expect("socket hub poisoned");
-            if g.closed {
-                return Err("guest is closed".into());
-            }
-            g.engine.push_back(EngineJob { kind: kind.to_string(), packet, reply: tx });
-        }
-        self.wake_waiters();
-        wake_guest_sleep();
-        match rx.recv_timeout(timeout) {
-            Ok(r) => r,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                Err("merged engine did not answer in time".into())
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err("guest stopped before the engine answered".into())
-            }
-        }
-    }
-
-    pub(crate) fn take_engine_jobs(&self) -> Vec<EngineJob> {
-        let mut g = self.inner.lock().expect("socket hub poisoned");
-        g.engine.drain(..).collect()
-    }
-
     pub(crate) fn request_dump(&self) {
         let mut g = self.inner.lock().expect("socket hub poisoned");
         if matches!(g.dump, DumpState::Idle) {
             g.dump = DumpState::Wanted;
+            *self.dump_asked.lock().expect("dump time poisoned") = Some(std::time::Instant::now());
         }
         drop(g);
         self.wake_waiters();
@@ -253,6 +274,9 @@ impl SockHub {
         loop {
             if cancel.load(Ordering::Acquire) {
                 g.dump = DumpState::Failed;
+                drop(g);
+                // Unwound guest threads rewind from the guest's `wait`.
+                self.wake_waiters();
                 return None;
             }
             match std::mem::replace(&mut g.dump, DumpState::Idle) {
@@ -292,7 +316,6 @@ impl SockHub {
     pub(crate) fn set_delay(&self, delay: Duration) {
         let ms = delay.as_millis() as u64;
         self.delay_ms.store(ms, Ordering::Relaxed);
-        LACHO_WASI_BLOCK_MS.store(ms, Ordering::Relaxed);
     }
 
     fn delay(&self) -> Duration {
@@ -312,21 +335,50 @@ impl SockHub {
         }
     }
 
-    /// Run the addon off the guest executor and yield until it finishes.
-    /// The addon store is synchronous and must not be entered from that executor.
+    /// Run the query on a worker (the addon store is synchronous and never
+    /// entered from the guest's executor) and give its reply a moment. A
+    /// quick query is answered here. A slow one stays a job: the guest gets
+    /// its id and parks on it, free to serve its other requests meanwhile.
     pub(crate) async fn sqlite_off_executor(
         self: &Arc<Self>,
         sql: Vec<u8>,
         params: Vec<u8>,
     ) -> SqliteCall {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let hub = Arc::clone(self);
-        self.workers.spawn(Box::new(move || {
-            let _ = tx.send(hub.sqlite_call(&sql, &params));
-        }));
-        match rx.await {
-            Ok(call) => call,
-            Err(_) => SqliteCall::Failed,
+        self.sqlite_ops.fetch_add(1, Ordering::Relaxed);
+        let Ok(id) = self.new_job() else {
+            return SqliteCall::Failed;
+        };
+        self.dispatch_job(id, self.delay(), self.sqlite_work(sql, params));
+        let deadline = std::time::Instant::now() + FAST_JOB_WAIT;
+        loop {
+            match self.poll_job(id, None) {
+                PollJob::Ready(bytes) => return SqliteCall::Ready(bytes),
+                PollJob::Failed => return SqliteCall::Failed,
+                PollJob::Pending | PollJob::Need(_) => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                return SqliteCall::Pending(id);
+            }
+            // Other guests on this executor run while the reply is awaited.
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The work of one statement, for a worker thread.
+    fn sqlite_work(
+        &self,
+        sql: Vec<u8>,
+        params: Vec<u8>,
+    ) -> impl FnOnce() -> Result<Vec<u8>, anyhow::Error> + Send + 'static {
+        let ops = self.ops.clone();
+        move || {
+            let Some(ops) = ops else {
+                return Ok(error_frame("sqlite is not attached"));
+            };
+            match crate::sqlite_door::exec(&ops, &sql, &params) {
+                Ok(frame) => Ok(frame),
+                Err(err) => Ok(error_frame(&err.to_string())),
+            }
         }
     }
 
@@ -341,19 +393,7 @@ impl SockHub {
     /// Starts the query on `lacho-io` and returns a job id. The guest polls it.
     pub(crate) fn sqlite_start(self: &Arc<Self>, sql: &[u8], params: &[u8]) -> Result<u32, ()> {
         self.sqlite_ops.fetch_add(1, Ordering::Relaxed);
-        let ops = self.ops.clone();
-        let sql = sql.to_vec();
-        let params = params.to_vec();
-        let delay = self.delay();
-        self.start_job(delay, move || {
-            let Some(ops) = ops else {
-                return Ok(error_frame("sqlite is not attached"));
-            };
-            match crate::sqlite_door::exec(&ops, &sql, &params) {
-                Ok(frame) => Ok(frame),
-                Err(err) => Ok(error_frame(&err.to_string())),
-            }
-        })
+        self.start_job(self.delay(), self.sqlite_work(sql.to_vec(), params.to_vec()))
     }
 
     /// Starts a file operation on the shared worker pool.
@@ -378,6 +418,13 @@ impl SockHub {
         let read_len = read_len.min(8 * 1024 * 1024);
         self.file_ops.fetch_add(1, Ordering::Relaxed);
         let delay = self.delay();
+        if op == 5 && delay.is_zero() {
+            // A stat of a local file takes microseconds, less than handing
+            // it to a worker and waiting for the answer: answer it here.
+            let id = self.new_job()?;
+            self.finish_job(id, file_work(op, &dest, None, offset, &input, read_len));
+            return Ok(id);
+        }
         self.start_job(delay, move || {
             file_work(op, &dest, other.as_deref(), offset, &input, read_len)
         })
@@ -394,35 +441,50 @@ impl SockHub {
         delay: Duration,
         work: impl FnOnce() -> Result<Vec<u8>, anyhow::Error> + Send + 'static,
     ) -> Result<u32, ()> {
-        let id = {
-            let mut g = self.inner.lock().expect("socket hub poisoned");
-            if g.closed {
-                return Err(());
-            }
-            g.next_id = g.next_id.wrapping_add(1).max(1);
-            let id = g.next_id;
-            g.jobs.insert(id, Job::Running);
-            id
-        };
+        let id = self.new_job()?;
         if delay.is_zero() && tokio::runtime::Handle::try_current().is_err() {
             // Off the guest executor this is a direct call. On the executor
             // the same work is queued so the guest future can yield.
             self.finish_job(id, work());
-        } else if delay.is_zero() {
-            let hub = Arc::clone(self);
-            self.workers
-                .spawn(Box::new(move || hub.finish_job(id, work())));
-            // A page-cache read or a small query is done in microseconds.
-            // Waiting that long lets the guest's first poll take the reply
-            // instead of parking and waking for it. Slower work stays queued
-            // and the guest parks as before; the executor waits at most this.
-            self.wait_job_briefly(id, FAST_JOB_WAIT);
         } else {
-            let hub = Arc::clone(self);
-            self.workers
-                .after(delay, Box::new(move || hub.finish_job(id, work())));
+            self.dispatch_job(id, delay, work);
+            if delay.is_zero() {
+                // A page-cache read or a small query is done in microseconds.
+                // Waiting that long lets the guest's first poll take the reply
+                // instead of parking and waking for it. Slower work stays queued
+                // and the guest parks as before; the executor waits at most this.
+                self.wait_job_briefly(id, FAST_JOB_WAIT);
+            }
         }
         Ok(id)
+    }
+
+    /// A new running job's id.
+    fn new_job(&self) -> Result<u32, ()> {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        if g.closed {
+            return Err(());
+        }
+        g.next_id = g.next_id.wrapping_add(1).max(1);
+        let id = g.next_id;
+        g.jobs.insert(id, Job::Running);
+        Ok(id)
+    }
+
+    /// Run job `id`'s work on a worker thread, after `delay`.
+    fn dispatch_job(
+        self: &Arc<Self>,
+        id: u32,
+        delay: Duration,
+        work: impl FnOnce() -> Result<Vec<u8>, anyhow::Error> + Send + 'static,
+    ) {
+        let hub = Arc::clone(self);
+        let job = Box::new(move || hub.finish_job(id, work()));
+        if delay.is_zero() {
+            self.workers.spawn(job);
+        } else {
+            self.workers.after(delay, job);
+        }
     }
 
     /// Wait up to `budget` for job `id` to finish. Returns either way.
@@ -458,6 +520,14 @@ impl SockHub {
         drop(g);
         self.wake_waiters();
         wake_guest_sleep();
+    }
+
+    /// Job `id` has not finished.
+    pub(crate) fn job_running(&self, id: u32) -> bool {
+        matches!(
+            self.inner.lock().expect("socket hub poisoned").jobs.get(&id),
+            Some(Job::Running)
+        )
     }
 
     /// `cap` is the guest buffer. A finished job that does not fit stays queued.
@@ -532,6 +602,7 @@ impl SockHub {
     }
 
     /// Block until a request is queued or the app stops. `true` when there is work.
+    #[cfg(test)]
     pub(crate) fn wait(&self) -> bool {
         matches!(self.wait_kind(), WaitKind::Ready)
     }
@@ -540,21 +611,29 @@ impl SockHub {
         self.note_wait();
         let mut g = self.inner.lock().expect("socket hub poisoned");
         loop {
-            if !g.engine.is_empty() && !g.closed {
-                return WaitKind::Engine;
-            }
             let dump = matches!(g.dump, DumpState::Wanted);
             let jobs = g.jobs.values().any(|job| matches!(job, Job::Running));
             let dials = g
                 .dial
                 .values()
                 .any(|d| matches!(d, Outbound::Running(_)));
-            if dump && g.queue.is_empty() && !jobs && !dials && !g.closed {
+            // Guest threads unwind into memory first; the image waits.
+            let hold = if dump { self.threads_hold_dump() } else { None };
+            if dump && g.queue.is_empty() && !jobs && !dials && hold.is_none() && !g.closed {
                 return WaitKind::Dump;
             }
-            if dump && !g.queue.is_empty() {
+            if dump && (!g.queue.is_empty() || hold == Some(false)) {
                 g.dump = DumpState::Failed;
                 self.wake_waiters();
+                continue;
+            }
+            if !dump && self.parked_threads() > 0 && !g.closed {
+                // An image gave up after threads unwound: rewind them.
+                return WaitKind::Ready;
+            }
+            if hold == Some(true) {
+                g = self.cv.wait_timeout(g, Duration::from_millis(50)).expect("socket hub poisoned").0;
+                continue;
             }
             // `io_ready` is set when a job or exchange finishes. Leftover
             // Done jobs must not keep wait() returning — that busy-loops
@@ -577,27 +656,32 @@ impl SockHub {
         loop {
             let notified = self.ready.notified();
             tokio::pin!(notified);
+            // Threads still unwinding for an image: look again shortly.
+            let mut poll_soon = false;
             {
                 let mut g = self.inner.lock().expect("socket hub poisoned");
-                if !g.engine.is_empty() && !g.closed {
-                    return WaitKind::Engine;
-                }
                 let dump = matches!(g.dump, DumpState::Wanted);
                 let jobs = g.jobs.values().any(|job| matches!(job, Job::Running));
                 let dials = g
                     .dial
                     .values()
                     .any(|d| matches!(d, Outbound::Running(_)));
-                if dump && g.queue.is_empty() && !jobs && !dials && !g.closed {
+                let hold = if dump { self.threads_hold_dump() } else { None };
+                if dump && g.queue.is_empty() && !jobs && !dials && hold.is_none() && !g.closed {
                     return WaitKind::Dump;
                 }
-                if dump && !g.queue.is_empty() {
+                if !dump && self.parked_threads() > 0 && !g.closed {
+                    return WaitKind::Ready;
+                }
+                if dump && (!g.queue.is_empty() || hold == Some(false)) {
                     g.dump = DumpState::Failed;
                     drop(g);
                     self.wake_waiters();
                     continue;
                 }
-                if !g.queue.is_empty() || g.closed || g.io_ready {
+                if hold == Some(true) {
+                    poll_soon = true;
+                } else if !g.queue.is_empty() || g.closed || g.io_ready {
                     g.io_ready = false;
                     return if g.closed {
                         WaitKind::Closed
@@ -606,7 +690,11 @@ impl SockHub {
                     };
                 }
             }
-            notified.await;
+            if poll_soon {
+                let _ = tokio::time::timeout(Duration::from_millis(50), notified).await;
+            } else {
+                notified.await;
+            }
         }
     }
 
@@ -670,6 +758,15 @@ impl SockHub {
         let id = g.next_id;
         g.dial.insert(id, Outbound::Open);
         Ok(id)
+    }
+
+    /// The guest closed outbound connection `id`. A database that keeps a
+    /// session per connection ends it, on a host thread.
+    pub(crate) fn hang_up(self: &Arc<Self>, id: u32) {
+        self.inner.lock().expect("socket hub poisoned").dial.remove(&id);
+        if let Some(ops) = self.ops.clone() {
+            self.workers.spawn(Box::new(move || ops.addons.hang_up(id)));
+        }
     }
 
     /// Start the addon or fetch on a host thread and return.
@@ -743,7 +840,7 @@ impl SockHub {
     fn finish_exchange(self: Arc<Self>, id: u32, class: i32, request: Vec<u8>) {
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             match self.ops.as_ref() {
-                Some(ops) => dispatch(ops, class, &request),
+                Some(ops) => dispatch(ops, class, id, &request),
                 None => Err(anyhow!("this guest has no host calls")),
             }
         })) {
@@ -777,13 +874,21 @@ impl SockHub {
         self.inner.lock().expect("socket hub poisoned").closed
     }
 
+    /// Guest run time, to the app's usage.
+    pub(crate) fn add_cpu(&self, ns: u64) {
+        if let Some(ops) = &self.ops {
+            if let Some(orgs) = &ops.fetch.orgs {
+                orgs.add_cpu(&ops.app_id, ns);
+            }
+        }
+    }
+
     pub(crate) fn shutdown(&self) {
         let mut g = self.inner.lock().expect("socket hub poisoned");
         if g.closed {
             return;
         }
         g.closed = true;
-        g.engine.clear();
         for item in g.queue.drain(..) {
             let _ = item.done.send(Err("app stopped".into()));
         }
@@ -795,19 +900,36 @@ impl SockHub {
         self.wake_waiters();
     }
 
+    /// Wait for the guest's reply on the calling thread: it parks until the
+    /// reply or the deadline, and the reply's sender unparks it.
     pub(crate) fn recv(
         rx: tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>,
         timeout: Duration,
     ) -> Result<Vec<u8>, RecvTimeoutError> {
-        let (tx, wait) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let _ = tx.send(rx.blocking_recv());
-        });
-        match wait.recv_timeout(timeout) {
-            Ok(Ok(Ok(bytes))) => Ok(bytes),
-            Ok(Ok(Err(_))) | Ok(Err(_)) => Err(RecvTimeoutError::Disconnected),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(RecvTimeoutError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+        use std::future::Future;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let deadline = std::time::Instant::now() + timeout;
+        let mut rx = std::pin::pin!(rx);
+        loop {
+            match rx.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(Ok(bytes))) => return Ok(bytes),
+                Poll::Ready(_) => return Err(RecvTimeoutError::Disconnected),
+                Poll::Pending => {}
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            std::thread::park_timeout(deadline - now);
         }
     }
 
@@ -884,9 +1006,10 @@ fn file_work(
             if offset > 0 {
                 file.seek(SeekFrom::Start(offset as u64))?;
             }
-            let mut buf = vec![0u8; read_len];
-            let n = file.read(&mut buf)?;
-            buf.truncate(n);
+            // Filled up to `read_len` unless the file ends first, so a guest
+            // can take a short read as end of file.
+            let mut buf = Vec::with_capacity(read_len);
+            file.take(read_len as u64).read_to_end(&mut buf)?;
             Ok(buf)
         }
         2 | 4 => {
@@ -970,19 +1093,24 @@ pub(crate) enum Take {
     Closed,
 }
 
-fn dispatch(ops: &OpEnv, class: i32, request: &[u8]) -> Result<Vec<u8>> {
+fn dispatch(ops: &OpEnv, class: i32, id: u32, request: &[u8]) -> Result<Vec<u8>> {
     match class {
-        CLASS_POSTGRES => addon_wire(ops, "postgres", request),
-        CLASS_VALKEY => addon_wire(ops, "valkey", request),
+        // Postgres keeps a session per connection: it is told which one.
+        CLASS_POSTGRES => addon_wire(ops, "postgres", Some(id), request),
+        CLASS_VALKEY => addon_wire(ops, "valkey", None, request),
         CLASS_HTTP => http_exchange(ops, request),
         _ => bail!("unrecognized connection"),
     }
 }
 
-fn addon_wire(ops: &OpEnv, kind: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+fn addon_wire(ops: &OpEnv, kind: &str, conn: Option<u32>, bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut args = vec![("bytes".into(), Value::Bytes(bytes.to_vec()))];
+    if let Some(conn) = conn {
+        args.push(("conn".into(), Value::Integer(conn as i64)));
+    }
     let packet = encode_call(&Call {
         method: "wire".into(),
-        args: Value::Map(vec![("bytes".into(), Value::Bytes(bytes.to_vec()))]),
+        args: Value::Map(args),
     })
     .map_err(|e| anyhow!("{e}"))?;
     let payload = abi::encode_addon_op(kind, &packet);

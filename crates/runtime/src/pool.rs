@@ -318,30 +318,7 @@ impl Runtime {
         }
         let load = || -> Result<LoadedGuest> {
             let wasm_path = artifacts::current_dir(dir).join("guest.wasm");
-            let header = {
-                use std::io::Read;
-                let mut file = std::fs::File::open(&wasm_path)
-                    .with_context(|| format!("read {}", wasm_path.display()))?;
-                let mut buf = [0u8; 8];
-                file.read_exact(&mut buf)
-                    .with_context(|| format!("read {}", wasm_path.display()))?;
-                buf
-            };
-            let code = if crate::component_guest::is_component(&header) {
-                let bytes = std::fs::read(&wasm_path)
-                    .with_context(|| format!("read {}", wasm_path.display()))?;
-                let cwasm = artifacts::current_dir(dir).join("guest.cwasm");
-                let component = match unsafe {
-                    wasmtime::component::Component::deserialize_file(&self.inner.engine, &cwasm)
-                } {
-                    Ok(component) => component,
-                    Err(e) => {
-                        tracing::info!("{}: recompiling guest component ({e:#})", dir.display());
-                        wasmtime::component::Component::from_binary(&self.inner.engine, &bytes)?
-                    }
-                };
-                crate::guest::GuestCode::Command(component)
-            } else {
+            let code = {
                 let bytes = std::fs::read(&wasm_path)
                     .with_context(|| format!("read {}", wasm_path.display()))?;
                 let linker = if crate::guest::wasm_is_socket_guest(&bytes) {

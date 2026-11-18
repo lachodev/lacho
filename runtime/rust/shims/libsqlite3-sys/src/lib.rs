@@ -112,15 +112,70 @@ pub const SQLITE_DETERMINISTIC: i32 = 0x800;
 pub const SQLITE_DESERIALIZE_FREEONCLOSE: u32 = 1;
 pub const SQLITE_DESERIALIZE_RESIZEABLE: u32 = 2;
 pub const SQLITE_DESERIALIZE_READONLY: u32 = 4;
+// Authorizer action codes and return values, as in sqlite3.h.
+pub const SQLITE_DENY: i32 = 1;
+pub const SQLITE_IGNORE: i32 = 2;
+pub const SQLITE_COPY: i32 = 0;
+pub const SQLITE_CREATE_INDEX: i32 = 1;
+pub const SQLITE_CREATE_TABLE: i32 = 2;
+pub const SQLITE_CREATE_TEMP_INDEX: i32 = 3;
+pub const SQLITE_CREATE_TEMP_TABLE: i32 = 4;
+pub const SQLITE_CREATE_TEMP_TRIGGER: i32 = 5;
+pub const SQLITE_CREATE_TEMP_VIEW: i32 = 6;
+pub const SQLITE_CREATE_TRIGGER: i32 = 7;
+pub const SQLITE_CREATE_VIEW: i32 = 8;
 pub const SQLITE_DELETE: i32 = 9;
+pub const SQLITE_DROP_INDEX: i32 = 10;
+pub const SQLITE_DROP_TABLE: i32 = 11;
+pub const SQLITE_DROP_TEMP_INDEX: i32 = 12;
+pub const SQLITE_DROP_TEMP_TABLE: i32 = 13;
+pub const SQLITE_DROP_TEMP_TRIGGER: i32 = 14;
+pub const SQLITE_DROP_TEMP_VIEW: i32 = 15;
+pub const SQLITE_DROP_TRIGGER: i32 = 16;
+pub const SQLITE_DROP_VIEW: i32 = 17;
 pub const SQLITE_INSERT: i32 = 18;
+pub const SQLITE_PRAGMA: i32 = 19;
+pub const SQLITE_READ: i32 = 20;
+pub const SQLITE_SELECT: i32 = 21;
+pub const SQLITE_TRANSACTION: i32 = 22;
 pub const SQLITE_UPDATE: i32 = 23;
+pub const SQLITE_ATTACH: i32 = 24;
+pub const SQLITE_DETACH: i32 = 25;
+pub const SQLITE_ALTER_TABLE: i32 = 26;
+pub const SQLITE_REINDEX: i32 = 27;
+pub const SQLITE_ANALYZE: i32 = 28;
+pub const SQLITE_CREATE_VTABLE: i32 = 29;
+pub const SQLITE_DROP_VTABLE: i32 = 30;
+pub const SQLITE_FUNCTION: i32 = 31;
+pub const SQLITE_SAVEPOINT: i32 = 32;
+pub const SQLITE_RECURSIVE: i32 = 33;
 pub const SQLITE_INTEGER: i32 = 1;
 pub const SQLITE_FLOAT: i32 = 2;
 pub const SQLITE_TEXT: i32 = 3;
 pub const SQLITE_BLOB: i32 = 4;
 pub const SQLITE_NULL: i32 = 5;
 pub const SQLITE_UTF8: i32 = 1;
+pub const SQLITE_UTF16LE: i32 = 2;
+pub const SQLITE_UTF16BE: i32 = 3;
+pub const SQLITE_DIRECTONLY: i32 = 0x0008_0000;
+pub const SQLITE_SUBTYPE: i32 = 0x0010_0000;
+pub const SQLITE_INNOCUOUS: i32 = 0x0020_0000;
+pub const SQLITE_TRACE_STMT: u32 = 1;
+pub const SQLITE_TRACE_PROFILE: u32 = 2;
+pub const SQLITE_TRACE_ROW: u32 = 4;
+pub const SQLITE_TRACE_CLOSE: u32 = 8;
+pub const SQLITE_LIMIT_LENGTH: i32 = 0;
+pub const SQLITE_LIMIT_SQL_LENGTH: i32 = 1;
+pub const SQLITE_LIMIT_COLUMN: i32 = 2;
+pub const SQLITE_LIMIT_EXPR_DEPTH: i32 = 3;
+pub const SQLITE_LIMIT_COMPOUND_SELECT: i32 = 4;
+pub const SQLITE_LIMIT_VDBE_OP: i32 = 5;
+pub const SQLITE_LIMIT_FUNCTION_ARG: i32 = 6;
+pub const SQLITE_LIMIT_ATTACHED: i32 = 7;
+pub const SQLITE_LIMIT_LIKE_PATTERN_LENGTH: i32 = 8;
+pub const SQLITE_LIMIT_VARIABLE_NUMBER: i32 = 9;
+pub const SQLITE_LIMIT_TRIGGER_DEPTH: i32 = 10;
+pub const SQLITE_LIMIT_WORKER_THREADS: i32 = 11;
 
 pub type sqlite3_int64 = i64;
 pub type sqlite3_uint64 = u64;
@@ -146,6 +201,11 @@ pub struct sqlite3_value {
 pub struct sqlite3_context {
     _unused: [u8; 0],
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct sqlite3_blob {
+    _unused: [u8; 0],
+}
 
 pub type sqlite3_filename = *const c_char;
 
@@ -158,6 +218,12 @@ pub const SQLITE_DBCONFIG_ENABLE_FKEY: i32 = 1002;
 pub const SQLITE_DBCONFIG_ENABLE_TRIGGER: i32 = 1003;
 pub const SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER: i32 = 1004;
 pub const SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION: i32 = 1005;
+pub const SQLITE_DBCONFIG_DEFENSIVE: i32 = 1010;
+pub const SQLITE_DBCONFIG_WRITABLE_SCHEMA: i32 = 1011;
+pub const SQLITE_DBCONFIG_DQS_DML: i32 = 1013;
+pub const SQLITE_DBCONFIG_DQS_DDL: i32 = 1014;
+pub const SQLITE_DBCONFIG_ENABLE_VIEW: i32 = 1015;
+pub const SQLITE_DBCONFIG_TRUSTED_SCHEMA: i32 = 1017;
 
 pub unsafe fn sqlite3_auto_extension(
     _: Option<
@@ -547,6 +613,115 @@ pub unsafe fn sqlite3_update_hook(
     _: *mut c_void,
 ) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+// The engine runs in the sqlite addon, which never calls back into the guest.
+// Clearing a callback succeeds (drivers clear every hook on close). Setting
+// one fails, so an app that relies on an authorizer or tracer finds out
+// instead of running without it.
+
+pub unsafe fn sqlite3_set_authorizer(
+    _: *mut sqlite3,
+    x_auth: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            c_int,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> c_int,
+    >,
+    _: *mut c_void,
+) -> c_int {
+    if x_auth.is_some() {
+        SQLITE_ERROR
+    } else {
+        SQLITE_OK
+    }
+}
+
+pub unsafe fn sqlite3_trace_v2(
+    _: *mut sqlite3,
+    _: u32,
+    x_callback: Option<unsafe extern "C" fn(u32, *mut c_void, *mut c_void, *mut c_void) -> c_int>,
+    _: *mut c_void,
+) -> c_int {
+    if x_callback.is_some() {
+        SQLITE_ERROR
+    } else {
+        SQLITE_OK
+    }
+}
+
+pub unsafe fn sqlite3_collation_needed(
+    _: *mut sqlite3,
+    _: *mut c_void,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *mut sqlite3, c_int, *const c_char)>,
+) -> c_int {
+    if callback.is_some() {
+        SQLITE_ERROR
+    } else {
+        SQLITE_OK
+    }
+}
+
+/// No previous hook was ever set, so there is none to return.
+pub unsafe fn sqlite3_wal_hook(
+    _: *mut sqlite3,
+    _: Option<unsafe extern "C" fn(*mut c_void, *mut sqlite3, *const c_char, c_int) -> c_int>,
+    _: *mut c_void,
+) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+/// The addon's compile-time limits (SQLite defaults). A new value is not
+/// sent to the addon, which keeps enforcing these.
+pub unsafe fn sqlite3_limit(_: *mut sqlite3, id: c_int, _new_val: c_int) -> c_int {
+    match id {
+        SQLITE_LIMIT_LENGTH => 1_000_000_000,
+        SQLITE_LIMIT_SQL_LENGTH => 1_000_000_000,
+        SQLITE_LIMIT_COLUMN => 2000,
+        SQLITE_LIMIT_EXPR_DEPTH => 1000,
+        SQLITE_LIMIT_COMPOUND_SELECT => 500,
+        SQLITE_LIMIT_VDBE_OP => 250_000_000,
+        SQLITE_LIMIT_FUNCTION_ARG => 127,
+        SQLITE_LIMIT_ATTACHED => 10,
+        SQLITE_LIMIT_LIKE_PATTERN_LENGTH => 50_000,
+        SQLITE_LIMIT_VARIABLE_NUMBER => 32_766,
+        SQLITE_LIMIT_TRIGGER_DEPTH => 1000,
+        SQLITE_LIMIT_WORKER_THREADS => 0,
+        _ => -1,
+    }
+}
+
+/// Incremental blob I/O needs a cursor held open in the engine across
+/// calls. Read the column with a query instead.
+pub unsafe fn sqlite3_blob_open(
+    _: *mut sqlite3,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    _: sqlite3_int64,
+    _: c_int,
+    pp_blob: *mut *mut sqlite3_blob,
+) -> c_int {
+    if !pp_blob.is_null() {
+        *pp_blob = std::ptr::null_mut();
+    }
+    SQLITE_ERROR
+}
+
+pub unsafe fn sqlite3_blob_close(_: *mut sqlite3_blob) -> c_int {
+    SQLITE_OK
+}
+
+pub unsafe fn sqlite3_blob_bytes(_: *mut sqlite3_blob) -> c_int {
+    0
+}
+
+pub unsafe fn sqlite3_blob_read(_: *mut sqlite3_blob, _: *mut c_void, _: c_int, _: c_int) -> c_int {
+    SQLITE_ERROR
 }
 
 pub unsafe fn sqlite3_malloc64(n: u64) -> *mut c_void {
@@ -1273,13 +1448,15 @@ fn host_exec(sql: &[u8], params: &[u8]) -> Result<Vec<u8>, String> {
     loop {
         match lacho_platform_host::io_poll(id).map_err(|_| "sqlite call failed")? {
             lacho_platform_host::HostBytes::Ready(bytes) => return Ok(bytes),
-            lacho_platform_host::HostBytes::Pending(_) => unsafe { lacho_drive() },
+            lacho_platform_host::HostBytes::Pending(_) => unsafe { lacho_wait_job(id) },
         }
     }
 }
 
 unsafe extern "C" {
-    fn lacho_drive();
+    /// The tokio shim: the main thread runs its other tasks meanwhile, another
+    /// guest thread blocks on this job.
+    fn lacho_wait_job(id: i32);
 }
 
 fn encode_params(params: &[Cell]) -> Vec<u8> {

@@ -262,7 +262,7 @@ fn execute_stmt_libsql(
 
 /// Run a libsql HTTP pipeline body against a live sqlite addon instance.
 pub fn handle_libsql(addon: &mut AddonInstance, body: &[u8]) -> Result<Vec<u8>> {
-    handle_libsql_with(&mut |req: &[u8]| addon.call_packet(req, u64::MAX).0, body)
+    handle_libsql_with(&mut |req: &[u8]| addon.call_packet(req).0, body)
 }
 
 /// [`handle_libsql`] over any SQLite door (the merged engine inside a guest).

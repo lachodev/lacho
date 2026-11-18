@@ -1608,3 +1608,444 @@ async fn a_merged_go_app_sleeps_wakes_and_reloads_with_all_addons() {
     .join()
     .unwrap();
 }
+
+/// SQLite answers several queries at once for a Go program too. While a slow
+/// read runs, quick reads and a write finish; a transaction's own statements
+/// stay together; and it is the same after the app slept and woke, and after
+/// a cold boot.
+#[tokio::test]
+async fn a_slow_go_sqlite_query_does_not_hold_up_the_others() {
+    const APP: &str = "sqlite-many-go";
+    let root = tmp(APP);
+    write(
+        &root,
+        &[
+            (
+                "go.mod",
+                "module example.com/sqlmany\n\ngo 1.24\n\nrequire github.com/mattn/go-sqlite3 v1.14.24\n",
+            ),
+            ("main.go", SQLITE_MANY_GO),
+        ],
+    );
+    let (stage, log) = build_go(APP, &root, None).await;
+    assert!(log.contains("go: guest.wasm"), "{log}");
+    let wasm_addon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain/lacho-sqlite.wasm");
+    assert!(wasm_addon.is_file(), "missing {}", wasm_addon.display());
+    std::thread::spawn(move || {
+        let run = tmp("sqlite-many-go-run");
+        let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: run.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: HashMap::from([("sqlite".to_string(), wasm_addon)]),
+            module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules-sqlite")),
+        })
+        .unwrap();
+        rt.bind_app(APP, "org").unwrap();
+        rt.set_policy(
+            APP,
+            &lacho_runtime::AppLimits {
+                http: lacho_runtime::limits::HttpLimits {
+                    timeout: Some("120s".into()),
+                    ..Default::default()
+                },
+                addons: Some(vec![lacho_runtime::AddonSpec::new("sqlite")]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.deploy(APP, "d1", &stage, &lacho_runtime::DeployOptions::default())
+            .unwrap();
+        let hit = |rt: &lacho_runtime::Runtime, path: &str| {
+            let reply = rt
+                .serve(
+                    APP,
+                    lacho_runtime::Request {
+                        method: "GET".into(),
+                        path: path.into(),
+                        query: String::new(),
+                        headers: vec![("host".into(), format!("{APP}.test"))],
+                        body: vec![],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+            (reply.status, String::from_utf8_lossy(&reply.body).into_owned())
+        };
+        let get = |path: &str| {
+            let (status, body) = hit(&rt, path);
+            assert_eq!(status, 200, "{path}: {body}");
+            body
+        };
+        // A slow read on its own thread; when it answered, and what.
+        let slow = || {
+            let rt = rt.clone();
+            std::thread::spawn(move || {
+                let (status, body) = hit(&rt, "/slow");
+                (status, body, std::time::Instant::now())
+            })
+        };
+        // Quick reads and a write while `running` slow reads are in flight:
+        // each must answer before any of them does.
+        let quick_while = |running: Vec<std::thread::JoinHandle<(u16, String, std::time::Instant)>>, rows: u64| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            assert_eq!(get("/count"), rows.to_string());
+            assert_eq!(get("/write"), (rows + 1).to_string(), "a write while a slow read runs");
+            assert_eq!(get("/count"), (rows + 1).to_string(), "the write is visible to the next read");
+            let quick_done = std::time::Instant::now();
+            for handle in running {
+                let (status, body, slow_done) = handle.join().unwrap();
+                assert_eq!(status, 200, "{body}");
+                assert_eq!(body, "4000000", "the slow read's own answer");
+                assert!(
+                    quick_done < slow_done,
+                    "quick queries waited for the slow one ({:?} after it)",
+                    quick_done.duration_since(slow_done)
+                );
+            }
+        };
+
+        assert_eq!(get("/seed"), "3");
+        quick_while(vec![slow()], 3);
+        // Two slow reads at once.
+        quick_while(vec![slow(), slow()], 4);
+        // A transaction's statements see each other, whatever else runs.
+        let running = slow();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(get("/txn"), "6,5", "inside the transaction, then after its rollback");
+        assert_eq!(running.join().unwrap().1, "4000000");
+
+        // The same after a memory image (the reader threads come back with it).
+        rt.sleep(APP);
+        assert_eq!(get("/count"), "5");
+        quick_while(vec![slow(), slow()], 5);
+
+        // And after a cold boot from the files.
+        rt.reload(APP);
+        assert_eq!(get("/count"), "6");
+        quick_while(vec![slow()], 6);
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(run);
+    })
+    .join()
+    .unwrap();
+}
+
+/// Postgres keeps a session per connection: a Go app's connections have
+/// their own transactions, wait for each other's row locks without holding
+/// anyone else up, are told about a deadlock, and keep all of it across
+/// sleep and wake.
+#[tokio::test]
+async fn go_postgres_connections_have_their_own_transactions() {
+    const APP: &str = "pgconns-go";
+    let root = tmp(APP);
+    write(&root, &[("go.mod", "module example.com/pgconns\n\ngo 1.24\n"), ("main.go", PGCONNS_GO)]);
+    let (stage, log) = build_go(APP, &root, None).await;
+    assert!(log.contains("go: guest.wasm"), "{log}");
+    let toolchain = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+    std::thread::spawn(move || {
+        let run = tmp("pgconns-go-run");
+        let rt = std::sync::Arc::new(
+            lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+                data_root: run.join("data"),
+                max_instances: 2,
+                warm_max: 2,
+                host_memory_bytes: None,
+                defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+                egress: lacho_runtime::EgressConfig::default(),
+                addon_wasm: HashMap::from([("postgres".to_string(), toolchain.join("lacho-postgres.wasm"))]),
+                module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+            })
+            .unwrap(),
+        );
+        rt.bind_app(APP, "org").unwrap();
+        rt.set_policy(
+            APP,
+            &lacho_runtime::AppLimits {
+                http: lacho_runtime::limits::HttpLimits { timeout: Some("120s".into()), ..Default::default() },
+                addons: Some(vec![lacho_runtime::AddonSpec::new("postgres")]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.deploy(APP, "d1", &stage, &lacho_runtime::DeployOptions::default()).unwrap();
+        // `sql` on the app's connection `conn`: the first column of every
+        // row, or `ERR <sqlstate>`.
+        fn on(rt: &lacho_runtime::Runtime, conn: &str, sql: &str) -> String {
+            let reply = rt
+                .serve(
+                    APP,
+                    lacho_runtime::Request {
+                        method: "POST".into(),
+                        path: format!("/c/{conn}"),
+                        query: String::new(),
+                        headers: vec![("host".into(), format!("{APP}.test"))],
+                        body: sql.as_bytes().to_vec(),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{conn}: {sql}: {e}"));
+            let body = String::from_utf8_lossy(&reply.body).into_owned();
+            assert_eq!(reply.status, 200, "{conn}: {sql}: {body}");
+            body
+        }
+        let spawn = |conn: &'static str, sql: &'static str| {
+            let rt = rt.clone();
+            std::thread::spawn(move || on(&rt, conn, sql))
+        };
+
+        // A transaction per connection.
+        assert_eq!(on(&rt, "a", "CREATE TABLE t (id int PRIMARY KEY, v int)"), "");
+        assert_eq!(on(&rt, "a", "INSERT INTO t VALUES (1, 0), (2, 0)"), "");
+        assert_eq!(on(&rt, "a", "BEGIN"), "");
+        assert_eq!(on(&rt, "a", "INSERT INTO t VALUES (3, 0)"), "");
+        assert_eq!(on(&rt, "b", "SELECT count(*) FROM t"), "2", "B must not be inside A's transaction");
+        assert_eq!(on(&rt, "a", "SELECT count(*) FROM t"), "3");
+        assert_eq!(on(&rt, "a", "COMMIT"), "");
+        assert_eq!(on(&rt, "b", "SELECT count(*) FROM t"), "3");
+
+        // B waits for a row A holds; C and A go on; B goes on when A commits.
+        assert_eq!(on(&rt, "a", "BEGIN"), "");
+        assert_eq!(on(&rt, "a", "UPDATE t SET v = 1 WHERE id = 1"), "");
+        let waiting = spawn("b", "UPDATE t SET v = v + 10 WHERE id = 1 RETURNING v");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "B must wait for A's row lock");
+        let began = std::time::Instant::now();
+        assert_eq!(on(&rt, "c", "UPDATE t SET v = 5 WHERE id = 2 RETURNING v"), "5");
+        assert_eq!(on(&rt, "a", "SELECT v FROM t WHERE id = 1"), "1");
+        assert!(began.elapsed() < std::time::Duration::from_secs(3), "a waiting connection held the others up");
+        assert_eq!(on(&rt, "a", "COMMIT"), "");
+        assert_eq!(waiting.join().unwrap(), "11", "B's update runs after A's commit");
+
+        // A deadlock is reported to one side.
+        assert_eq!(on(&rt, "a", "BEGIN"), "");
+        assert_eq!(on(&rt, "b", "BEGIN"), "");
+        assert_eq!(on(&rt, "a", "UPDATE t SET v = 1 WHERE id = 1"), "");
+        assert_eq!(on(&rt, "b", "UPDATE t SET v = 2 WHERE id = 2"), "");
+        let a_waits = spawn("a", "UPDATE t SET v = 1 WHERE id = 2");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let b_waits = spawn("b", "UPDATE t SET v = 2 WHERE id = 1");
+        let ends = [a_waits.join().unwrap(), b_waits.join().unwrap()];
+        assert_eq!(ends.iter().filter(|e| e.as_str() == "ERR 40P01").count(), 1, "one deadlock victim: {ends:?}");
+        assert_eq!(on(&rt, "a", "ROLLBACK"), "");
+        assert_eq!(on(&rt, "b", "ROLLBACK"), "");
+
+        // Sleep with a transaction open on A and a prepared statement on B.
+        assert_eq!(on(&rt, "b", "PREPARE q AS SELECT count(*) FROM t"), "");
+        assert_eq!(on(&rt, "a", "BEGIN"), "");
+        assert_eq!(on(&rt, "a", "INSERT INTO t VALUES (4, 0)"), "");
+        rt.sleep(APP);
+        assert_eq!(on(&rt, "b", "EXECUTE q"), "3", "B's session and A's open transaction survive the sleep");
+        assert_eq!(on(&rt, "a", "SELECT count(*) FROM t"), "4");
+        // The same after the wake: a lock wait that ends at commit.
+        assert_eq!(on(&rt, "a", "UPDATE t SET v = 7 WHERE id = 1"), "");
+        let waiting = spawn("b", "UPDATE t SET v = v + 10 WHERE id = 1 RETURNING v");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "B must wait for A's row lock after the wake");
+        assert_eq!(on(&rt, "a", "COMMIT"), "");
+        assert_eq!(waiting.join().unwrap(), "17");
+        assert_eq!(on(&rt, "b", "EXECUTE q"), "4");
+
+        // A closed connection leaves nothing behind for the next one.
+        assert_eq!(on(&rt, "a", "BEGIN"), "");
+        assert_eq!(on(&rt, "a", "DELETE FROM t"), "");
+        assert_eq!(on(&rt, "a", "close"), "closed");
+        assert_eq!(on(&rt, "d", "SELECT count(*) FROM t"), "4", "the closed connection's transaction was rolled back");
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(run);
+    })
+    .join()
+    .unwrap();
+}
+
+const PGCONNS_GO: &str = r#"package main
+
+import (
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+)
+
+type conn struct {
+	mu sync.Mutex
+	c  net.Conn
+}
+
+var (
+	mu    sync.Mutex
+	conns = map[string]*conn{}
+)
+
+func named(name string) *conn {
+	mu.Lock()
+	defer mu.Unlock()
+	c, ok := conns[name]
+	if !ok {
+		c = &conn{}
+		conns[name] = c
+	}
+	return c
+}
+
+// One statement on the named connection: the first column of every row,
+// joined with commas, or "ERR <sqlstate>". "close" closes the connection.
+func run(name, sql string) string {
+	c := named(name)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sql == "close" {
+		if c.c != nil {
+			c.c.Close()
+			c.c = nil
+		}
+		return "closed"
+	}
+	if c.c == nil {
+		nc, err := net.Dial("tcp", "127.0.0.1:5432")
+		if err != nil {
+			return "connect: " + err.Error()
+		}
+		c.c = nc
+	}
+	body := append([]byte(sql), 0)
+	msg := []byte{'Q', 0, 0, 0, 0}
+	binary.BigEndian.PutUint32(msg[1:], uint32(len(body)+4))
+	msg = append(msg, body...)
+	if _, err := c.c.Write(msg); err != nil {
+		return "write: " + err.Error()
+	}
+	var rows []string
+	errCode := ""
+	head := make([]byte, 5)
+	for {
+		if _, err := io.ReadFull(c.c, head); err != nil {
+			return "read: " + err.Error()
+		}
+		payload := make([]byte, int(binary.BigEndian.Uint32(head[1:]))-4)
+		if _, err := io.ReadFull(c.c, payload); err != nil {
+			return "read: " + err.Error()
+		}
+		switch head[0] {
+		case 'D':
+			n := int32(binary.BigEndian.Uint32(payload[2:6]))
+			if n >= 0 {
+				rows = append(rows, string(payload[6:6+n]))
+			}
+		case 'E':
+			for _, f := range strings.Split(string(payload), "\x00") {
+				if strings.HasPrefix(f, "C") {
+					errCode = f[1:]
+				}
+			}
+		case 'Z':
+			if errCode != "" {
+				return "ERR " + errCode
+			}
+			return strings.Join(rows, ",")
+		}
+	}
+}
+
+func main() {
+	http.HandleFunc("/c/", func(w http.ResponseWriter, r *http.Request) {
+		sql, _ := io.ReadAll(r.Body)
+		w.Write([]byte(run(strings.TrimPrefix(r.URL.Path, "/c/"), strings.TrimSpace(string(sql)))))
+	})
+	http.ListenAndServe(":3000", nil)
+}
+"#;
+
+const SQLITE_MANY_GO: &str = r#"package main
+
+import (
+	"database/sql"
+	"fmt"
+	"net/http"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+var db *sql.DB
+
+func count() (int64, error) {
+	var n int64
+	err := db.QueryRow(`SELECT count(*) FROM notes`).Scan(&n)
+	return n, err
+}
+
+func reply(w http.ResponseWriter, v any, err error) {
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	fmt.Fprint(w, v)
+}
+
+func main() {
+	var err error
+	db, err = sql.Open("sqlite3", "app.db")
+	if err != nil {
+		panic(err)
+	}
+	http.HandleFunc("/seed", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)`); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		for _, body := range []string{"one", "two", "three"} {
+			if _, err := db.Exec(`INSERT INTO notes (body) VALUES (?)`, body); err != nil {
+				reply(w, nil, err)
+				return
+			}
+		}
+		n, err := count()
+		reply(w, n, err)
+	})
+	// Four million rows through a recursive query: seconds, not milliseconds.
+	http.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		var n int64
+		err := db.QueryRow(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 4000000) SELECT count(*) FROM c`).Scan(&n)
+		reply(w, n, err)
+	})
+	http.HandleFunc("/count", func(w http.ResponseWriter, r *http.Request) {
+		n, err := count()
+		reply(w, n, err)
+	})
+	http.HandleFunc("/write", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := db.Exec(`INSERT INTO notes (body) VALUES ('more')`); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		n, err := count()
+		reply(w, n, err)
+	})
+	http.HandleFunc("/txn", func(w http.ResponseWriter, r *http.Request) {
+		tx, err := db.Begin()
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if _, err := tx.Exec(`INSERT INTO notes (body) VALUES ('undone')`); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		var inside int64
+		if err := tx.QueryRow(`SELECT count(*) FROM notes`).Scan(&inside); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := tx.Rollback(); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		after, err := count()
+		reply(w, fmt.Sprintf("%d,%d", inside, after), err)
+	})
+	http.ListenAndServe(":8080", nil)
+}
+"#;

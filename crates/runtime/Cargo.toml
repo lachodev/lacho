@@ -27,7 +27,7 @@ tracing.workspace = true
 wasm-encoder = { version = "=0.258.3", features = ["wasmparser"] }
 wasmparser.workspace = true
 wasmparser258 = { package = "wasmparser", version = "=0.258.3" }
-wasmtime.workspace = true
+wasmtime = { workspace = true, features = ["call-hook"] }
 wasmtime-wasi.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

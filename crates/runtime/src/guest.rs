@@ -33,6 +33,8 @@ use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
 
+use crate::shared_wasi::{AppWasi, SharedWasi};
+
 use crate::addons::{self, AddonBundle};
 use crate::egress::FetchCallContext;
 use crate::limits::EffectiveLimits;
@@ -50,7 +52,7 @@ pub(crate) const CALL_FUEL: u64 = u64::MAX / 4;
 const MAX_TASKS: usize = 4096;
 
 pub struct HostState {
-    pub(crate) wasi: WasiP1Ctx,
+    pub(crate) wasi: AppWasi,
     pub(crate) memory_budget: AppMemoryBudget,
     /// Reused `cabi_realloc` slot for host→guest copies.
     pub(crate) cabi_xfer_ptr: i32,
@@ -70,7 +72,32 @@ pub struct HostState {
     /// `lacho_resume` starts from it, so pause/resume cycles do not creep
     /// down the stack.
     resume_sp: Option<i32>,
+    /// Starts this app's guest threads (`wasi.thread-spawn`). Set for a
+    /// socket guest on the app's shared memory.
+    threads: Option<Arc<GuestThreads>>,
+    /// This store is a guest thread other than the main one (its id).
+    guest_tid: Option<i32>,
+    /// A guest thread entered to rewind into its parked `futex_wait`; the
+    /// Asyncify buffer it unwound into.
+    rewind_buf: Option<i32>,
+    /// The guest thread began unwinding into this buffer.
+    unwound_buf: Option<i32>,
+    /// When this socket guest thread last started running guest code. Its
+    /// CPU use is the time from here to its next wait.
+    ran_since: Option<Instant>,
 }
+
+/// A guest thread parked while the app stopped: it ends here.
+#[derive(Debug)]
+pub(crate) struct GuestThreadStopped;
+
+impl std::fmt::Display for GuestThreadStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the app stopped while this guest thread waited")
+    }
+}
+
+impl std::error::Error for GuestThreadStopped {}
 
 /// A Rust socket guest yielded for an idle image (`lacho_host.pause`). The
 /// host unwinds the call and later enters `lacho_resume`.
@@ -94,7 +121,8 @@ pub(crate) struct Turn {
     pub finished: Vec<Finished>,
     pub submitted: Vec<Submitted>,
     pub abandoned: Vec<u32>,
-    pub fuel_used: u64,
+    /// Time the guest ran in this call, in nanoseconds.
+    pub cpu_ns: u64,
 }
 
 pub(crate) struct Finished {
@@ -117,16 +145,6 @@ pub(crate) struct LogCapture {
 const LOG_CAPTURE_CAP: usize = 256 * 1024;
 
 impl LogCapture {
-    pub(crate) fn flush(&self, durable: &Path, app_id: &str) {
-        let text = self.take();
-        if text.is_empty() {
-            return;
-        }
-        if let Err(e) = app_logs::append_text(durable, "console", &text) {
-            tracing::warn!("{app_id}: log write failed: {e:#}");
-        }
-    }
-
     fn take(&self) -> String {
         let mut buf = self.buffer.lock().expect("log capture poisoned");
         let text = String::from_utf8_lossy(buf.as_ref()).into_owned();
@@ -201,6 +219,125 @@ fn guest_bytes(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> wasmti
     Ok(out)
 }
 
+/// Asyncify buffer for one unwound guest thread: its frames' locals. Taken
+/// from the guest's heap, so it is in the memory image.
+const UNWIND_BUF: i32 = 256 * 1024;
+
+async fn guest_call<P: wasmtime::WasmParams + Send + Sync, R: wasmtime::WasmResults + Send + Sync>(
+    c: &mut Caller<'_, HostState>,
+    name: &str,
+    args: P,
+) -> wasmtime::Result<R> {
+    let func = c
+        .get_export(name)
+        .and_then(|e| e.into_func())
+        .ok_or_else(|| wasmtime::Error::msg(format!("guest has no export `{name}`")))?;
+    func.typed::<P, R>(&*c)?.call_async(&mut *c, args).await
+}
+
+/// The guest stopped running (it waits): meter the time it ran.
+fn stop_clock(c: &mut Caller<'_, HostState>) {
+    if let Some(since) = c.data_mut().ran_since.take() {
+        c.data().hub.add_cpu(since.elapsed().as_nanos() as u64);
+    }
+}
+
+/// The guest runs again.
+fn start_clock(c: &mut Caller<'_, HostState>) {
+    c.data_mut().ran_since = Some(Instant::now());
+}
+
+async fn futex_wait(
+    c: &mut Caller<'_, HostState>,
+    addr: i32,
+    expected: i32,
+    timeout_ns: i64,
+) -> wasmtime::Result<i32> {
+    stop_clock(c);
+    let out = futex_wait_parked(c, addr, expected, timeout_ns).await;
+    start_clock(c);
+    out
+}
+
+async fn futex_wait_parked(
+    c: &mut Caller<'_, HostState>,
+    addr: i32,
+    expected: i32,
+    timeout_ns: i64,
+) -> wasmtime::Result<i32> {
+    if let Some(buf) = c.data_mut().rewind_buf.take() {
+        // Back from an image: the thread's frames are rebuilt up to here.
+        guest_call::<(), ()>(c, "asyncify_stop_rewind", ()).await?;
+        guest_call::<i32, ()>(c, "free", buf).await?;
+    }
+    let hub = c.data().hub.clone();
+    let memory = match c.data().threads.as_ref() {
+        Some(t) => t.memory.clone(),
+        None => match guest_memory(c)? {
+            crate::addons::shared::EngineMemory::Shared(m) => m,
+            crate::addons::shared::EngineMemory::Own(_) => return Ok(1),
+        },
+    };
+    let worker = c.data().guest_tid.is_some();
+    let deadline = (timeout_ns >= 0).then(|| Instant::now() + Duration::from_nanos(timeout_ns as u64));
+    loop {
+        if hub.closed() {
+            return Err(wasmtime::Error::new(GuestThreadStopped));
+        }
+        if worker && hub.thread_should_park() {
+            if start_unwind(c, &memory).await? {
+                return Ok(0);
+            }
+        }
+        let mut slice = Duration::from_millis(100);
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(2);
+            }
+            slice = slice.min(left);
+        }
+        let waited = if worker {
+            memory.atomic_wait32(addr as u32 as u64, expected as u32, Some(slice))
+        } else {
+            // The main thread shares its OS thread with other guests' tasks.
+            let m = memory.clone();
+            tokio::task::spawn_blocking(move || m.atomic_wait32(addr as u32 as u64, expected as u32, Some(slice)))
+                .await
+                .map_err(|e| wasmtime::Error::msg(format!("futex wait: {e}")))?
+        };
+        match waited {
+            Ok(wasmtime::WaitResult::Ok) => return Ok(0),
+            Ok(wasmtime::WaitResult::Mismatch) => return Ok(1),
+            Ok(wasmtime::WaitResult::TimedOut) => continue,
+            Err(trap) => return Err(wasmtime::Error::new(trap)),
+        }
+    }
+}
+
+/// Unwind this guest thread into a buffer in its heap (Asyncify). `false`
+/// when there is no room; the thread then just keeps waiting.
+async fn start_unwind(c: &mut Caller<'_, HostState>, memory: &wasmtime::SharedMemory) -> wasmtime::Result<bool> {
+    let buf: i32 = guest_call(c, "malloc", UNWIND_BUF).await?;
+    if buf == 0 {
+        return Ok(false);
+    }
+    let mut header = [0u8; 8];
+    header[..4].copy_from_slice(&((buf + 8) as u32).to_le_bytes());
+    header[4..].copy_from_slice(&((buf + UNWIND_BUF) as u32).to_le_bytes());
+    let data = memory.data();
+    let at = buf as u32 as usize;
+    if at + 8 > data.len() {
+        return Err(wasmtime::Error::msg("unwind buffer out of bounds"));
+    }
+    for (i, b) in header.iter().enumerate() {
+        unsafe { *data[at + i].get() = *b };
+    }
+    guest_call::<i32, ()>(c, "asyncify_start_unwind", buf).await?;
+    c.data_mut().unwound_buf = Some(buf);
+    Ok(true)
+}
+
 /// The host imports every guest may use. Built once per engine.
 pub(crate) fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
     link_all(engine, false)
@@ -214,11 +351,11 @@ pub(crate) fn build_socket_linker(engine: &Engine) -> Result<Linker<HostState>> 
 fn link_all(engine: &Engine, async_guest: bool) -> Result<Linker<HostState>> {
     let mut linker: Linker<HostState> = Linker::new(engine);
     if async_guest {
-        p1::add_to_linker_async(&mut linker, |s: &mut HostState| &mut s.wasi)
+        p1::add_to_linker_async(&mut linker, |s: &mut HostState| s.wasi.get())
             .wt()
             .context("link WASI")?;
     } else {
-        p1::add_to_linker_sync(&mut linker, |s: &mut HostState| &mut s.wasi)
+        p1::add_to_linker_sync(&mut linker, |s: &mut HostState| s.wasi.get())
             .wt()
             .context("link WASI")?;
     }
@@ -275,23 +412,23 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
             "wait",
             |mut c: Caller<'_, HostState>, (): ()| {
                 Box::new(async move {
+                    stop_clock(&mut c);
                     note_guest(&mut c);
                     let hub = c.data().hub.clone();
-                    let kind = loop {
-                        let kind = hub.wait_kind_async().await;
-                        if !matches!(kind, crate::sock::WaitKind::Engine) {
-                            break kind;
-                        }
-                        // The guest is parked here, so the merged engine is
-                        // idle: serve gateway / console packets on this store.
-                        run_engine_jobs(&mut c, &hub).await;
-                    };
+                    let kind = hub.wait_kind_async().await;
                     note_guest(&mut c);
+                    if !matches!(kind, crate::sock::WaitKind::Dump) {
+                        // An image gave up after some threads unwound.
+                        if let Some(threads) = c.data().threads.clone() {
+                            threads.resume_parked();
+                        }
+                    }
                     let code = match kind {
                         crate::sock::WaitKind::Closed => 1,
-                        crate::sock::WaitKind::Ready | crate::sock::WaitKind::Engine => 0,
+                        crate::sock::WaitKind::Ready => 0,
                         crate::sock::WaitKind::Dump => 2,
                     };
+                    start_clock(&mut c);
                     Ok::<i32, wasmtime::Error>(code)
                 }) as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
             },
@@ -301,6 +438,7 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
             "lacho_host",
             "wait",
             |mut c: Caller<'_, HostState>| -> wasmtime::Result<i32> {
+                stop_clock(&mut c);
                 note_guest(&mut c);
                 let hub = c.data().hub.clone();
                 let kind = loop {
@@ -317,18 +455,92 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
                             note_guest(&mut c);
                             break 2;
                         }
-                        crate::sock::WaitKind::Engine => {
-                            // Merged engines run only in async (socket) guests.
-                            for job in hub.take_engine_jobs() {
-                                let _ = job.reply.send(Err("engine needs an async guest".into()));
-                            }
-                        }
                     }
                 };
+                start_clock(&mut c);
                 Ok(kind)
             },
         )?;
     }
+    // Guest threads. A threads build spawns through wasi-libc's
+    // `pthread_create`, which calls `wasi.thread-spawn`.
+    linker.func_wrap(
+        "wasi",
+        "thread-spawn",
+        |c: Caller<'_, HostState>, start_arg: i32| -> i32 {
+            match c.data().threads.clone() {
+                Some(threads) => threads.spawn(start_arg),
+                None => -1,
+            }
+        },
+    )?;
+    // std's futex (patched at build): parks only the calling thread, in
+    // slices so a stopping app ends its parked threads. A guest thread parked
+    // here unwinds into memory when the app sleeps, and rewinds here on wake.
+    if async_guest {
+        linker.func_wrap_async(
+            "lacho_host",
+            "futex_wait",
+            |mut c: Caller<'_, HostState>, (addr, expected, timeout_ns): (i32, i32, i64)| {
+                Box::new(async move { futex_wait(&mut c, addr, expected, timeout_ns).await })
+                    as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
+            },
+        )?;
+    } else {
+        // Turn-style guests have one thread: nobody else changes the word.
+        linker.func_wrap(
+            "lacho_host",
+            "futex_wait",
+            |_: Caller<'_, HostState>, _: i32, _: i32, _: i64| -> i32 { 1 },
+        )?;
+    }
+    // An engine linked into the guest's module yields between its own
+    // threads here; those run on stores of their own, never on the guest's.
+    linker.func_wrap("lacho_host", "engine_yield", |_: Caller<'_, HostState>| {})?;
+    // Postgres backends wait for and wake each other on their own stores
+    // (`addons::instance::link_engine_host`). Engine code never runs on the
+    // guest's store, so reaching these here is a bug.
+    linker.func_wrap(
+        "lacho_host",
+        "engine_wait",
+        |_: Caller<'_, HostState>, _: i32, _: i32, _: i64| -> wasmtime::Result<i32> {
+            Err(wasmtime::Error::msg("engine_wait called on the guest's thread"))
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "engine_wake",
+        |_: Caller<'_, HostState>, _: i32, _: i32| -> wasmtime::Result<i32> {
+            Err(wasmtime::Error::msg("engine_wake called on the guest's thread"))
+        },
+    )?;
+    // A guest thread other than the main one waits for its host job here.
+    linker.func_wrap(
+        "lacho_host",
+        "job_wait",
+        |mut c: Caller<'_, HostState>, id: i32| -> i32 {
+            stop_clock(&mut c);
+            let hub = c.data().hub.clone();
+            hub.wait_job(id as u32);
+            start_clock(&mut c);
+            if hub.closed() { 1 } else { 0 }
+        },
+    )?;
+    // The guest asks before it parks on a job: the job may have finished
+    // while it ran other tasks.
+    linker.func_wrap(
+        "lacho_host",
+        "job_running",
+        |c: Caller<'_, HostState>, id: i32| -> i32 { i32::from(c.data().hub.job_running(id as u32)) },
+    )?;
+    // A guest thread woke a task of the main executor: its `wait` returns.
+    linker.func_wrap(
+        "lacho_host",
+        "notify_main",
+        |c: Caller<'_, HostState>| {
+            c.data().hub.poke();
+        },
+    )?;
     linker.func_wrap(
         "lacho_host",
         "pause",
@@ -383,6 +595,9 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
             Ok(0)
         },
     )?;
+    linker.func_wrap("lacho_host", "hangup", |c: Caller<'_, HostState>, id: i32| {
+        c.data().hub.hang_up(id as u32);
+    })?;
     linker.func_wrap(
         "lacho_host",
         "dial",
@@ -687,10 +902,9 @@ fn dump_socket_store(
 ) -> Result<Option<Vec<u8>>> {
     // Engines linked into the guest hold open fds (SQLite db, Postgres
     // relations) in the image; the fd table must come back with it.
-    let file_table = store
-        .data_mut()
-        .wasi
-        .save_file_table()
+    let saved = store.data_mut().wasi.get().save_file_table();
+    store.data_mut().wasi.release();
+    let file_table = saved
         .context("save guest file table")?
         .into_iter()
         .map(snapshot::SavedFd::from_wasi)
@@ -703,6 +917,9 @@ fn dump_socket_store(
     };
     meta.set_label(LABEL_XFER_PTR, store.data().cabi_xfer_ptr as i64);
     meta.set_label(LABEL_XFER_CAP, store.data().cabi_xfer_cap as i64);
+    if let Some(threads) = store.data().threads.clone() {
+        threads.write_labels(&mut meta);
+    }
     if let Some(sp) = store.data().resume_sp {
         meta.set_label(LABEL_RESUME_SP, sp as i64);
     }
@@ -814,7 +1031,6 @@ pub(crate) enum GuestCode {
         module: Module,
         linker: Linker<HostState>,
     },
-    Command(wasmtime::component::Component),
 }
 
 /// The module imports a shared `env.memory` (deployed onto the app's
@@ -825,6 +1041,11 @@ pub(crate) fn imports_shared_memory(module: &Module) -> bool {
             && i.name() == "memory"
             && i.ty().memory().is_some_and(|m| m.is_shared())
     })
+}
+
+/// The module starts threads (`wasi.thread-spawn`).
+fn imports_thread_spawn(module: &Module) -> bool {
+    module.imports().any(|i| i.module() == "wasi" && i.name() == "thread-spawn")
 }
 
 /// Pages the module's shared `env.memory` import asks for.
@@ -840,7 +1061,7 @@ fn scratch_store(engine: &Engine) -> Store<HostState> {
     Store::new(
         engine,
         HostState {
-            wasi: WasiCtxBuilder::new().build_p1(),
+            wasi: WasiCtxBuilder::new().build_p1().into(),
             memory_budget: AppMemoryBudget::new(usize::MAX),
             cabi_xfer_ptr: 0,
             cabi_xfer_cap: 0,
@@ -855,6 +1076,11 @@ fn scratch_store(engine: &Engine) -> Store<HostState> {
             runtime_id: String::new(),
             instance: None,
             resume_sp: None,
+            threads: None,
+            guest_tid: None,
+            rewind_buf: None,
+            unwound_buf: None,
+            ran_since: None,
         },
     )
 }
@@ -1035,15 +1261,7 @@ impl Warm {
             );
         }
 
-        // An engine linked into the guest owns its files; a sibling on the
-        // same files would be a second writer.
-        let merged = guest.as_ref().map(|g| g.merged_kinds()).unwrap_or_default();
-        let sibling_specs: Vec<_> = limits
-            .addons
-            .iter()
-            .filter(|spec| !merged.contains(&spec.kind.as_str()))
-            .cloned()
-            .collect();
+        let sibling_specs: Vec<_> = limits.addons.clone();
         // Socket guest on the app's shared memory: the engines are their own
         // instances (worker threads) on that same memory.
         let shared = guest.as_ref().and_then(|g| g.shared_module().cloned());
@@ -1433,33 +1651,7 @@ impl Warm {
     }
 }
 
-/// Serve queued engine packets from inside the guest's `wait`.
-async fn run_engine_jobs(c: &mut Caller<'_, HostState>, hub: &Arc<crate::sock::SockHub>) {
-    let Some(instance) = c.data().instance else {
-        for job in hub.take_engine_jobs() {
-            let _ = job.reply.send(Err("guest is not instantiated".into()));
-        }
-        return;
-    };
-    let durable = c.data().durable_dir.clone();
-    for job in hub.take_engine_jobs() {
-        let reply = crate::addons::merged::handle(&mut *c, &instance, &durable, &job.kind, &job.packet)
-            .await
-            .map_err(|e| format!("{e:#}"));
-        let _ = job.reply.send(reply);
-    }
-}
-
 impl LoadedGuest {
-    /// Engines linked into this guest (one module, one memory).
-    pub(crate) fn merged_kinds(&self) -> Vec<&'static str> {
-        match &self.code {
-            GuestCode::Core(pre) => crate::addons::merged::kinds(pre.module()),
-            GuestCode::Shared { module, .. } => crate::addons::merged::kinds(module),
-            _ => Vec::new(),
-        }
-    }
-
     /// Socket guest deployed onto the app's shared memory.
     pub(crate) fn shared_module(&self) -> Option<&Module> {
         match &self.code {
@@ -1511,23 +1703,8 @@ fn new_app_memory(
     })
 }
 
-/// Data dir of a Postgres engine merged into the guest (same as the sibling's).
-fn merged_pg_dir(durable_dir: &Path) -> PathBuf {
-    crate::addons::AddonInstance::data_dir(durable_dir, "postgres")
-}
-
 /// The app's own files, mounted where a normal program opens them.
 fn app_wasi(durable_dir: &Path, logs: LogCapture, blocking: bool) -> Result<WasiP1Ctx> {
-    app_wasi_with(durable_dir, logs, blocking, &[])
-}
-
-/// [`app_wasi`], plus Postgres' mounts when the engine is merged into the guest.
-fn app_wasi_with(
-    durable_dir: &Path,
-    logs: LogCapture,
-    blocking: bool,
-    merged: &[&str],
-) -> Result<WasiP1Ctx> {
     let files = durable_dir.join("files");
     std::fs::create_dir_all(&files).with_context(|| format!("create {}", files.display()))?;
     let mut builder = WasiCtxBuilder::new();
@@ -1547,24 +1724,6 @@ fn app_wasi_with(
         .preopened_dir(&files, "/data", FsPerms::ReadWrite)
         .wt()
         .with_context(|| format!("preopen {} as /data", files.display()))?;
-    for kind in merged.iter().filter(|k| **k != "postgres") {
-        // Same data dir and mount the sibling addon used.
-        let dir = crate::addons::AddonInstance::data_dir(durable_dir, kind);
-        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        let mount = crate::addons::merged::mount(kind);
-        builder
-            .preopened_dir(&dir, &mount, FsPerms::ReadWrite)
-            .wt()
-            .with_context(|| format!("preopen {} as {mount}", dir.display()))?;
-    }
-    if merged.contains(&"postgres") {
-        let dir = merged_pg_dir(durable_dir);
-        let prefix = crate::merge::find_toolchain()
-            .map(|tc| tc.join(crate::merge::POSTGRES_OWN_PREFIX))
-            .filter(|p| p.is_dir());
-        crate::addons::pglite::prepare_data_dir(&dir, prefix.as_deref())?;
-        crate::addons::pglite::apply_mounts(&mut builder, &dir)?;
-    }
     Ok(builder.build_p1())
 }
 
@@ -1598,17 +1757,7 @@ impl GuestInstance {
             );
         }
         let GuestCode::Core(pre) = &loaded.code else {
-            let GuestCode::Command(component) = &loaded.code else {
-                unreachable!();
-            };
-            return spawn_command_guest(
-                component.clone(),
-                loaded,
-                app_id,
-                durable_dir,
-                budget,
-                ops,
-            );
+            unreachable!("a shared-memory guest returned above");
         };
         if is_socket_guest(pre.module()) {
             return spawn_socket_guest(
@@ -1626,7 +1775,7 @@ impl GuestInstance {
         let mut store = Store::new(
             pre.module().engine(),
             HostState {
-                wasi,
+                wasi: wasi.into(),
                 memory_budget: budget,
                 cabi_xfer_ptr: 0,
                 cabi_xfer_cap: 0,
@@ -1641,6 +1790,11 @@ impl GuestInstance {
                 runtime_id: loaded.runtime_id.clone(),
                 instance: None,
                 resume_sp: None,
+                threads: None,
+                guest_tid: None,
+                rewind_buf: None,
+                unwound_buf: None,
+                ran_since: None,
             },
         );
         store.limiter(|s| &mut s.memory_budget);
@@ -1836,14 +1990,12 @@ impl GuestInstance {
                 .context("write input into guest memory")?;
             ptr
         };
+        // CPU is metered from wall time (fuel is off: counting instructions
+        // made every call slow).
+        let ran = Instant::now();
         let rc = f(&mut sdk.store, ptr, len);
-        let used = sdk
-            .store
-            .get_fuel()
-            .map(|left| CALL_FUEL.saturating_sub(left))
-            .unwrap_or(0);
         let mut turn = std::mem::take(&mut sdk.store.data_mut().turn);
-        turn.fuel_used = used;
+        turn.cpu_ns = ran.elapsed().as_nanos() as u64;
         self.drain_logs(durable_dir, app_id);
         rc.map(|_| turn)
     }
@@ -1857,48 +2009,6 @@ impl GuestInstance {
             tracing::warn!("{app_id}: log write failed: {e:#}");
         }
     }
-}
-
-fn spawn_command_guest(
-    component: wasmtime::component::Component,
-    loaded: &LoadedGuest,
-    app_id: &str,
-    durable_dir: &Path,
-    budget: AppMemoryBudget,
-    ops: &Arc<OpEnv>,
-) -> Result<GuestInstance> {
-    let logs = LogCapture::default();
-    let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files"));
-    let durable = durable_dir.to_path_buf();
-    let app = app_id.to_string();
-    let hub_thread = Arc::clone(&hub);
-    let logs_thread = logs.clone();
-    let runtime_id = loaded.runtime_id.clone();
-    let lane = app.clone();
-    crate::guest_exec::spawn(&lane, Box::new(move || {
-        tokio::task::spawn_local(async move {
-            let guard = SocketStop(Arc::clone(&hub_thread));
-            if let Err(e) = crate::component_guest::run(
-                component,
-                budget,
-                durable.clone(),
-                app,
-                hub_thread,
-                logs_thread,
-            )
-            .await
-            {
-                note_guest_stop(&durable, &e);
-            }
-            drop(guard);
-        });
-    }))?;
-    Ok(GuestInstance {
-        sdk: None,
-        socket: Some(hub),
-        logs,
-        runtime_id,
-    })
 }
 
 /// How a socket guest is linked.
@@ -1997,6 +2107,256 @@ fn note_guest_stop(durable: &Path, err: &anyhow::Error) {
 
 struct SocketStop(Arc<crate::sock::SockHub>);
 
+/// Starts the guest's own threads. Each is one more instance of the app's
+/// module on the app's shared memory, on an OS thread of its own, entered at
+/// `wasi_thread_start` (wasi-threads). It blocks only itself.
+pub(crate) struct GuestThreads {
+    engine: Engine,
+    module: Module,
+    /// The guest's linker with the app's `env.memory`.
+    linker: Linker<HostState>,
+    memory: wasmtime::SharedMemory,
+    hub: Arc<crate::sock::SockHub>,
+    budget: AppMemoryBudget,
+    logs: LogCapture,
+    durable: PathBuf,
+    app_id: String,
+    deploy_id: String,
+    runtime_id: String,
+    /// The app's WASI context, shared by all its threads. `None` when the
+    /// module cannot start threads.
+    wasi: Option<Arc<SharedWasi>>,
+    next_tid: std::sync::atomic::AtomicI32,
+    /// Threads unwound into memory for an image, to rewind.
+    parked: Mutex<Vec<ParkedThread>>,
+}
+
+/// A guest thread unwound into its Asyncify buffer: everything needed to
+/// enter it again on a new instance (the memory holds the rest).
+#[derive(Clone, Debug)]
+pub(crate) struct ParkedThread {
+    tid: i32,
+    start_arg: i32,
+    buf: i32,
+    /// The instance's mutable globals (stack pointer, TLS base, ...).
+    globals: Vec<(String, i64)>,
+}
+
+const LABEL_THREADS: &str = "gthreads";
+const LABEL_NEXT_TID: &str = "gthreads.next";
+
+impl GuestThreads {
+    /// The guest module can unwind its threads (an Asyncify threads build).
+    fn can_unwind(module: &Module) -> bool {
+        ["asyncify_start_unwind", "asyncify_stop_unwind", "asyncify_start_rewind", "asyncify_stop_rewind", "malloc", "free"]
+            .iter()
+            .all(|name| module.get_export(name).is_some())
+    }
+
+    /// Image labels for the parked threads.
+    fn write_labels(&self, meta: &mut snapshot::SnapshotMeta) {
+        let parked = self.parked.lock().expect("parked threads poisoned");
+        meta.set_label(LABEL_THREADS, parked.len() as i64);
+        meta.set_label(LABEL_NEXT_TID, self.next_tid.load(std::sync::atomic::Ordering::Acquire) as i64);
+        for (i, t) in parked.iter().enumerate() {
+            meta.set_label(&format!("gthread.{i}.tid"), t.tid as i64);
+            meta.set_label(&format!("gthread.{i}.arg"), t.start_arg as i64);
+            meta.set_label(&format!("gthread.{i}.buf"), t.buf as i64);
+            for (name, v) in &t.globals {
+                meta.set_label(&format!("gthread.{i}.g.{name}"), *v);
+            }
+        }
+    }
+
+    /// Parked threads from an image (rewound by [`Self::resume_parked`]).
+    fn read_labels(&self, meta: &snapshot::SnapshotMeta) {
+        let n = meta.label(LABEL_THREADS).unwrap_or(0).max(0) as usize;
+        if let Some(next) = meta.label(LABEL_NEXT_TID) {
+            self.next_tid.store(next as i32, std::sync::atomic::Ordering::Release);
+        }
+        let mut parked = Vec::with_capacity(n);
+        for i in 0..n {
+            let get = |k: &str| meta.label(&format!("gthread.{i}.{k}")).unwrap_or(0) as i32;
+            let prefix = format!("gthread.{i}.g.");
+            let globals = meta
+                .labels
+                .iter()
+                .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|name| (name.to_string(), *v)))
+                .collect();
+            parked.push(ParkedThread { tid: get("tid"), start_arg: get("arg"), buf: get("buf"), globals });
+        }
+        if n > 0 {
+            self.hub.add_parked(n);
+        }
+        *self.parked.lock().expect("parked threads poisoned") = parked;
+    }
+
+    /// Rewind every parked thread on an instance of its own.
+    fn resume_parked(self: &Arc<Self>) {
+        let parked = std::mem::take(&mut *self.parked.lock().expect("parked threads poisoned"));
+        if parked.is_empty() {
+            return;
+        }
+        self.hub.take_parked(parked.len());
+        for t in parked {
+            self.start_thread(t.tid, t.start_arg, Some(t));
+        }
+    }
+
+    /// The new thread's id (> 0), or a negative errno (wasi-threads).
+    fn spawn(self: &Arc<Self>, start_arg: i32) -> i32 {
+        const EAGAIN: i32 = 6;
+        let tid = self.next_tid.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if !(1..=0x1FFF_FFFF).contains(&tid) || self.hub.closed() {
+            return -EAGAIN;
+        }
+        if self.start_thread(tid, start_arg, None) { tid } else { -EAGAIN }
+    }
+
+    fn start_thread(self: &Arc<Self>, tid: i32, start_arg: i32, rewind: Option<ParkedThread>) -> bool {
+        self.hub.thread_started();
+        let me = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name(format!("lacho-guest-{tid}"))
+            .spawn(move || {
+                let result = me.run(tid, start_arg, rewind);
+                me.hub.thread_stopped();
+                if let Err(e) = result {
+                    me.stopped(tid, e);
+                }
+            });
+        if spawned.is_err() {
+            self.hub.thread_stopped();
+        }
+        spawned.is_ok()
+    }
+
+    fn run(self: &Arc<Self>, tid: i32, start_arg: i32, rewind: Option<ParkedThread>) -> Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("guest thread runtime")?;
+        rt.block_on(async {
+            // The app's one file table: an fd opened on any thread works on all.
+            let Some(shared) = &self.wasi else { bail!("guest threads without a shared WASI context") };
+            let mut store = Store::new(
+                &self.engine,
+                HostState {
+                    wasi: AppWasi::joined(shared),
+                    memory_budget: self.budget.fork(),
+                    cabi_xfer_ptr: 0,
+                    cabi_xfer_cap: 0,
+                    next_op: 0,
+                    max_output: 16 * 1024 * 1024,
+                    turn: Turn::default(),
+                    hub: Arc::clone(&self.hub),
+                    logs: self.logs.clone(),
+                    app_id: self.app_id.clone(),
+                    durable_dir: self.durable.clone(),
+                    deploy_id: self.deploy_id.clone(),
+                    runtime_id: self.runtime_id.clone(),
+                    instance: None,
+                    resume_sp: None,
+                    threads: Some(Arc::clone(self)),
+                    guest_tid: Some(tid),
+                    rewind_buf: None,
+                    unwound_buf: None,
+                    ran_since: Some(Instant::now()),
+                },
+            );
+            store.limiter(|s| &mut s.memory_budget);
+            crate::shared_wasi::install_release_hook(&mut store, |s: &mut HostState| &mut s.wasi);
+            let _ = store.set_fuel(CALL_FUEL);
+            store.epoch_deadline_trap();
+            store.set_epoch_deadline(u64::MAX / 4);
+            let instance = self
+                .linker
+                .instantiate_async(&mut store, &self.module)
+                .await
+                .wt()
+                .context("instantiate guest thread")?;
+            store.data_mut().instance = Some(instance);
+            let start = instance
+                .get_typed_func::<(i32, i32), ()>(&mut store, "wasi_thread_start")
+                .wt()
+                .context("guest has no wasi_thread_start")?;
+            if let Some(parked) = &rewind {
+                // Its globals as they were, then replay its frames into
+                // `futex_wait` (which stops the rewind).
+                for (name, v) in &parked.globals {
+                    if let Some(g) = instance.get_global(&mut store, name) {
+                        let val = match g.ty(&store).content() {
+                            wasmtime::ValType::I64 => wasmtime::Val::I64(*v),
+                            _ => wasmtime::Val::I32(*v as i32),
+                        };
+                        let _ = g.set(&mut store, val);
+                    }
+                }
+                store.data_mut().rewind_buf = Some(parked.buf);
+                instance
+                    .get_typed_func::<i32, ()>(&mut store, "asyncify_start_rewind")
+                    .wt()?
+                    .call_async(&mut store, parked.buf)
+                    .await
+                    .wt()
+                    .context("start rewind")?;
+            }
+            start
+                .call_async(&mut store, (tid, start_arg))
+                .await
+                .wt()
+                .context("guest thread")?;
+            if let Some(buf) = store.data_mut().unwound_buf.take() {
+                // Unwound for an image, not finished: keep what it needs.
+                instance
+                    .get_typed_func::<(), ()>(&mut store, "asyncify_stop_unwind")
+                    .wt()?
+                    .call_async(&mut store, ())
+                    .await
+                    .wt()
+                    .context("stop unwind")?;
+                let names: Vec<String> = instance
+                    .exports(&mut store)
+                    .filter(|e| e.clone().into_global().is_some())
+                    .map(|e| e.name().to_string())
+                    .collect();
+                let mut globals = Vec::new();
+                for name in names {
+                    let Some(g) = instance.get_global(&mut store, &name) else { continue };
+                    if g.ty(&store).mutability() != wasmtime::Mutability::Var {
+                        continue;
+                    }
+                    match g.get(&mut store) {
+                        wasmtime::Val::I32(v) => globals.push((name, v as i64)),
+                        wasmtime::Val::I64(v) => globals.push((name, v)),
+                        _ => {}
+                    }
+                }
+                self.parked
+                    .lock()
+                    .expect("parked threads poisoned")
+                    .push(ParkedThread { tid, start_arg, buf, globals });
+                self.hub.add_parked(1);
+            }
+            Ok(())
+        })
+    }
+
+    /// A thread that ended on anything but the app stopping ends the app,
+    /// as a trap in any thread ends a process.
+    fn stopped(&self, tid: i32, err: anyhow::Error) {
+        let quiet = err.chain().any(|c| {
+            c.downcast_ref::<GuestThreadStopped>().is_some()
+                || c.downcast_ref::<wasmtime_wasi::I32Exit>().is_some_and(|e| e.0 == 0)
+        });
+        if quiet || self.hub.closed() {
+            return;
+        }
+        note_guest_stop(&self.durable, &err.context(format!("guest thread {tid}")));
+        self.hub.shutdown();
+    }
+}
+
 impl Drop for SocketStop {
     fn drop(&mut self) {
         self.0.shutdown();
@@ -2015,14 +2375,12 @@ async fn run_socket_guest(
     restore_images: bool,
 ) -> Result<()> {
     hub.enable_core_snapshot();
-    let merged = crate::addons::merged::kinds(pre.module());
-    let merged_pg = merged.contains(&"postgres");
-    let wasi = app_wasi_with(&durable, logs.clone(), false, &merged)?;
+    let wasi = app_wasi(&durable, logs.clone(), false)?;
     let engine = pre.module().engine().clone();
     let mut store = Store::new(
         &engine,
         HostState {
-            wasi,
+            wasi: wasi.into(),
             memory_budget: budget,
             cabi_xfer_ptr: 0,
             cabi_xfer_cap: 0,
@@ -2037,6 +2395,11 @@ async fn run_socket_guest(
             runtime_id: runtime_id.clone(),
             instance: None,
             resume_sp: None,
+            threads: None,
+            guest_tid: None,
+            rewind_buf: None,
+            unwound_buf: None,
+            ran_since: Some(Instant::now()),
         },
     );
     store.limiter(|s| &mut s.memory_budget);
@@ -2048,6 +2411,31 @@ async fn run_socket_guest(
         GuestLink::Shared { module, linker, app } => {
             let mut linker = linker.clone();
             linker.define(&store, "env", "memory", app.memory.clone())?;
+            // Guest threads are more instances of this module on the same
+            // memory, linked the same way, on the same WASI context.
+            let wasi = imports_thread_spawn(module).then(|| {
+                let shared = store.data_mut().wasi.share();
+                crate::shared_wasi::install_release_hook(&mut store, |s: &mut HostState| &mut s.wasi);
+                shared
+            });
+            let data = store.data();
+            store.data_mut().threads = Some(Arc::new(GuestThreads {
+                engine: engine.clone(),
+                module: module.clone(),
+                linker: linker.clone(),
+                memory: app.memory.clone(),
+                hub: Arc::clone(&data.hub),
+                budget: data.memory_budget.fork(),
+                logs: data.logs.clone(),
+                durable: durable.clone(),
+                app_id: data.app_id.clone(),
+                deploy_id: deploy_id.clone(),
+                runtime_id: runtime_id.clone(),
+                wasi,
+                next_tid: std::sync::atomic::AtomicI32::new(1),
+                parked: Mutex::new(Vec::new()),
+            }));
+            store.data().hub.set_threads_unwind(GuestThreads::can_unwind(module));
             linker.instantiate_async(&mut store, module).await
         }
     }
@@ -2067,17 +2455,15 @@ async fn run_socket_guest(
         }
         app.gate.set_open();
     }
-    if merged_pg {
-        // Postgres lives in this module's memory: boot it before the guest
-        // dials 5432 (or re-attach it after a memory image restore).
-        crate::addons::pglite::open_merged_async(
-            &mut store,
-            &instance,
-            &merged_pg_dir(&durable),
-            restored,
-        )
-        .await
-        .with_context(|| format!("{app_id}: open merged postgres"))?;
+    if restored {
+        // Threads parked in the image come back where they waited.
+        if let (Some(threads), Ok(meta)) = (
+            store.data().threads.clone(),
+            snapshot::peek_meta(&snapshot::image_path(&durable, "guest")),
+        ) {
+            threads.read_labels(&meta);
+            threads.resume_parked();
+        }
     }
     let resume = if restored {
         tracing::info!("{app_id}: restored guest memory");
@@ -2095,6 +2481,17 @@ async fn run_socket_guest(
         }
         None
     };
+    if resume.is_none() {
+        // A threads build initialises its data from its start function. In a
+        // merged module that is no start section any more (thread_ready), so
+        // only this, the main thread, runs the guest's part of it.
+        if let Ok(init) = instance.get_typed_func::<(), ()>(&mut store, crate::merge::GUEST_START) {
+            init.call_async(&mut store, ())
+                .await
+                .wt()
+                .with_context(|| format!("{app_id}: guest memory init"))?;
+        }
+    }
     let start = if resume.is_none() {
         Some(
             instance
@@ -2133,14 +2530,6 @@ async fn run_socket_guest(
         };
         match call {
             Ok(()) => {
-                if !merged.is_empty() && hub.wants_dump() {
-                    // Flush merged engines to their files (Valkey RDB, SQLite
-                    // WAL, Postgres CHECKPOINT) so the data stands alone if the
-                    // memory image is ever discarded.
-                    for e in crate::addons::merged::flush_all(&mut store, &instance, &durable, &merged).await {
-                        tracing::warn!("{app_id}: merged flush before dump: {e}");
-                    }
-                }
                 if dump_idle_if_wanted(&mut store, &instance, &hub)? {
                     return Ok(());
                 }
@@ -2201,7 +2590,9 @@ fn restore_socket_guest(
     // Re-open the fds the image refers to before its memory comes back; if a
     // file is gone, boot cold instead of resuming with dangling fds.
     let saved: Vec<_> = meta.file_table.iter().map(|fd| fd.to_wasi()).collect();
-    if let Err(e) = store.data_mut().wasi.restore_file_table(&saved) {
+    let restored = store.data_mut().wasi.get().restore_file_table(&saved);
+    store.data_mut().wasi.release();
+    if let Err(e) = restored {
         tracing::warn!("{app}: guest file table restore failed ({e}); booting cold");
         let _ = snapshot::invalidate(durable);
         return Ok(false);

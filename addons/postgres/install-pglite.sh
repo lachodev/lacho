@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Install our own placed Postgres build where deploy stitching finds it:
-#   .toolchain/lacho-postgres.own.wasm   (merged into guests, one memory)
-#   .toolchain/pglite-own-prefix/        (share/lib tree matching that binary)
+#   .toolchain/lacho-postgres.backends.wasm   (merged into guests, one memory,
+#                                              a backend per connection)
+#   .toolchain/pglite-own-prefix/             (share/lib tree matching it)
+# `lacho-postgres.own.wasm`, the one-backend build, is left as it is: a host
+# from before backends loads that one, and `.toolchain` is shared.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TC="$(cd "$ROOT/.toolchain" && pwd -P)"
@@ -24,6 +27,36 @@ cp "$EXT/pgcrypto.control" "$EXT/pgcrypto--1.3.sql" "$EXT/vector.control" "$EXT/
 cp "$OUT/pglite.wasi" "$TC/pglite-own-prefix.new/bin/pglite.wasi"
 rm -rf "$TC/pglite-own-prefix"
 mv "$TC/pglite-own-prefix.new" "$TC/pglite-own-prefix"
-cp "$OUT/pglite.wasi" "$TC/lacho-postgres.own.wasm.new"
-mv "$TC/lacho-postgres.own.wasm.new" "$TC/lacho-postgres.own.wasm"
-echo "[pglite] installed $TC/lacho-postgres.own.wasm ($(wc -c < "$TC/lacho-postgres.own.wasm" | tr -d ' ') bytes) + pglite-own-prefix"
+# Every backend keeps its own copy of the module's writable static memory,
+# from `pgl_private_start` (the marker in pg_main.c) on. That is only right
+# when the marker is the first byte of .data: the last data segment.
+python3 - "$OUT/pglite.wasi" <<'PY' || { echo "[pglite] the build's .data does not start with pgl_private_start_marker" >&2; exit 1; }
+import sys
+d = open(sys.argv[1], "rb").read()
+def leb(p):
+    r = s = 0
+    while True:
+        b = d[p]; p += 1; r |= (b & 0x7f) << s; s += 7
+        if not b & 0x80:
+            return r, p
+p, last = 8, None
+while p < len(d):
+    sid = d[p]; size, q = leb(p + 1); end = q + size
+    if sid == 11:
+        n, q = leb(q)
+        for _ in range(n):
+            flags, q = leb(q)
+            if flags == 2:
+                _, q = leb(q)
+            if flags in (0, 2):
+                q += 1; off, q = leb(q); q += 1
+            ln, q = leb(q)
+            if flags in (0, 2):
+                last = (off, d[q:q + 4])
+            q += ln
+    p = end
+sys.exit(0 if last and last[1] == bytes([0x50, 0x4c, 0, 0]) else 1)
+PY
+cp "$OUT/pglite.wasi" "$TC/lacho-postgres.backends.wasm.new"
+mv "$TC/lacho-postgres.backends.wasm.new" "$TC/lacho-postgres.backends.wasm"
+echo "[pglite] installed $TC/lacho-postgres.backends.wasm ($(wc -c < "$TC/lacho-postgres.backends.wasm" | tr -d ' ') bytes) + pglite-own-prefix"

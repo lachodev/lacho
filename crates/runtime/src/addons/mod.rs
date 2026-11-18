@@ -9,13 +9,17 @@
 //! `[addons.<kind>]` to that file in host.toml. If a kind is not listed, it
 //! does not exist on this host.
 
+mod backends;
 mod instance;
 pub(crate) mod merged;
 pub(crate) mod shared;
+mod turns;
 pub use shared::{AppMemory, MemoryGate};
 pub(crate) mod pglite;
 mod pgwire;
 
+#[cfg(test)]
+mod backends_tests;
 #[cfg(test)]
 mod sqlite_tests;
 #[cfg(test)]
@@ -72,10 +76,97 @@ impl LiveAddon for NamedAddonHandle {
     }
 }
 
+/// An engine that answers several calls at once: its primary thread and
+/// its reader threads, each an instance of the app's module on the app's
+/// memory. A call goes to a free reader first, which answers a plain read
+/// and declines anything else, so the primary stays free for writes.
+struct EnginePool {
+    kind: String,
+    primary: SharedAddon,
+    /// Reader threads by slot - 1, started on first use.
+    readers: Vec<Mutex<Option<AddonInstance>>>,
+    /// Top of each reader's C stack.
+    stacks: Vec<i32>,
+    engine: Engine,
+    module: Module,
+    data_dir: PathBuf,
+    runtime_id: String,
+    memory_budget: AppMemoryBudget,
+    app_memory: AppMemory,
+    wasi: Arc<crate::shared_wasi::SharedWasi>,
+    turns: Arc<turns::Turns>,
+}
+
+impl EnginePool {
+    /// The reply, and the time the engine ran for it (nanoseconds).
+    fn run(&self, packet: &[u8]) -> (Result<Vec<u8>, String>, u64) {
+        let mut spent = 0;
+        for (i, reader) in self.readers.iter().enumerate() {
+            let Ok(mut reader) = reader.try_lock() else {
+                continue;
+            };
+            if reader.is_none() {
+                match self.start_reader(i) {
+                    Ok(inst) => *reader = Some(inst),
+                    Err(e) => {
+                        tracing::warn!("{}: reader thread {} did not start: {e:#}", self.kind, i + 1);
+                        break;
+                    }
+                }
+            }
+            let (result, ran) = reader.as_mut().expect("reader started").call_reader(packet);
+            spent += ran;
+            match result {
+                Ok(Some(reply)) => return (Ok(reply), spent),
+                // Not a plain read: every reader would say the same.
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!("{}: reader thread {} failed: {e:#}", self.kind, i + 1);
+                    *reader = None;
+                    break;
+                }
+            }
+        }
+        let Ok(mut primary) = self.primary.lock() else {
+            return (Err(format!("addon `{}` is unavailable", self.kind)), spent);
+        };
+        let (result, ran) = primary.call_packet(packet);
+        (result.map_err(|e| format!("{e:#}")), spent + ran)
+    }
+
+    fn start_reader(&self, i: usize) -> Result<AddonInstance> {
+        AddonInstance::instantiate_reader(
+            &self.engine,
+            &self.module,
+            &self.kind,
+            self.data_dir.clone(),
+            &self.runtime_id,
+            self.memory_budget.fork(),
+            &self.app_memory,
+            &self.wasi,
+            &self.turns,
+            i as u32 + 1,
+            self.stacks[i],
+        )
+    }
+
+    /// Wait until no reader thread is inside a call, and keep them out.
+    fn hold_readers(&self) -> Vec<std::sync::MutexGuard<'_, Option<AddonInstance>>> {
+        self.readers
+            .iter()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    }
+}
+
 /// All addons attached to one warm app. Snapshot/restore is always “all of them.”
 pub struct AddonBundle {
     live: Vec<Arc<dyn LiveAddon>>,
     by_kind: HashMap<String, SharedAddon>,
+    /// Engines with reader threads, by kind.
+    pools: HashMap<String, EnginePool>,
+    /// Postgres with a backend per connection.
+    pg: Option<backends::PgPool>,
     /// Last memory size seen per kind. An engine busy with a query holds its
     /// lock; size reads must not wait for it.
     sizes: Mutex<HashMap<String, usize>>,
@@ -86,6 +177,8 @@ impl AddonBundle {
         Self {
             live: Vec::new(),
             by_kind: HashMap::new(),
+            pools: HashMap::new(),
+            pg: None,
             sizes: Mutex::new(HashMap::new()),
         }
     }
@@ -94,11 +187,18 @@ impl AddonBundle {
         self.by_kind.get(kind).cloned()
     }
 
-    /// Run one `OP_ADDON` payload. Returns the reply packet and the addon's fuel.
+    /// Run one `OP_ADDON` payload. Returns the reply packet and the time the
+    /// addon ran for it (nanoseconds).
     pub(crate) fn run_op(&self, payload: &[u8]) -> (Result<Vec<u8>, String>, u64) {
         let Some((kind, packet)) = lacho_guest_io::abi::parse_addon_op(payload) else {
             return (Err("bad addon request".into()), 0);
         };
+        if let Some(pool) = self.pools.get(kind) {
+            return pool.run(packet);
+        }
+        if let (Some(pg), "postgres") = (&self.pg, kind) {
+            return pg.run(packet);
+        }
         let Some(addon) = self.get(kind) else {
             return (
                 Err(format!("addon `{kind}` is not attached to this app")),
@@ -108,8 +208,16 @@ impl AddonBundle {
         let Ok(mut addon) = addon.lock() else {
             return (Err(format!("addon `{kind}` is unavailable")), 0);
         };
-        let (result, fuel) = addon.call_packet(packet, u64::MAX / 4);
-        (result.map_err(|e| format!("{e:#}")), fuel)
+        let (result, ran) = addon.call_packet(packet);
+        (result.map_err(|e| format!("{e:#}")), ran)
+    }
+
+    /// The guest closed outbound connection `conn`. Postgres ends the
+    /// session it kept for it.
+    pub(crate) fn hang_up(&self, conn: u32) {
+        if let Some(pg) = &self.pg {
+            pg.hang_up(conn);
+        }
     }
 
     /// Wake every engine as a thread of the guest's threaded module, on the
@@ -168,19 +276,97 @@ impl AddonBundle {
             };
             engines.push((kind.to_string(), svc));
         }
+        // Postgres' static memory as the data segments leave it: what each
+        // of its backends starts from.
+        let mut pg_image = None;
         if !restore {
             if let Some((_, first)) = engines.first_mut() {
                 first.init_shared_memory()?;
             }
             for (kind, svc) in &mut engines {
+                if kind == "postgres" {
+                    pg_image = svc.pg_process_image().with_context(|| format!("{app_id}: postgres process image"))?;
+                }
                 svc.run_own_start().with_context(|| format!("{app_id}: start {kind}"))?;
                 svc.open_cold().with_context(|| format!("{app_id}: open {kind}"))?;
             }
         }
         let mut bundle = Self::empty();
-        for (kind, svc) in engines {
+        for (kind, mut svc) in engines {
             tracing::info!("{app_id}: engine {kind} on its own thread of the app's module (restored={restore})");
+            // An engine that can read on several threads gets them.
+            let readers = if svc.has_readers() {
+                let turns = turns::Turns::new();
+                let wasi = svc.lead_readers(Arc::clone(&turns));
+                // Cold: the engine allocates the reader stacks now. Restored:
+                // they are in its image.
+                let stacks = if restore {
+                    svc.restored_reader_stacks()
+                } else {
+                    svc.reader_stacks()
+                        .with_context(|| format!("{app_id}: {kind} reader stacks"))?
+                };
+                Some((turns, wasi, stacks))
+            } else {
+                None
+            };
+            // Postgres gets a backend per connection: this instance leads
+            // them, the others attach on first use.
+            let backends = if kind == "postgres" {
+                let seed = if restore {
+                    backends::PgPool::restored(&mut svc, app_memory).with_context(|| format!("{app_id}: postgres backends"))?
+                } else {
+                    match pg_image.take() {
+                        Some((range, image)) => Some(
+                            backends::PgPool::cold(&mut svc, range, &image, app_memory)
+                                .with_context(|| format!("{app_id}: postgres backends"))?,
+                        ),
+                        None => None,
+                    }
+                };
+                seed.map(|(shared, seed)| (shared, seed, svc.share_files()))
+            } else {
+                None
+            };
+            let data_dir = svc.data_dir_path().to_path_buf();
             let shared = Arc::new(Mutex::new(svc));
+            if let Some((pg_shared, seed, wasi)) = backends {
+                tracing::info!("{app_id}: postgres serves each connection on a backend of its own");
+                bundle.pg = Some(backends::PgPool::new(
+                    app_id,
+                    Arc::clone(&shared),
+                    pg_shared,
+                    seed,
+                    engine,
+                    module,
+                    data_dir.clone(),
+                    runtime_id,
+                    memory_budget,
+                    app_memory,
+                    wasi,
+                    durable_dir,
+                ));
+            }
+            if let Some((turns, wasi, stacks)) = readers.filter(|(_, _, stacks)| !stacks.is_empty()) {
+                tracing::info!("{app_id}: engine {kind} reads on {} more threads", stacks.len());
+                bundle.pools.insert(
+                    kind.clone(),
+                    EnginePool {
+                        kind: kind.clone(),
+                        primary: Arc::clone(&shared),
+                        readers: stacks.iter().map(|_| Mutex::new(None)).collect(),
+                        stacks,
+                        engine: engine.clone(),
+                        module: module.clone(),
+                        data_dir,
+                        runtime_id: runtime_id.to_string(),
+                        memory_budget: memory_budget.fork(),
+                        app_memory: app_memory.clone(),
+                        wasi,
+                        turns,
+                    },
+                );
+            }
             bundle.live.push(Arc::new(NamedAddonHandle {
                 kind: kind.clone(),
                 shared: Arc::clone(&shared),
@@ -302,6 +488,22 @@ impl AddonBundle {
         cancel: &AtomicBool,
     ) -> Result<Option<Vec<(PathBuf, Vec<u8>)>>> {
         let mut out = Vec::new();
+        let _quiet: Vec<_> = self.pools.values().map(|p| p.hold_readers()).collect();
+        // Postgres backends: none may be inside a call (one asleep on a lock
+        // has a stack no image can hold), and each adds its own image.
+        let mut pg_quiet = match &self.pg {
+            Some(pg) => match pg.hold() {
+                Some(held) => Some(held),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        if let (Some(pg), Some(held)) = (&self.pg, pg_quiet.as_mut()) {
+            match pg.dump(held, deploy_id, cancel)? {
+                Some(images) => out.extend(images),
+                None => return Ok(None),
+            }
+        }
         for svc in &self.live {
             match svc.dump_image(durable_dir, deploy_id, cancel)? {
                 snapshot::DumpResult::Cancelled => return Ok(None),
@@ -323,6 +525,7 @@ impl AddonBundle {
 
     /// Flush every live addon onto its files. The slot stays warm.
     pub fn flush_files(&self) -> Result<()> {
+        let _quiet: Vec<_> = self.pools.values().map(|p| p.hold_readers()).collect();
         for shared in self.by_kind.values() {
             shared
                 .lock()
@@ -334,6 +537,9 @@ impl AddonBundle {
 
     /// Stop PGlite backends cleanly. Only after this instance is off the warm set.
     pub fn prepare_drop(&self) {
+        if let Some(pg) = &self.pg {
+            pg.close();
+        }
         for shared in self.by_kind.values() {
             if let Ok(mut inst) = shared.lock() {
                 inst.prepare_drop();
@@ -391,18 +597,11 @@ pub struct LoadedAddon {
     pub module: Module,
     pub runtime_id: String,
     pub wasm_path: PathBuf,
-    /// Linked at its slot of the engine band, importing the app's shared memory.
-    pub shared: bool,
 }
 
 impl LoadedAddon {
     pub fn prefix_dir(&self) -> Option<PathBuf> {
-        let name = if self.shared && self.wasm_path.file_name().is_some_and(|n| n == crate::merge::POSTGRES_OWN_WASM) {
-            crate::merge::POSTGRES_OWN_PREFIX
-        } else {
-            "pglite-prefix"
-        };
-        let prefix = self.wasm_path.parent()?.join(name);
+        let prefix = self.wasm_path.parent()?.join("pglite-prefix");
         prefix.is_dir().then_some(prefix)
     }
 }
@@ -411,18 +610,11 @@ impl LoadedAddon {
 #[derive(Clone, Default)]
 pub struct AddonModules {
     modules: HashMap<String, LoadedAddon>,
-    /// Placed engines on the app's shared memory, by kind.
-    shared: HashMap<String, LoadedAddon>,
 }
 
 impl AddonModules {
     pub fn get(&self, kind: &str) -> Option<&LoadedAddon> {
         self.modules.get(kind)
-    }
-
-    /// The engine linked at its band slot, importing the app's shared memory.
-    pub fn get_shared(&self, kind: &str) -> Option<&LoadedAddon> {
-        self.shared.get(kind)
     }
 
     pub fn kinds(&self) -> impl Iterator<Item = &str> {
@@ -458,12 +650,10 @@ impl AddonModules {
                     module,
                     runtime_id,
                     wasm_path: path.clone(),
-                    shared: false,
                 },
             );
         }
-        let shared = HashMap::new();
-        Ok(Self { modules, shared })
+        Ok(Self { modules })
     }
 }
 
@@ -496,7 +686,6 @@ fn resolve_addon_module(
     let raw = fs::read(&loaded.wasm_path)
         .with_context(|| format!("read {}", loaded.wasm_path.display()))?;
     let patched = pglite::patch_shared_buffers(&raw, &size)?;
-    let patched = if loaded.shared { crate::merge::share_memory(&patched)? } else { patched };
     let (module, runtime_id) = crate::snapshot::module_from_bytes(engine, &patched)
         .with_context(|| format!("compile postgres shared_buffers={size}"))?;
     Ok(ResolvedAddon {

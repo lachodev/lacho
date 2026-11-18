@@ -309,6 +309,9 @@ impl TcpStream {
 impl Drop for TcpStream {
     fn drop(&mut self) {
         self.finish();
+        if let Mode::Dial { id, .. } = &self.mode {
+            host::lacho_hangup(*id as i32);
+        }
     }
 }
 

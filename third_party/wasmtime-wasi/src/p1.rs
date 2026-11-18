@@ -786,7 +786,61 @@ pub fn add_to_linker_async<T: Send + 'static>(
     linker: &mut wasmtime::Linker<T>,
     f: impl Fn(&mut T) -> &mut WasiP1Ctx + Copy + Send + Sync + 'static,
 ) -> wasmtime::Result<()> {
-    crate::p1::wasi_snapshot_preview1::add_to_linker(linker, f)
+    crate::p1::wasi_snapshot_preview1::add_to_linker(linker, f)?;
+    // lacho: a clock sleep never asks `f` for the context. An embedder that
+    // shares one context between threads behind a lock taken in `f` then
+    // doesn't hold that lock while a thread sleeps.
+    linker.allow_shadowing(true);
+    let shadowed = linker.func_wrap_async(
+        "wasi_snapshot_preview1",
+        "poll_oneoff",
+        move |mut caller: wasmtime::Caller<'_, T>, (subs, events, nsubs, out): (i32, i32, i32, i32)| {
+            Box::new(async move {
+                let export = caller.get_export("memory");
+                {
+                    let mut mem = match &export {
+                        Some(wasmtime::Extern::Memory(m)) => GuestMemory::Unshared(m.data_mut(&mut caller)),
+                        Some(wasmtime::Extern::SharedMemory(m)) => GuestMemory::Shared(m.data()),
+                        _ => bail!("missing required memory export"),
+                    };
+                    let fast = poll_clock_fast(
+                        &mut mem,
+                        GuestPtr::new(subs as u32),
+                        GuestPtr::new(events as u32),
+                        nsubs as u32,
+                    )
+                    .await;
+                    match fast {
+                        None => {}
+                        Some(Ok(n)) => {
+                            mem.write(GuestPtr::<u32>::new(out as u32), n)?;
+                            return Ok(types::Errno::Success as i32);
+                        }
+                        Some(Err(e)) => return Ok(e.downcast()? as i32),
+                    }
+                }
+                let fuel = wasmtime::AsContextMut::as_context_mut(&mut caller).hostcall_fuel();
+                let (mut mem, ctx) = match &export {
+                    Some(wasmtime::Extern::Memory(m)) => {
+                        let (mem, ctx) = m.data_and_store_mut(&mut caller);
+                        let ctx = f(ctx);
+                        wasi_snapshot_preview1::WasiSnapshotPreview1::set_hostcall_fuel(&mut *ctx, fuel);
+                        (GuestMemory::Unshared(mem), ctx)
+                    }
+                    Some(wasmtime::Extern::SharedMemory(m)) => {
+                        let ctx = f(caller.data_mut());
+                        wasi_snapshot_preview1::WasiSnapshotPreview1::set_hostcall_fuel(&mut *ctx, fuel);
+                        (GuestMemory::Shared(m.data()), ctx)
+                    }
+                    _ => bail!("missing required memory export"),
+                };
+                wasi_snapshot_preview1::poll_oneoff(ctx, &mut mem, subs, events, nsubs, out).await
+            })
+        },
+    )
+    .map(|_| ());
+    linker.allow_shadowing(false);
+    shadowed
 }
 
 /// Adds synchronous versions of all WASIp1 functions to the
@@ -2317,95 +2371,8 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         events: GuestPtr<types::Event>,
         nsubscriptions: types::Size,
     ) -> Result<types::Size, types::Error> {
-        if nsubscriptions == 0 {
-            // Indefinite sleeping is not supported in p1.
-            return Err(types::Errno::Inval.into());
-        }
-
-        // This is a special case where `poll_oneoff` is just sleeping
-        // on a single relative timer event. This special case was added
-        // after experimental observations showed that std::thread::sleep
-        // results in more consistent sleep times. This design ensures that
-        // wasmtime can handle real-time requirements more accurately.
-        if nsubscriptions == 1 {
-            let sub = memory.read(subs)?;
-            if let types::SubscriptionU::Clock(clocksub) = sub.u {
-                if !clocksub
-                    .flags
-                    .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
-                {
-                    // A plain sleep runs out the whole timeout. Go parks on
-                    // this clock when every goroutine is waiting, so a queued
-                    // request has to cut it short. EINTR makes the scheduler
-                    // look for that request instead of treating the timer as
-                    // fired.
-                    if guest_clock_sleep(std::time::Duration::from_nanos(clocksub.timeout), 1)
-                        .await
-                    {
-                        // Zero events, not EINTR. Go retries EINTR forever
-                        // when the poll had no deadline.
-                        return Ok(0);
-                    }
-                    memory.write(
-                        events,
-                        types::Event {
-                            userdata: sub.userdata,
-                            error: types::Errno::Success,
-                            type_: types::Eventtype::Clock,
-                            fd_readwrite: types::EventFdReadwrite {
-                                flags: types::Eventrwflags::empty(),
-                                nbytes: 1,
-                            },
-                        },
-                    )?;
-                    return Ok(1);
-                }
-            }
-        }
-
-        // Go's accept poll is a clock plus the listener fd, so it misses the
-        // single-clock path above. A queued request has to cut that wait.
-        if nsubscriptions > 1 {
-            let arr = subs.as_array(nsubscriptions);
-            let mut soonest: Option<(std::time::Duration, types::Userdata)> = None;
-            for sub in arr.iter() {
-                let sub = memory.read(sub?)?;
-                if let types::SubscriptionU::Clock(clocksub) = sub.u {
-                    if !clocksub
-                        .flags
-                        .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
-                    {
-                        let timeout = std::time::Duration::from_nanos(clocksub.timeout);
-                        let replace = soonest
-                            .as_ref()
-                            .map(|(d, _)| timeout < *d)
-                            .unwrap_or(true);
-                        if replace {
-                            soonest = Some((timeout, sub.userdata));
-                        }
-                    }
-                }
-            }
-            if let Some((timeout, userdata)) = soonest {
-                if guest_clock_sleep(timeout, nsubscriptions).await {
-                    // Zero events, not EINTR. Go retries EINTR forever
-                    // when the poll had no deadline.
-                    return Ok(0);
-                }
-                memory.write(
-                    events,
-                    types::Event {
-                        userdata,
-                        error: types::Errno::Success,
-                        type_: types::Eventtype::Clock,
-                        fd_readwrite: types::EventFdReadwrite {
-                            flags: types::Eventrwflags::empty(),
-                            nbytes: 1,
-                        },
-                    },
-                )?;
-                return Ok(1);
-            }
+        if let Some(r) = poll_clock_fast(memory, subs, events, nsubscriptions).await {
+            return r;
         }
 
         let subs = subs.as_array(nsubscriptions);
@@ -2805,6 +2772,113 @@ async fn guest_clock_sleep(timeout: std::time::Duration, _nsub: types::Size) -> 
             _ = &mut notified => {}
         }
     }
+}
+
+/// The `poll_oneoff` cases that only wait on a relative clock. They read and
+/// write guest memory but never the WASI context, so the linker runs them
+/// without asking the embedder for it (see [`add_to_linker_async`]). `None`
+/// for every other poll.
+async fn poll_clock_fast(
+    memory: &mut GuestMemory<'_>,
+    subs: GuestPtr<types::Subscription>,
+    events: GuestPtr<types::Event>,
+    nsubscriptions: types::Size,
+) -> Option<Result<types::Size, types::Error>> {
+    let r: Result<Option<types::Size>, types::Error> = async {
+        if nsubscriptions == 0 {
+            // Indefinite sleeping is not supported in p1.
+            return Err(types::Errno::Inval.into());
+        }
+
+        // This is a special case where `poll_oneoff` is just sleeping
+        // on a single relative timer event. This special case was added
+        // after experimental observations showed that std::thread::sleep
+        // results in more consistent sleep times. This design ensures that
+        // wasmtime can handle real-time requirements more accurately.
+        if nsubscriptions == 1 {
+            let sub = memory.read(subs)?;
+            if let types::SubscriptionU::Clock(clocksub) = sub.u {
+                if !clocksub
+                    .flags
+                    .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
+                {
+                    // A plain sleep runs out the whole timeout. Go parks on
+                    // this clock when every goroutine is waiting, so a queued
+                    // request has to cut it short. EINTR makes the scheduler
+                    // look for that request instead of treating the timer as
+                    // fired.
+                    if guest_clock_sleep(std::time::Duration::from_nanos(clocksub.timeout), 1)
+                        .await
+                    {
+                        // Zero events, not EINTR. Go retries EINTR forever
+                        // when the poll had no deadline.
+                        return Ok(Some(0));
+                    }
+                    memory.write(
+                        events,
+                        types::Event {
+                            userdata: sub.userdata,
+                            error: types::Errno::Success,
+                            type_: types::Eventtype::Clock,
+                            fd_readwrite: types::EventFdReadwrite {
+                                flags: types::Eventrwflags::empty(),
+                                nbytes: 1,
+                            },
+                        },
+                    )?;
+                    return Ok(Some(1));
+                }
+            }
+        }
+
+        // Go's accept poll is a clock plus the listener fd, so it misses the
+        // single-clock path above. A queued request has to cut that wait.
+        if nsubscriptions > 1 {
+            let arr = subs.as_array(nsubscriptions);
+            let mut soonest: Option<(std::time::Duration, types::Userdata)> = None;
+            for sub in arr.iter() {
+                let sub = memory.read(sub?)?;
+                if let types::SubscriptionU::Clock(clocksub) = sub.u {
+                    if !clocksub
+                        .flags
+                        .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
+                    {
+                        let timeout = std::time::Duration::from_nanos(clocksub.timeout);
+                        let replace = soonest
+                            .as_ref()
+                            .map(|(d, _)| timeout < *d)
+                            .unwrap_or(true);
+                        if replace {
+                            soonest = Some((timeout, sub.userdata));
+                        }
+                    }
+                }
+            }
+            if let Some((timeout, userdata)) = soonest {
+                if guest_clock_sleep(timeout, nsubscriptions).await {
+                    // Zero events, not EINTR. Go retries EINTR forever
+                    // when the poll had no deadline.
+                    return Ok(Some(0));
+                }
+                memory.write(
+                    events,
+                    types::Event {
+                        userdata,
+                        error: types::Errno::Success,
+                        type_: types::Eventtype::Clock,
+                        fd_readwrite: types::EventFdReadwrite {
+                            flags: types::Eventrwflags::empty(),
+                            nbytes: 1,
+                        },
+                    },
+                )?;
+                return Ok(Some(1));
+            }
+        }
+        Ok(None)
+    }
+    .await;
+    r.transpose()
 }
 
 /// One open WASI descriptor, so a restored heap can seek the same fd numbers.

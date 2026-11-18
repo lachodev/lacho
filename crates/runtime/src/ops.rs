@@ -53,9 +53,9 @@ pub(crate) fn run(env: &OpEnv, kind: i32, payload: &[u8]) -> (i32, Vec<u8>) {
                 let _ = crate::app_logs::append(&env.fetch.durable_dir, "warn", "host", line);
                 return (abi::STATUS_ERROR, line.as_bytes().to_vec());
             }
-            let (result, fuel) = env.addons.run_op(payload);
+            let (result, ran_ns) = env.addons.run_op(payload);
             if let Some(orgs) = &env.fetch.orgs {
-                orgs.add_cpu(&env.app_id, fuel);
+                orgs.add_cpu(&env.app_id, ran_ns);
             }
             match result {
                 Ok(reply) => (abi::STATUS_OK, reply),

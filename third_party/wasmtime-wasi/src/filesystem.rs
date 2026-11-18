@@ -1,6 +1,22 @@
 use crate::clocks::Datetime;
 use crate::filesystem::primitives::{DirOptions, FollowSymlinks, Metadata, OpenOptions};
 use crate::runtime::{AbortOnDropJoinHandle, spawn_blocking};
+
+/// lacho: opening a file and reading an open file's flags, type or stat run
+/// on the calling thread instead of the blocking pool. On a local disk they
+/// take microseconds; a trip to the pool and back costs many times that, on
+/// every open. Reads, writes, syncs and directory listings still go to the
+/// pool. Off unless the embedder turns it on.
+static INLINE_METADATA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`INLINE_METADATA`]. For every context of this process.
+pub fn set_inline_metadata(on: bool) {
+    INLINE_METADATA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn inline_metadata() -> bool {
+    INLINE_METADATA.load(std::sync::atomic::Ordering::Relaxed)
+}
 use std::collections::hash_map;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -539,7 +555,7 @@ impl Descriptor {
     pub(crate) async fn get_flags(&self) -> Result<DescriptorFlags, ErrorCode> {
         match self {
             Self::File(f) => {
-                let mut flags = f.run_blocking(|f| sys::get_flags(f)).await?;
+                let mut flags = f.run_quick(|f| sys::get_flags(f)).await?;
                 if f.open_mode.contains(OpenMode::READ) {
                     flags |= DescriptorFlags::READ;
                 }
@@ -549,7 +565,7 @@ impl Descriptor {
                 Ok(flags)
             }
             Self::Dir(d) => {
-                let mut flags = d.run_blocking(|d| sys::get_flags(d)).await?;
+                let mut flags = d.run_quick(|d| sys::get_flags(d)).await?;
                 if d.open_mode.contains(OpenMode::READ) {
                     flags |= DescriptorFlags::READ;
                 }
@@ -564,7 +580,7 @@ impl Descriptor {
     pub(crate) async fn get_type(&self) -> Result<DescriptorType, ErrorCode> {
         match self {
             Self::File(f) => {
-                let meta = f.run_blocking(|f| Metadata::from_file(f)).await?;
+                let meta = f.run_quick(|f| Metadata::from_file(f)).await?;
                 Ok(meta.file_type().into())
             }
             Self::Dir(_) => Ok(DescriptorType::Directory),
@@ -636,8 +652,8 @@ impl Descriptor {
 
     pub(crate) async fn stat(&self) -> Result<DescriptorStat, ErrorCode> {
         match self {
-            Self::File(f) => Ok(f.run_blocking(|f| sys::stat(f)).await?),
-            Self::Dir(d) => Ok(d.run_blocking(|f| sys::stat(f)).await?),
+            Self::File(f) => Ok(f.run_quick(|f| sys::stat(f)).await?),
+            Self::Dir(d) => Ok(d.run_quick(|f| sys::stat(f)).await?),
         }
     }
 
@@ -726,6 +742,21 @@ impl File {
         match self.as_blocking_file() {
             Some(file) => body(file),
             None => self.spawn_blocking(body).await,
+        }
+    }
+
+    /// lacho: [`Self::run_blocking`] for a call that only reads what the OS
+    /// already holds about this open file (its flags, its type). See
+    /// [`set_inline_metadata`].
+    pub(crate) async fn run_quick<F, R>(&self, body: F) -> R
+    where
+        F: FnOnce(&std::fs::File) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        if inline_metadata() {
+            body(&self.file)
+        } else {
+            self.run_blocking(body).await
         }
     }
 
@@ -840,6 +871,21 @@ impl Dir {
         } else {
             let d = self.dir.clone();
             spawn_blocking(move || body(&d)).await
+        }
+    }
+
+    /// lacho: [`Self::run_blocking`] for opening a path and for calls that
+    /// only read what the OS already holds about this open directory. See
+    /// [`set_inline_metadata`].
+    pub(crate) async fn run_quick<F, R>(&self, body: F) -> R
+    where
+        F: FnOnce(&std::fs::File) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        if inline_metadata() {
+            body(&self.dir)
+        } else {
+            self.run_blocking(body).await
         }
     }
 
@@ -1018,7 +1064,7 @@ impl Dir {
         }
 
         let opened = self
-            .run_blocking::<_, std::io::Result<OpenResult>>(move |d| {
+            .run_quick::<_, std::io::Result<OpenResult>>(move |d| {
                 let opened = crate::filesystem::primitives::open(d, path.as_ref(), &opts)?;
                 if Metadata::from_file(&opened)?.is_dir() {
                     Ok(OpenResult::Dir(opened))

@@ -9,10 +9,6 @@
 #[path = "classify.rs"]
 mod classify;
 
-// Component-model cooperative threads exist only on wasip3.
-#[cfg(target_env = "p3")]
-mod thread_imp;
-
 mod host;
 mod park;
 

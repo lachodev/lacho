@@ -139,7 +139,9 @@ async fn bundles_a_frontend_project_from_its_lockfile() {
             "node_modules/react": { "version": "1.0.0", "resolved": format!("{reg}/react.tgz"), "integrity": sri(&react) },
             "node_modules/greet": { "version": "2.0.0", "resolved": format!("{reg}/greet.tgz"), "integrity": sri(&greet) },
             "node_modules/look": { "version": "1.0.0", "resolved": format!("{reg}/look.tgz"), "integrity": sri(&look), "dev": true },
-            "node_modules/@esbuild/darwin-arm64": { "version": "0.1.0", "resolved": format!("{reg}/missing.tgz"), "integrity": sri(b"x"), "optional": true, "os": ["darwin"], "cpu": ["arm64"] }
+            // A native package for a platform no build host runs, so it is
+            // skipped (a host-matching one would be installed).
+            "node_modules/@esbuild/aix-ppc64": { "version": "0.1.0", "resolved": format!("{reg}/missing.tgz"), "integrity": sri(b"x"), "optional": true, "os": ["aix"], "cpu": ["ppc64"] }
         }
     });
 
@@ -1752,6 +1754,192 @@ fn note(insert: bool) -> Result<String, String> {
 }
 "#;
 
+/// SQLite answers several queries at once. While a slow read runs, quick
+/// reads and a write finish; a transaction's own statements stay together;
+/// and it is the same after the app slept and woke, and after a cold boot.
+#[tokio::test]
+async fn a_slow_sqlite_query_does_not_hold_up_the_others() {
+    let root = tmp("sqlite-many-app");
+    write(
+        &root,
+        &[("Cargo.toml", SQLITE_MANY_CARGO), ("src/main.rs", SQLITE_MANY_MAIN)],
+    );
+    let stage = build_guest(&root, "sqlite-many").await;
+    let stage2 = stage.clone();
+    tokio::task::spawn_blocking(move || run_sqlite_many(&stage2))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+fn run_sqlite_many(stage: &Path) {
+    const APP: &str = "sqlite-many";
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain/lacho-sqlite.wasm");
+    assert!(wasm.is_file(), "missing {}", wasm.display());
+    let root = tmp("sqlite-many-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 4,
+        warm_max: 4,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::from([("sqlite".into(), wasm)]),
+        module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+    })
+    .unwrap();
+    rt.bind_app(APP, "org").unwrap();
+    rt.set_policy(
+        APP,
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits {
+                timeout: Some("120s".into()),
+                ..Default::default()
+            },
+            addons: Some(vec![lacho_runtime::AddonSpec::new("sqlite")]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    rt.deploy(APP, "d1", stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    let get = |path: &str| {
+        let (status, body) = hit(&rt, APP, "GET", path, &[], b"");
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    };
+    // A slow read on its own thread; when it answered, and what.
+    let slow = || {
+        let rt = rt.clone();
+        std::thread::spawn(move || {
+            let (status, body) = hit(&rt, APP, "GET", "/slow", &[], b"");
+            (status, body, std::time::Instant::now())
+        })
+    };
+    // Quick reads and a write while `running` slow reads are in flight: each
+    // must answer before any of them does.
+    let quick_while = |running: Vec<std::thread::JoinHandle<(u16, String, std::time::Instant)>>, rows: u64| {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(get("/count"), rows.to_string());
+        assert_eq!(get("/write"), (rows + 1).to_string(), "a write while a slow read runs");
+        assert_eq!(get("/count"), (rows + 1).to_string(), "the write is visible to the next read");
+        let quick_done = std::time::Instant::now();
+        for handle in running {
+            let (status, body, slow_done) = handle.join().unwrap();
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body, "4000000", "the slow read's own answer");
+            assert!(
+                quick_done < slow_done,
+                "quick queries waited for the slow one ({:?} after it)",
+                quick_done.duration_since(slow_done)
+            );
+        }
+    };
+
+    assert_eq!(get("/seed"), "3");
+    quick_while(vec![slow()], 3);
+    // Two slow reads at once.
+    quick_while(vec![slow(), slow()], 4);
+    // A transaction's statements see each other, whatever else runs.
+    let running = slow();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(get("/txn"), "6,5", "inside the transaction, then after its rollback");
+    assert_eq!(get("/rowid"), "6", "last_insert_rowid of the connection that wrote");
+    assert_eq!(running.join().unwrap().1, "4000000");
+
+    // The same after a memory image (the reader threads come back with it).
+    rt.sleep(APP);
+    let (status, body) = hit(&rt, APP, "GET", "/count", &[], b"");
+    assert_eq!((status, body.as_str()), (200, "6"));
+    quick_while(vec![slow(), slow()], 6);
+
+    // And after a cold boot from the files.
+    rt.reload(APP);
+    assert_eq!(get("/count"), "7");
+    quick_while(vec![slow()], 7);
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const SQLITE_MANY_CARGO: &str = r#"
+[package]
+name = "sqlite-many-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }
+"#;
+
+const SQLITE_MANY_MAIN: &str = r#"
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body = route(&path).unwrap_or_else(|e| format!("sqlite: {e}"));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+    }
+}
+
+fn count(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT count(*) FROM notes", [], |row| row.get(0))
+}
+
+fn route(path: &str) -> rusqlite::Result<String> {
+    let conn = rusqlite::Connection::open("app.db")?;
+    match path {
+        "/seed" => {
+            conn.execute("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)", [])?;
+            for body in ["one", "two", "three"] {
+                conn.execute("INSERT INTO notes (body) VALUES (?1)", [body])?;
+            }
+            count(&conn).map(|n| n.to_string())
+        }
+        // Four million rows through a recursive query: seconds, not milliseconds.
+        "/slow" => conn
+            .query_row(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 4000000) SELECT count(*) FROM c",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|n| n.to_string()),
+        "/count" => count(&conn).map(|n| n.to_string()),
+        "/write" => {
+            conn.execute("INSERT INTO notes (body) VALUES ('more')", [])?;
+            count(&conn).map(|n| n.to_string())
+        }
+        "/txn" => {
+            conn.execute_batch("BEGIN")?;
+            conn.execute("INSERT INTO notes (body) VALUES ('undone')", [])?;
+            let inside = count(&conn)?;
+            conn.execute_batch("ROLLBACK")?;
+            Ok(format!("{inside},{}", count(&conn)?))
+        }
+        "/rowid" => {
+            conn.execute("INSERT INTO notes (body) VALUES ('last')", [])?;
+            conn.query_row("SELECT last_insert_rowid()", [], |row| row.get::<_, i64>(0))
+                .map(|n| n.to_string())
+        }
+        _ => Ok("?".into()),
+    }
+}
+"#;
+
 /// Diesel's sqlite backend uses the same libsqlite3-sys replacement.
 #[tokio::test]
 async fn diesel_reaches_the_sqlite_addon() {
@@ -2200,6 +2388,263 @@ fn run_idle_rust(stage: &Path) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A Rust program's own thread sleeps and wakes with it. The worker counts
+/// in a local, so only its frames hold the count: it goes on across memory
+/// images only if the thread was unwound into the image and rewound on wake.
+/// A cold boot would answer 1 again; a lost thread would never answer.
+#[tokio::test]
+async fn a_parked_rust_thread_sleeps_and_wakes_with_its_app() {
+    let root = tmp("thread-idle-app");
+    write(&root, &[("Cargo.toml", THREAD_IDLE_CARGO), ("src/main.rs", THREAD_IDLE_MAIN)]);
+    let stage = build_guest(&root, "thread-idle").await;
+    tokio::task::spawn_blocking(move || {
+        let run = tmp("thread-idle-run");
+        let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: run.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: HashMap::new(),
+            module_cache: None,
+        })
+        .unwrap();
+        rt.bind_app("thread-idle", "org").unwrap();
+        rt.deploy("thread-idle", "d1", &stage, &lacho_runtime::DeployOptions::default())
+            .unwrap();
+        let hit = || {
+            let reply = rt
+                .serve(
+                    "thread-idle",
+                    lacho_runtime::Request {
+                        method: "GET".into(),
+                        path: "/".into(),
+                        query: String::new(),
+                        headers: vec![("host".into(), "thread-idle.test".into())],
+                        body: vec![],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("GET /: {e}"));
+            (String::from_utf8_lossy(&reply.body).into_owned(), reply.meta.cold)
+        };
+        assert_eq!(hit().0, "1");
+        assert_eq!(hit().0, "2");
+        for n in 3..9 {
+            rt.sleep("thread-idle");
+            let (body, cold) = hit();
+            assert!(cold, "sleep must drop the warm slot");
+            assert_eq!(body, n.to_string(), "the worker thread's count after wake {}", n - 2);
+        }
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(run);
+    })
+    .await
+    .unwrap();
+}
+
+/// An app's threads share one file table, as a process's do. A file the
+/// worker opens is seeked, read, cut and closed on main; both threads open
+/// files at once without their fd numbers mixing; a directory listing moves
+/// between threads; a file the worker keeps open still works after the app
+/// slept and woke.
+#[tokio::test]
+async fn rust_threads_share_one_file_table() {
+    let root = tmp("thread-files-app");
+    write(&root, &[("Cargo.toml", THREAD_FILES_CARGO), ("src/main.rs", THREAD_FILES_MAIN)]);
+    let stage = build_guest(&root, "thread-files").await;
+    tokio::task::spawn_blocking(move || {
+        let run = tmp("thread-files-run");
+        let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: run.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: HashMap::new(),
+            module_cache: None,
+        })
+        .unwrap();
+        rt.bind_app("thread-files", "org").unwrap();
+        rt.deploy("thread-files", "d1", &stage, &lacho_runtime::DeployOptions::default())
+            .unwrap();
+        let hit = |path: &str| {
+            let reply = rt
+                .serve(
+                    "thread-files",
+                    lacho_runtime::Request {
+                        method: "GET".into(),
+                        path: path.into(),
+                        query: String::new(),
+                        headers: vec![("host".into(), "thread-files.test".into())],
+                        body: vec![],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+            (String::from_utf8_lossy(&reply.body).into_owned(), reply.meta.cold)
+        };
+        assert_eq!(hit("/").0, "made by the worker|made|0|one,two");
+        assert_eq!(hit("/kept").0, "kept by the worker");
+        for _ in 0..2 {
+            rt.sleep("thread-files");
+            let (body, cold) = hit("/kept");
+            assert!(cold, "sleep must drop the warm slot");
+            assert_eq!(body, "kept by the worker", "the worker's open file after wake");
+        }
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(run);
+    })
+    .await
+    .unwrap();
+}
+
+const THREAD_FILES_CARGO: &str = r#"
+[package]
+name = "thread-files-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "io-util", "sync"] }
+"#;
+
+const THREAD_FILES_MAIN: &str = r#"
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::mpsc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn shared_files() -> String {
+    // A file the worker opens, used and closed here.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open("from-worker.txt")
+            .unwrap();
+        f.write_all(b"made by the worker").unwrap();
+        tx.send(f).unwrap();
+    });
+    let mut f = rx.recv().unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    let mut got = String::new();
+    f.read_to_string(&mut got).unwrap();
+    f.set_len(4).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let short = std::fs::read_to_string("from-worker.txt").unwrap();
+
+    // Both threads open files at once.
+    std::fs::write("a.txt", "aaaa").unwrap();
+    std::fs::write("b.txt", "bbbb").unwrap();
+    let worker = std::thread::spawn(|| {
+        (0..300).filter(|_| std::fs::read_to_string("a.txt").unwrap() != "aaaa").count()
+    });
+    let mut bad = (0..300).filter(|_| std::fs::read_to_string("b.txt").unwrap() != "bbbb").count();
+    bad += worker.join().unwrap();
+
+    // A listing started on the worker, read here.
+    std::fs::create_dir_all("dir").unwrap();
+    std::fs::write("dir/one", "1").unwrap();
+    std::fs::write("dir/two", "2").unwrap();
+    let listing = std::thread::spawn(|| std::fs::read_dir("dir").unwrap()).join().unwrap();
+    let mut names: Vec<String> = listing.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    format!("{got}|{short}|{bad}|{}", names.join(","))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    // The worker opens its file once and keeps it.
+    std::fs::write("kept.txt", "kept by the worker").unwrap();
+    let (tx, rx) = mpsc::channel::<tokio::sync::oneshot::Sender<String>>();
+    std::thread::spawn(move || {
+        let mut f = std::fs::File::open("kept.txt").unwrap();
+        while let Ok(reply) = rx.recv() {
+            let mut s = String::new();
+            let r = f.seek(SeekFrom::Start(0)).and_then(|_| f.read_to_string(&mut s));
+            let _ = reply.send(match r {
+                Ok(_) => s,
+                Err(e) => format!("error: {e}"),
+            });
+        }
+    });
+    let listener = TcpListener::bind("0.0.0.0:8080").await.unwrap();
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = if head.starts_with("GET /kept") {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                tx.send(reply).unwrap();
+                answer.await.unwrap()
+            } else {
+                shared_files()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+    }
+}
+"#;
+
+const THREAD_IDLE_CARGO: &str = r#"
+[package]
+name = "thread-idle-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "io-util", "sync"] }
+"#;
+
+const THREAD_IDLE_MAIN: &str = r#"
+use std::sync::mpsc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let (tx, rx) = mpsc::channel::<tokio::sync::oneshot::Sender<u64>>();
+    std::thread::spawn(move || {
+        let mut n = 0u64;
+        while let Ok(reply) = rx.recv() {
+            n += 1;
+            let _ = reply.send(n);
+        }
+    });
+    let listener = TcpListener::bind("0.0.0.0:8080").await.unwrap();
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            tx.send(reply).unwrap();
+            let body = answer.await.unwrap().to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+    }
+}
+"#;
+
 const IDLE_CARGO: &str = r#"
 [package]
 name = "idle-rust-app"
@@ -2435,6 +2880,254 @@ fn run_slowpg(stage: &Path) {
     rt.shutdown();
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Postgres keeps a session per connection: an app's connections have
+/// their own transactions, wait for each other's row locks without holding
+/// anyone else up, are told about a deadlock, and keep all of it across
+/// sleep and wake.
+#[tokio::test]
+async fn postgres_connections_have_their_own_transactions() {
+    let root = tmp("pgconns-rust-app");
+    write(&root, &[("Cargo.toml", PGCONNS_CARGO), ("src/main.rs", PGCONNS_MAIN)]);
+    let stage = build_guest(&root, "pgconns-rust").await;
+    tokio::task::spawn_blocking(move || run_pgconns(&stage)).await.unwrap();
+}
+
+fn run_pgconns(stage: &Path) {
+    let toolchain = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+    let addons: HashMap<String, PathBuf> =
+        [("postgres".to_string(), toolchain.join("lacho-postgres.wasm"))].into_iter().collect();
+    let root = tmp("pgconns-rust-run");
+    let rt = std::sync::Arc::new(
+        lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: root.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: addons,
+            module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+        })
+        .unwrap(),
+    );
+    rt.bind_app("pgconns", "org").unwrap();
+    rt.set_policy(
+        "pgconns",
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits { timeout: Some("120s".into()), ..Default::default() },
+            addons: Some(vec![lacho_runtime::AddonSpec::new("postgres")]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    rt.deploy("pgconns", "d1", stage, &lacho_runtime::DeployOptions::default()).unwrap();
+    // `sql` on the app's connection `conn`: the first column of every row,
+    // or `ERR <sqlstate>`.
+    fn on(rt: &lacho_runtime::Runtime, conn: &str, sql: &str) -> String {
+        let reply = rt
+            .serve(
+                "pgconns",
+                lacho_runtime::Request {
+                    method: "POST".into(),
+                    path: format!("/c/{conn}"),
+                    query: String::new(),
+                    headers: vec![("host".into(), "pgconns.test".into())],
+                    body: sql.as_bytes().to_vec(),
+                },
+            )
+            .unwrap_or_else(|e| panic!("{conn}: {sql}: {e}"));
+        assert_eq!(reply.status, 200, "{conn}: {sql}");
+        String::from_utf8_lossy(&reply.body).into_owned()
+    }
+    let spawn = |conn: &'static str, sql: &'static str| {
+        let rt = rt.clone();
+        std::thread::spawn(move || on(&rt, conn, sql))
+    };
+
+    // A transaction per connection.
+    assert_eq!(on(&rt, "a", "CREATE TABLE t (id int PRIMARY KEY, v int)"), "");
+    assert_eq!(on(&rt, "a", "INSERT INTO t VALUES (1, 0), (2, 0)"), "");
+    assert_eq!(on(&rt, "a", "BEGIN"), "");
+    assert_eq!(on(&rt, "a", "INSERT INTO t VALUES (3, 0)"), "");
+    assert_eq!(on(&rt, "b", "SELECT count(*) FROM t"), "2", "B must not be inside A's transaction");
+    assert_eq!(on(&rt, "a", "SELECT count(*) FROM t"), "3");
+    assert_eq!(on(&rt, "a", "COMMIT"), "");
+    assert_eq!(on(&rt, "b", "SELECT count(*) FROM t"), "3");
+
+    // B waits for a row A holds; C and A go on; B goes on when A commits.
+    assert_eq!(on(&rt, "a", "BEGIN"), "");
+    assert_eq!(on(&rt, "a", "UPDATE t SET v = 1 WHERE id = 1"), "");
+    let waiting = spawn("b", "UPDATE t SET v = v + 10 WHERE id = 1 RETURNING v");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!waiting.is_finished(), "B must wait for A's row lock");
+    let began = std::time::Instant::now();
+    assert_eq!(on(&rt, "c", "UPDATE t SET v = 5 WHERE id = 2 RETURNING v"), "5");
+    assert_eq!(on(&rt, "a", "SELECT v FROM t WHERE id = 1"), "1");
+    assert!(began.elapsed() < std::time::Duration::from_secs(3), "a waiting connection held the others up");
+    assert_eq!(on(&rt, "a", "COMMIT"), "");
+    assert_eq!(waiting.join().unwrap(), "11", "B's update runs after A's commit");
+
+    // A deadlock is reported to one side.
+    assert_eq!(on(&rt, "a", "BEGIN"), "");
+    assert_eq!(on(&rt, "b", "BEGIN"), "");
+    assert_eq!(on(&rt, "a", "UPDATE t SET v = 1 WHERE id = 1"), "");
+    assert_eq!(on(&rt, "b", "UPDATE t SET v = 2 WHERE id = 2"), "");
+    let a_waits = spawn("a", "UPDATE t SET v = 1 WHERE id = 2");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let b_waits = spawn("b", "UPDATE t SET v = 2 WHERE id = 1");
+    let ends = [a_waits.join().unwrap(), b_waits.join().unwrap()];
+    assert_eq!(ends.iter().filter(|e| e.as_str() == "ERR 40P01").count(), 1, "one deadlock victim: {ends:?}");
+    assert_eq!(on(&rt, "a", "ROLLBACK"), "");
+    assert_eq!(on(&rt, "b", "ROLLBACK"), "");
+
+    // Sleep with a transaction open on A and a prepared statement on B.
+    assert_eq!(on(&rt, "b", "PREPARE q AS SELECT count(*) FROM t"), "");
+    assert_eq!(on(&rt, "a", "BEGIN"), "");
+    assert_eq!(on(&rt, "a", "INSERT INTO t VALUES (4, 0)"), "");
+    rt.sleep("pgconns");
+    assert_eq!(on(&rt, "b", "EXECUTE q"), "3", "B's session and A's open transaction survive the sleep");
+    assert_eq!(on(&rt, "a", "SELECT count(*) FROM t"), "4");
+    // The same after the wake: a lock wait that ends at commit.
+    assert_eq!(on(&rt, "a", "UPDATE t SET v = 7 WHERE id = 1"), "");
+    let waiting = spawn("b", "UPDATE t SET v = v + 10 WHERE id = 1 RETURNING v");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!waiting.is_finished(), "B must wait for A's row lock after the wake");
+    assert_eq!(on(&rt, "a", "COMMIT"), "");
+    assert_eq!(waiting.join().unwrap(), "17");
+    assert_eq!(on(&rt, "b", "EXECUTE q"), "4");
+
+    // A closed connection leaves nothing behind for the next one.
+    assert_eq!(on(&rt, "a", "BEGIN"), "");
+    assert_eq!(on(&rt, "a", "DELETE FROM t"), "");
+    assert_eq!(on(&rt, "a", "close"), "closed");
+    assert_eq!(on(&rt, "d", "SELECT count(*) FROM t"), "4", "the closed connection's transaction was rolled back");
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const PGCONNS_CARGO: &str = r#"
+[package]
+name = "pgconns-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util", "sync"] }
+"#;
+
+const PGCONNS_MAIN: &str = r#"
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+
+type Conn = Arc<Mutex<Option<TcpStream>>>;
+
+/// The app's database connections, by name. They stay open between requests.
+fn conns() -> &'static Mutex<HashMap<String, Conn>> {
+    static CONNS: OnceLock<Mutex<HashMap<String, Conn>>> = OnceLock::new();
+    CONNS.get_or_init(Default::default)
+}
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let sql = head.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+            let body = match path.strip_prefix("/c/") {
+                Some(name) => run(name, sql.trim()).await,
+                None => "hello".to_string(),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+        });
+    }
+}
+
+/// One statement on the named connection: the first column of every row,
+/// joined with commas, or `ERR <sqlstate>`. `close` drops the connection.
+async fn run(name: &str, sql: &str) -> String {
+    let conn = conns().lock().await.entry(name.to_string()).or_default().clone();
+    let mut conn = conn.lock().await;
+    if sql == "close" {
+        *conn = None;
+        return "closed".into();
+    }
+    if conn.is_none() {
+        match TcpStream::connect("127.0.0.1:5432").await {
+            Ok(s) => *conn = Some(s),
+            Err(e) => return format!("connect: {e}"),
+        }
+    }
+    let s = conn.as_mut().unwrap();
+    let mut q = sql.as_bytes().to_vec();
+    q.push(0);
+    let mut msg = vec![b'Q'];
+    msg.extend_from_slice(&((4 + q.len()) as u32).to_be_bytes());
+    msg.extend_from_slice(&q);
+    if let Err(e) = s.write_all(&msg).await {
+        return format!("write: {e}");
+    }
+    let mut raw = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    while !ends_ready(&raw) {
+        match s.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) => return format!("read: {e}"),
+        }
+    }
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i + 5 <= raw.len() {
+        let len = u32::from_be_bytes(raw[i + 1..i + 5].try_into().unwrap()) as usize;
+        let body = &raw[i + 5..(i + 1 + len).min(raw.len())];
+        match raw[i] {
+            b'D' => {
+                let n = u32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                rows.push(String::from_utf8_lossy(&body[6..6 + n]).into_owned());
+            }
+            b'E' => {
+                let code = body
+                    .split(|b| *b == 0)
+                    .find(|f| f.first() == Some(&b'C'))
+                    .map(|f| String::from_utf8_lossy(&f[1..]).into_owned())
+                    .unwrap_or_default();
+                return format!("ERR {code}");
+            }
+            _ => {}
+        }
+        i += 1 + len;
+    }
+    rows.join(",")
+}
+
+fn ends_ready(raw: &[u8]) -> bool {
+    let mut i = 0;
+    let mut last = 0u8;
+    while i + 5 <= raw.len() {
+        let len = u32::from_be_bytes(raw[i + 1..i + 5].try_into().unwrap()) as usize;
+        if i + 1 + len > raw.len() {
+            return false;
+        }
+        last = raw[i];
+        i += 1 + len;
+    }
+    last == b'Z'
+}
+"#;
 
 const SLOWPG_CARGO: &str = r#"
 [package]

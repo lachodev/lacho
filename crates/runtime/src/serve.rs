@@ -142,15 +142,19 @@ impl Runtime {
         }
     }
 
-    /// Run `_start` (or the SDK boot), take one request, then write guest and
-    /// addon snapshots. The next HTTP restores. Call after a new deploy so
-    /// the user does not wait out `main` on the first click.
+    /// Run `_start` (or the SDK boot), then write guest and addon snapshots.
+    /// The next HTTP restores. Call after a new deploy so the user does not
+    /// wait out `main` on the first click.
     pub(crate) fn prepare_boot(&self, app_id: &str) -> Result<(), ServeError> {
         // A socket guest boots into its accept loop and the image is taken at
         // its first idle `wait`. No request reaches the app's handlers: a
         // fake `GET /` would run its side effects (and they would live on in
         // the image).
         let lease = self.checkout(app_id, WakeMode::Full)?;
+        if lease.cold {
+            // The deploy's own boot is not a request waking the app.
+            self.inner.metrics.cold_wakes.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if !lease.slot.has_guest {
             return Err(ServeError::NotDeployed);
         }
@@ -175,22 +179,16 @@ impl Runtime {
             }
             return Ok(());
         }
+        // The checkout booted the guest. Its handlers wait for a real request,
+        // for the same reason.
         drop(lease);
-        let req = Request {
-            method: "GET".into(),
-            path: "/".into(),
-            query: String::new(),
-            headers: vec![("host".into(), format!("{app_id}.lacho"))],
-            body: Vec::new(),
-        };
-        self.serve_inner(app_id, req, true)?;
         self.persist_boot(app_id);
         Ok(())
     }
 
     /// Serve one HTTP request in the app's guest.
     pub fn serve(&self, app_id: &str, req: Request) -> Result<Reply, ServeError> {
-        self.serve_inner(app_id, req, false)
+        self.serve_inner(app_id, req)
     }
 
     /// Queue the request off the server runtime, then await the guest.
@@ -316,7 +314,7 @@ impl Runtime {
         }))
     }
 
-    fn serve_inner(&self, app_id: &str, req: Request, boot: bool) -> Result<Reply, ServeError> {
+    fn serve_inner(&self, app_id: &str, req: Request) -> Result<Reply, ServeError> {
         let started = Instant::now();
         self.admit(app_id)?;
         let mut retried = false;
@@ -330,7 +328,7 @@ impl Runtime {
                 warm.socket_hub()
             };
             if let Some(hub) = hub {
-                return self.serve_socket(app_id, started, &lease, hub, &req, boot);
+                return self.serve_socket(app_id, started, &lease, hub, &req);
             }
             let headers: Vec<(String, String)> = req
                 .headers
@@ -339,15 +337,7 @@ impl Runtime {
                 .cloned()
                 .collect();
             let input = encode_request(&req.method, &req.path, &req.query, &headers, &req.body);
-            let timeout = if boot {
-                lease
-                    .slot
-                    .limits
-                    .boot_timeout_ms
-                    .max(lease.slot.limits.request_timeout_ms)
-            } else {
-                lease.slot.limits.request_timeout_ms
-            };
+            let timeout = lease.slot.limits.request_timeout_ms;
             match self.run_task(app_id, &lease.slot, abi::TASK_REQUEST, &input, timeout) {
                 Err(GuestFailure::Stopped) if !retried => {
                     retried = true;
@@ -379,7 +369,6 @@ impl Runtime {
         lease: &crate::pool::Lease,
         hub: Arc<crate::sock::SockHub>,
         req: &Request,
-        boot: bool,
     ) -> Result<Reply, ServeError> {
         let headers: Vec<(String, String)> = req
             .headers
@@ -394,16 +383,7 @@ impl Runtime {
             &headers,
             &req.body,
         );
-        let ms = if boot {
-            lease
-                .slot
-                .limits
-                .boot_timeout_ms
-                .max(lease.slot.limits.request_timeout_ms)
-        } else {
-            lease.slot.limits.request_timeout_ms
-        };
-        let timeout = Duration::from_millis(ms);
+        let timeout = Duration::from_millis(lease.slot.limits.request_timeout_ms);
         let (files0, sql0, exch0) = hub.op_counts();
         let rx = hub.push(bytes).map_err(|e| ServeError::Internal(e))?;
         let raw = self.raw_reply(app_id, timeout, crate::sock::SockHub::recv(rx, timeout))?;
@@ -581,7 +561,7 @@ impl Runtime {
 
     /// Meter a turn and hand its operations to workers.
     fn after_turn(&self, app_id: &str, slot: &Slot, env: &Arc<OpEnv>, turn: Turn) {
-        self.inner.orgs.add_cpu(app_id, turn.fuel_used);
+        self.inner.orgs.add_cpu(app_id, turn.cpu_ns);
         for s in turn.submitted {
             let weak = Arc::downgrade(&self.inner);
             let app = app_id.to_string();
@@ -638,80 +618,25 @@ impl Runtime {
         packet: &[u8],
     ) -> Result<Vec<u8>, ServeError> {
         self.admit(app_id)?;
-        if let Some(reply) = self.merged_engine_call(app_id, kind, packet)? {
-            return reply;
-        }
         let (lease, addon) = self.addon_lease(app_id, kind)?;
         let (result, used) = addon
             .lock()
             .expect("addon poisoned")
-            .call_packet(packet, u64::MAX / 4);
+            .call_packet(packet);
         self.inner.orgs.add_cpu(app_id, used);
         drop(lease);
         result.map_err(ServeError::Internal)
     }
 
-    /// The deployed guest has `kind` linked in (one wasm).
-    fn has_merged(&self, app_id: &str, kind: &str) -> bool {
-        let Ok(dir) = self.app_dir(app_id) else {
-            return false;
-        };
-        matches!(self.load_guest(app_id, &dir), Ok(Some(g)) if g.merged_kinds().contains(&kind))
-    }
-
-    /// Engine linked into the deployed guest: run the packet inside that
-    /// guest (full wake). `None` when the deploy has no such merged engine, so
-    /// the sibling addon serves it (e.g. before the first deploy).
-    fn merged_engine_call(
-        &self,
-        app_id: &str,
-        kind: &str,
-        packet: &[u8],
-    ) -> Result<Option<Result<Vec<u8>, ServeError>>, ServeError> {
-        if !self.has_merged(app_id, kind) {
-            return Ok(None);
-        }
-        let lease = self.checkout(app_id, WakeMode::Full)?;
-        let hub = lease.slot.warm.lock().expect("warm slot poisoned").socket_hub();
-        let result = match hub {
-            Some(hub) => hub
-                .engine_call(kind, packet.to_vec(), std::time::Duration::from_secs(120))
-                .map_err(|e| ServeError::Internal(anyhow::anyhow!("merged {kind}: {e}"))),
-            None => Err(ServeError::Internal(anyhow::anyhow!(
-                "merged {kind} needs a socket guest"
-            ))),
-        };
-        drop(lease);
-        Ok(Some(result))
-    }
-
     /// libSQL HTTP pipeline (`/v2/pipeline` body) against the app's SQLite.
     pub fn sqlite_execute(&self, app_id: &str, body: &[u8]) -> Result<Vec<u8>, ServeError> {
         self.admit(app_id)?;
-        let out = if self.has_merged(app_id, "sqlite") {
-            let lease = self.checkout(app_id, WakeMode::Full)?;
-            let hub = lease.slot.warm.lock().expect("warm slot poisoned").socket_hub();
-            let out = match hub {
-                Some(hub) => sqlite_job::handle_libsql_with(
-                    &mut |req: &[u8]| {
-                        hub.engine_call("sqlite", req.to_vec(), std::time::Duration::from_secs(120))
-                            .map_err(|e| anyhow::anyhow!("merged sqlite: {e}"))
-                    },
-                    body,
-                ),
-                None => Err(anyhow::anyhow!("merged sqlite needs a socket guest")),
-            };
-            drop(lease);
-            out
-        } else {
-            let (lease, addon) = self.addon_lease(app_id, "sqlite")?;
-            let out = {
-                let mut a = addon.lock().expect("addon poisoned");
-                sqlite_job::handle_libsql(&mut a, body)
-            };
-            drop(lease);
-            out
+        let (lease, addon) = self.addon_lease(app_id, "sqlite")?;
+        let out = {
+            let mut a = addon.lock().expect("addon poisoned");
+            sqlite_job::handle_libsql(&mut a, body)
         };
+        drop(lease);
         Ok(out.unwrap_or_else(|e| {
             json!({
                 "baton": null,

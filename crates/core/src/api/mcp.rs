@@ -16,7 +16,7 @@ Lacho hosts apps. Tools mirror the HTTP API. Start with me_get. A deploy or run 
 call jobs_get with wait_ms until it finishes. App ids are global.
 
 An app is one of these:
-- Rust guest. Cargo.toml and src/main.rs, target wasm32-wasip3. A normal axum program: \
+- Rust guest. Cargo.toml and src/main.rs, built for wasm32-wasip1-threads. A normal axum program: \
 tokio::net::TcpListener::bind and axum::serve. Bind does not open a port; the host is the \
 socket. sqlite is a file the program opens. A Postgres or Valkey client uses an ordinary \
 connection; the host and port are not an address. Outbound HTTP is the host's fetch.

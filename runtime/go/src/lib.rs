@@ -528,7 +528,7 @@ fn patch_fs_wasip1(src: &str) -> anyhow::Result<String> {
     let pairs = [
         (
             "func Open(path string, openmode int, perm uint32) (int, error) {\n\tif path == \"\" {\n\t\treturn -1, EINVAL\n\t}\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\treturn openat(dirFd, pathPtr, pathLen, openmode, perm)\n}",
-            "func Open(path string, openmode int, perm uint32) (int, error) {\n\tif path == \"\" {\n\t\treturn -1, EINVAL\n\t}\n\tlachoPrepare(path)\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\treturn openat(dirFd, pathPtr, pathLen, openmode, perm)\n}",
+            "func Open(path string, openmode int, perm uint32) (int, error) {\n\tif path == \"\" {\n\t\treturn -1, EINVAL\n\t}\n\tst, _ := lachoCall(5, path, nil)\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\tfd, err := openat(dirFd, pathPtr, pathLen, openmode, perm)\n\tlachoNoteOpen(fd, err, openmode, st)\n\treturn fd, err\n}",
         ),
         (
             "func Stat(path string, st *Stat_t) error {\n\tif path == \"\" {\n\t\treturn EINVAL\n\t}\n\tdirFd, pathPtr, pathLen := preparePath(path)\n\terrno := path_filestat_get(dirFd, LOOKUP_SYMLINK_FOLLOW, pathPtr, pathLen, unsafe.Pointer(st))\n\tsetDefaultMode(st)\n\treturn errnoErr(errno)\n}",
@@ -558,6 +558,15 @@ fn patch_fs_wasip1(src: &str) -> anyhow::Result<String> {
         }
         out = out.replacen(from, to, 1);
     }
+    let imports = "import (\n\t\"internal/stringslite\"\n\t\"runtime\"\n\t\"structs\"\n\t\"unsafe\"\n)";
+    if !out.contains(imports) {
+        bail!("Go wasip1 fs source has an unexpected import block");
+    }
+    let out = out.replacen(
+        imports,
+        "import (\n\t\"internal/stringslite\"\n\t\"runtime\"\n\t\"structs\"\n\t\"sync\"\n\t\"unsafe\"\n)",
+        1,
+    );
     Ok(format!("{out}\n{SYSCALL_IO}"))
 }
 
@@ -571,8 +580,32 @@ func lachoIOPoll(id int32, out *byte, outCap int32, nOut *int32) int32
 //go:linkname lachoRegister net.lachoRegister
 func lachoRegister(id int32) chan struct{}
 
-func lachoPrepare(path string) {
-	_, _ = lachoCall(5, path, nil)
+// The stat Open already took, kept for the first Fstat of a read-only fd.
+// internal/poll takes it (and drops it on write or close).
+var lachoOpenStats struct {
+	sync.Mutex
+	m map[int][]byte
+}
+
+func lachoNoteOpen(fd int, err error, openmode int, st []byte) {
+	if err != nil || len(st) < 17 || openmode&(O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND) != 0 {
+		return
+	}
+	lachoOpenStats.Lock()
+	if lachoOpenStats.m == nil {
+		lachoOpenStats.m = make(map[int][]byte)
+	}
+	lachoOpenStats.m[fd] = st
+	lachoOpenStats.Unlock()
+}
+
+//go:linkname lachoTakeOpenStat
+func lachoTakeOpenStat(fd int) []byte {
+	lachoOpenStats.Lock()
+	st := lachoOpenStats.m[fd]
+	delete(lachoOpenStats.m, fd)
+	lachoOpenStats.Unlock()
+	return st
 }
 
 func lachoStat(path string, st *Stat_t) error {
@@ -732,18 +765,41 @@ func lachoIOPoll(id int32, out *byte, outCap int32, nOut *int32) int32
 //go:linkname lachoRegister net.lachoRegister
 func lachoRegister(id int32) chan struct{}
 
+//go:linkname lachoTakeOpenStat syscall.lachoTakeOpenStat
+func lachoTakeOpenStat(fd int) []byte
+
 var lachoFileOff sync.Map
+
+// Offset where the last read came back short. The host fills a read up to
+// its length unless the file ends, so the next read at that offset is end of
+// file without asking again. It holds for that one read only, so a reader
+// waiting for appended data still reaches the host.
+var lachoEOF sync.Map
+
+// The host fills at most this much per read; a longer read is not a hint.
+const lachoMaxRead = 8 << 20
 
 func lachoForget(fd *FD) {
 	lachoFileOff.Delete(fd.Sysfd)
+	lachoEOF.Delete(fd.Sysfd)
+	lachoTakeOpenStat(fd.Sysfd)
 	lachoDirs.Delete(fd.Sysfd)
+}
+
+func lachoAtEOF(fd *FD, off int64) bool {
+	v, ok := lachoEOF.LoadAndDelete(fd.Sysfd)
+	return ok && v.(int64) == off
 }
 
 func lachoRead(fd *FD, p []byte) (int, error) {
 	if !fd.isFile || fd.Path == "" || len(p) == 0 {
 		return ignoringEINTRIO(syscall.Read, fd.Sysfd, p)
 	}
-	return lachoFile(fd, 1, p, lachoOffset(fd), false)
+	off := lachoOffset(fd)
+	if lachoAtEOF(fd, off) {
+		return 0, nil
+	}
+	return lachoFile(fd, 1, p, off, false)
 }
 
 func lachoWrite(fd *FD, p []byte) (int, error) {
@@ -757,6 +813,9 @@ func lachoWrite(fd *FD, p []byte) (int, error) {
 func lachoPread(fd *FD, p []byte, off int64) (int, error) {
 	if !fd.isFile || fd.Path == "" || len(p) == 0 {
 		return syscall.Pread(fd.Sysfd, p, off)
+	}
+	if lachoAtEOF(fd, off) {
+		return 0, nil
 	}
 	return lachoFile(fd, 3, p, off, false)
 }
@@ -810,6 +869,8 @@ func lachoFile(fd *FD, op int32, p []byte, off int64, write bool) (int, error) {
 			return 0, syscall.EIO
 		}
 		if write {
+			lachoEOF.Delete(fd.Sysfd)
+			lachoTakeOpenStat(fd.Sysfd)
 			lachoFileOff.Store(fd.Sysfd, off+int64(len(p)))
 			return len(p), nil
 		}
@@ -817,12 +878,18 @@ func lachoFile(fd *FD, op int32, p []byte, off int64, write bool) (int, error) {
 			got = int32(len(p))
 		}
 		copy(p, buf[:got])
+		if got < readLen && readLen <= lachoMaxRead {
+			lachoEOF.Store(fd.Sysfd, off+int64(got))
+		}
 		lachoFileOff.Store(fd.Sysfd, off+int64(got))
 		return int(got), nil
 	}
 }
 
 func lachoFstat(fd *FD, st *syscall.Stat_t) error {
+	if raw := lachoTakeOpenStat(fd.Sysfd); raw != nil {
+		return lachoFillStat(raw, st)
+	}
 	raw, err := lachoBytes(fd.Path, 5, nil)
 	if err != nil {
 		return err

@@ -10,12 +10,10 @@ mod app_id;
 mod app_logs;
 mod artifacts;
 mod cabi_xfer;
-mod component_guest;
 mod egress;
 mod env_crypto;
 mod guest;
 mod guest_exec;
-mod link;
 mod merge;
 pub mod limits;
 mod memory_budget;
@@ -25,6 +23,7 @@ mod policy;
 mod pool;
 mod secrets;
 mod serve;
+mod shared_wasi;
 mod snapshot;
 mod sock;
 mod sqlite_door;
@@ -130,6 +129,10 @@ const ONE_WASM_TABLES: u32 = 4;
 const THREADS_PER_APP: u32 = 8;
 
 pub fn build_engine(max_instances: u32) -> Result<Engine> {
+    // A guest opening a file, or asking an open file its type, is answered on
+    // its executor thread: microseconds, where the blocking pool costs more
+    // than the call. Reads, writes and syncs keep going to the pool.
+    wasmtime_wasi::filesystem::set_inline_metadata(true);
     let mut config = Config::new();
     config.wasm_component_model(true);
     config.wasm_component_model_async(true);
@@ -452,7 +455,6 @@ impl Runtime {
     pub fn shutdown(&self) {
         self.snapshot_all();
         self.inner.orgs.flush();
-        sock::clear_wasi_block();
     }
 }
 

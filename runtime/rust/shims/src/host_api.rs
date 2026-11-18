@@ -13,6 +13,8 @@ extern "C" {
     fn host_respond(id: i32, ptr: *const u8, len: i32) -> i32;
     #[link_name = "dial"]
     fn host_dial() -> i32;
+    #[link_name = "hangup"]
+    fn host_hangup(id: i32);
     #[link_name = "exchange"]
     fn host_exchange(
         id: i32,
@@ -56,6 +58,30 @@ extern "C" {
     fn host_timer(ms: i64, n_out: *mut i32) -> i32;
     #[link_name = "pause"]
     fn host_pause();
+    #[link_name = "job_wait"]
+    fn host_job_wait(id: i32) -> i32;
+    #[link_name = "notify_main"]
+    fn host_notify_main();
+    #[link_name = "job_running"]
+    fn host_job_running(id: i32) -> i32;
+}
+
+/// Host job `id` has not finished yet. Does not take its reply.
+pub fn job_running(id: i32) -> bool {
+    unsafe { host_job_running(id) != 0 }
+}
+
+/// Block this thread until host job `id` finished. For a guest thread other
+/// than the main one, which has nothing else to run.
+pub fn job_wait(id: i32) {
+    unsafe {
+        host_job_wait(id);
+    }
+}
+
+/// Make the main thread's `wait` return: another thread woke one of its tasks.
+pub fn notify_main() {
+    unsafe { host_notify_main() }
 }
 
 /// Yield to the host for an idle memory image. The host unwinds this call;
@@ -113,6 +139,12 @@ pub fn respond(id: i32, bytes: &[u8]) -> i32 {
 
 pub fn dial() -> i32 {
     unsafe { host_dial() }
+}
+
+/// The guest closed outbound connection `id`. A database that keeps a
+/// session per connection ends it.
+pub fn hangup(id: i32) {
+    unsafe { host_hangup(id) }
 }
 
 pub enum Exchange {

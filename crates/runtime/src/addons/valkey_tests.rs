@@ -28,7 +28,7 @@ fn call_wire(inst: &mut AddonInstance, bytes: &[u8]) -> Vec<u8> {
         args: Value::Map(vec![("bytes".into(), Value::Bytes(bytes.to_vec()))]),
     })
     .expect("encode call");
-    let (resp_bytes, _) = inst.call_packet(&req, 1_000_000_000);
+    let (resp_bytes, _) = inst.call_packet(&req);
     let resp = decode_reply(&resp_bytes.expect("call packet")).expect("decode reply");
     match resp {
         Reply::Ok(Value::Bytes(b) | Value::Text(b)) => b,

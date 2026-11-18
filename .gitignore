@@ -63,3 +63,6 @@ test/.cache/
 test/node_modules/
 *.log
 /tmp/
+
+# A test run links this to its npm tree under target/.
+test/fixtures/gin-app/web/node_modules

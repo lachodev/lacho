@@ -5,12 +5,14 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
-
 use lacho_platform_host::HostBytes;
 
+// Tokio re-exports `std::time::Duration` here; tokio-stream and others name
+// it as `tokio::time::Duration`.
+pub use std::time::Duration;
 pub use tokio_real::time::{
-    interval, interval_at, timeout, timeout_at, Instant, Interval, MissedTickBehavior, Timeout,
+    error, interval, interval_at, timeout, timeout_at, Instant, Interval, MissedTickBehavior,
+    Timeout,
 };
 
 pub fn sleep(duration: Duration) -> Sleep {

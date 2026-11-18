@@ -14,15 +14,9 @@ use core::{iter, mem};
 use std::io;
 use std::sync::Arc;
 use std::time::SystemTime;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_blocking};
 
-// Set by the host for tests. The directory read sleeps on the blocking pool,
-// not on the guest thread.
-unsafe extern "C" {
-    static LACHO_WASI_BLOCK_MS: AtomicU64;
-}
 use wasmtime::StoreContextMut;
 use wasmtime::component::{
     Access, Accessor, Destination, FutureReader, Resource, ResourceTable, Source, StreamConsumer,
@@ -308,10 +302,6 @@ impl ReadDirStream {
         let (tx, rx) = mpsc::channel(1);
         ReadDirStream {
             task: crate::runtime::with_ambient_tokio_runtime(|| spawn_blocking(move || {
-                let ms = unsafe { LACHO_WASI_BLOCK_MS.load(Ordering::Relaxed) };
-                if ms > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                }
                 let entries = crate::filesystem::primitives::read_base_dir(&dir)?;
                 for entry in entries {
                     if let Some(entry) = map_dir_entry(entry)? {

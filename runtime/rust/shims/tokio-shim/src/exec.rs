@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -23,12 +24,28 @@ thread_local! {
         ready: VecDeque::new(),
         stack: Vec::new(),
     });
+    /// This thread runs the program's executor (`block_on`).
+    static ON_MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tasks woken, and tasks spawned, from another guest thread. The main thread
+/// takes them before it polls.
+static REMOTE_READY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static REMOTE_SPAWN: Mutex<Vec<Pin<Box<dyn Future<Output = ()> + Send>>>> = Mutex::new(Vec::new());
+
+fn on_main() -> bool {
+    ON_MAIN.with(|m| m.get())
 }
 
 struct TaskWaker(usize);
 
 impl Wake for TaskWaker {
     fn wake(self: Arc<Self>) {
+        if !on_main() {
+            REMOTE_READY.lock().expect("remote wakes").push(self.0);
+            lacho_platform_host::notify_main();
+            return;
+        }
         EXEC.with(|exec| {
             let mut exec = exec.borrow_mut();
             if !exec.ready.contains(&self.0) {
@@ -38,11 +55,38 @@ impl Wake for TaskWaker {
     }
 }
 
+/// Move what other threads queued into this (the main) thread's executor.
+fn take_remote() {
+    let woken = std::mem::take(&mut *REMOTE_READY.lock().expect("remote wakes"));
+    let spawned = std::mem::take(&mut *REMOTE_SPAWN.lock().expect("remote spawns"));
+    if woken.is_empty() && spawned.is_empty() {
+        return;
+    }
+    EXEC.with(|exec| {
+        let mut exec = exec.borrow_mut();
+        for id in woken {
+            if !exec.ready.contains(&id) {
+                exec.ready.push_back(id);
+            }
+        }
+        for fut in spawned {
+            let id = exec.tasks.len();
+            exec.tasks.push(Some(fut));
+            exec.ready.push_back(id);
+        }
+    });
+}
+
 fn waker(id: usize) -> Waker {
     Waker::from(Arc::new(TaskWaker(id)))
 }
 
 fn spawn_box(fut: Pin<Box<dyn Future<Output = ()> + Send>>) {
+    if !on_main() {
+        REMOTE_SPAWN.lock().expect("remote spawns").push(fut);
+        lacho_platform_host::notify_main();
+        return;
+    }
     EXEC.with(|exec| {
         let mut exec = exec.borrow_mut();
         let id = exec.tasks.len();
@@ -128,26 +172,30 @@ impl Runtime {
         Self { inner }
     }
 
-    pub fn block_on<F>(&self, fut: F) -> F::Output
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
+    /// Tokio's signature: the future need not be `Send` or `'static`.
+    pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
         let _enter = self.inner.enter();
+        ON_MAIN.with(|m| m.set(true));
         let out = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&out);
-        spawn(async move {
+        MAIN_DONE.store(false, Ordering::SeqCst);
+        MAIN_RUNNING.store(true, Ordering::SeqCst);
+        let main: Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(async move {
             let value = fut.await;
             *slot.lock().expect("main") = Some(value);
+            MAIN_DONE.store(true, Ordering::SeqCst);
         });
-        let done = Arc::clone(&out);
-        *MAIN_DONE.lock().expect("main") = Some(Box::new(move || {
-            done.lock().map(|v| v.is_some()).unwrap_or(true)
-        }));
+        // SAFETY: the queue is thread-local, so the task never changes thread.
+        // It outlives nothing it borrows: this call returns only after the
+        // task finished and was dropped, and after an idle pause the host
+        // resumes below this frame (`resume_sp`), so the borrowed frames stay.
+        let main: Pin<Box<dyn Future<Output = ()> + Send + 'static>> =
+            unsafe { std::mem::transmute(main) };
+        spawn_box(main);
         loop {
             drive();
             if let Some(value) = out.lock().expect("main").take() {
-                *MAIN_DONE.lock().expect("main") = None;
+                MAIN_RUNNING.store(false, Ordering::SeqCst);
                 return value;
             }
             park::park_top();
@@ -155,8 +203,10 @@ impl Runtime {
     }
 }
 
-/// True once `block_on`'s future finished. Set while the program runs.
-static MAIN_DONE: Mutex<Option<Box<dyn Fn() -> bool + Send>>> = Mutex::new(None);
+/// A `block_on` is running the program's main future.
+static MAIN_RUNNING: AtomicBool = AtomicBool::new(false);
+/// That future finished.
+static MAIN_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Entered by the host after a pause (idle image or not). Continues
 /// `block_on`'s loop: every task is in the queue, nothing lived on the stack.
@@ -164,12 +214,10 @@ static MAIN_DONE: Mutex<Option<Box<dyn Fn() -> bool + Send>>> = Mutex::new(None)
 /// returning.
 #[no_mangle]
 pub extern "C" fn lacho_resume() {
+    ON_MAIN.with(|m| m.set(true));
     loop {
         drive();
-        let done = MAIN_DONE
-            .lock()
-            .map(|f| f.as_ref().map_or(true, |f| f()))
-            .unwrap_or(true);
+        let done = !MAIN_RUNNING.load(Ordering::SeqCst) || MAIN_DONE.load(Ordering::SeqCst);
         if done {
             std::process::exit(0);
         }
@@ -178,6 +226,7 @@ pub extern "C" fn lacho_resume() {
 }
 
 fn drive() {
+    take_remote();
     loop {
         let id = EXEC.with(|exec| {
             let mut exec = exec.borrow_mut();
@@ -236,6 +285,24 @@ fn poll_task(id: usize) {
 #[no_mangle]
 pub extern "C" fn lacho_drive() {
     drive();
+    park::park();
+    drive();
+}
+
+/// A synchronous call waits for host job `id`. The main thread runs its other
+/// tasks meanwhile; another guest thread (std::thread) just blocks on the job.
+#[no_mangle]
+pub extern "C" fn lacho_wait_job(id: i32) {
+    if !on_main() {
+        lacho_platform_host::job_wait(id);
+        return;
+    }
+    drive();
+    // A task that ran just now may have waited too and taken the host's one
+    // "something finished" wake. Park only while this job is still running.
+    if !lacho_platform_host::job_running(id) {
+        return;
+    }
     park::park();
     drive();
 }
