@@ -76,6 +76,10 @@ pub(crate) struct PgShared {
     sleeping: Mutex<HashMap<u32, Vec<Arc<Waiter>>>>,
     /// The app is going away: sleeping backends wake up and fail.
     closing: AtomicBool,
+    /// Tests: every sync and file delete of the backend in this slot takes
+    /// this much longer.
+    #[cfg(test)]
+    file_delay: Mutex<(usize, Duration)>,
 }
 
 /// A backend's place among its app's backends.
@@ -93,6 +97,8 @@ impl PgShared {
             swap: Mutex::new(Swap { start, end, current, parks }),
             sleeping: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
+            #[cfg(test)]
+            file_delay: Mutex::new((0, Duration::ZERO)),
         })
     }
 
@@ -214,6 +220,17 @@ impl PgShared {
             sleeping.remove(&addr);
         }
         n as i32
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_file_delay(&self, slot: usize) -> Duration {
+        let (slow, delay) = *self.file_delay.lock().unwrap();
+        if slow == slot { delay } else { Duration::ZERO }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_file_delay(&self, slot: usize, delay: Duration) {
+        *self.file_delay.lock().unwrap() = (slot, delay);
     }
 
     pub(crate) fn closing(&self) -> bool {
@@ -459,6 +476,12 @@ impl PgPool {
             borrowed: std::sync::atomic::AtomicU32::new(0),
             imaged: AtomicBool::new(false),
         }
+    }
+
+    /// Tests: make every sync and file delete of the backend in `slot` slow.
+    #[cfg(test)]
+    pub(crate) fn slow_file_calls(&self, slot: usize, delay: Duration) {
+        self.shared.set_test_file_delay(slot, delay);
     }
 
     fn conns(&self) -> MutexGuard<'_, Conns> {

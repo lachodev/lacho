@@ -58,6 +58,10 @@ pub(crate) enum WaitKind {
 /// the guest parks on it.
 const FAST_JOB_WAIT: Duration = Duration::from_micros(250);
 
+/// A read up to this size is done by the thread that asked for it. Larger
+/// reads go to a worker, so a long copy never holds the guest executor.
+const INLINE_READ_MAX: usize = 256 * 1024;
+
 /// How long an idle image waits for the guest's threads to park. A thread
 /// still busy then keeps the app awake; the ones already unwound rewind.
 const THREAD_PARK_LIMIT: Duration = Duration::from_secs(2);
@@ -112,6 +116,17 @@ pub(crate) struct SockHub {
     exchanges: AtomicU64,
     /// push, accept, respond. Splits queue wait from handler time.
     marks: Mutex<(Option<std::time::Instant>, Option<std::time::Instant>, Option<std::time::Instant>)>,
+    /// Closed connections whose database session is not ended yet.
+    hangups: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// One closed connection on its way to the database.
+struct Hangup(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Hangup {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl SockHub {
@@ -145,6 +160,7 @@ impl SockHub {
             sqlite_ops: AtomicU64::new(0),
             exchanges: AtomicU64::new(0),
             marks: Mutex::new((None, None, None)),
+            hangups: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -396,7 +412,8 @@ impl SockHub {
         self.start_job(self.delay(), self.sqlite_work(sql.to_vec(), params.to_vec()))
     }
 
-    /// Starts a file operation on the shared worker pool.
+    /// Starts a file operation: on the shared worker pool, or right here for
+    /// one that is over sooner than a worker could be woken.
     /// `op` is 1 read, 2 write, 3 pread, 4 pwrite, 5 stat, 6 list, 7 rename, 8 remove, 9 rmdir.
     /// The import returns immediately. The guest parks on `RegisterIo`.
     pub(crate) fn file_start(
@@ -418,9 +435,12 @@ impl SockHub {
         let read_len = read_len.min(8 * 1024 * 1024);
         self.file_ops.fetch_add(1, Ordering::Relaxed);
         let delay = self.delay();
-        if op == 5 && delay.is_zero() {
-            // A stat of a local file takes microseconds, less than handing
-            // it to a worker and waiting for the answer: answer it here.
+        let small_read = matches!(op, 1 | 3) && read_len <= INLINE_READ_MAX;
+        if (op == 5 || small_read) && delay.is_zero() {
+            // A stat or a small read of a local file takes microseconds, less
+            // than handing it to a worker and waiting for the answer (two
+            // thread wake-ups, which a busy host stretches to milliseconds):
+            // answer it here.
             let id = self.new_job()?;
             self.finish_job(id, file_work(op, &dest, None, offset, &input, read_len));
             return Ok(id);
@@ -564,6 +584,7 @@ impl SockHub {
             || g.dial
                 .values()
                 .any(|d| matches!(d, Outbound::Running(_)))
+            || self.hangups.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn set_memory(&self, bytes: u64) {
@@ -765,7 +786,14 @@ impl SockHub {
     pub(crate) fn hang_up(self: &Arc<Self>, id: u32) {
         self.inner.lock().expect("socket hub poisoned").dial.remove(&id);
         if let Some(ops) = self.ops.clone() {
-            self.workers.spawn(Box::new(move || ops.addons.hang_up(id)));
+            // The app is busy until the session is ended: an image taken
+            // before that would hold a session nobody owns.
+            self.hangups.fetch_add(1, Ordering::AcqRel);
+            let pending = Hangup(Arc::clone(&self.hangups));
+            self.workers.spawn(Box::new(move || {
+                ops.addons.hang_up(id);
+                drop(pending);
+            }));
         }
     }
 

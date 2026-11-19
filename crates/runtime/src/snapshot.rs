@@ -895,6 +895,42 @@ pub fn invalidate_guest(durable_dir: &Path) -> Result<()> {
     }
 }
 
+/// Marks a set of images an app has already woken from.
+const SPENT: &str = "spent";
+
+/// The app is waking from its images. Its engines live in the memory image,
+/// and from here on their files move ahead of it: restoring these images a
+/// second time would take the databases back in time. Only a new set, written
+/// at the next sleep ([`mark_fresh`]), may be restored.
+pub fn mark_spent(durable_dir: &Path) -> Result<()> {
+    let path = durable_dir.join("image").join(SPENT);
+    let file = fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+    // Any way the host process ends is covered once the file exists. A power
+    // cut is covered once it is on disk, which must not hold the wake up.
+    crate::workers::Workers::shared().spawn(Box::new(move || {
+        let _ = file.sync_all();
+        if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
+            let _ = dir.sync_all();
+        }
+    }));
+    Ok(())
+}
+
+/// The images under `durable_dir` were restored once already.
+pub fn is_spent(durable_dir: &Path) -> bool {
+    durable_dir.join("image").join(SPENT).exists()
+}
+
+/// A complete new set of images is in `image_dir`.
+pub fn mark_fresh(image_dir: &Path) -> Result<()> {
+    let path = image_dir.join(SPENT);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
 /// Remove every image (guest and addons).
 pub fn invalidate(durable_dir: &Path) -> Result<()> {
     let dir = durable_dir.join("image");

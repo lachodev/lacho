@@ -364,6 +364,42 @@ fn a_slow_query_shares_the_engine_with_other_connections() {
     assert!(worst < Duration::from_millis(500), "a fast query waited {worst:?} behind a slow one");
 }
 
+/// A backend that sits in a slow file call (deleting a query's temp file,
+/// a sync to disk) does not hold the turn: the other connections answer
+/// meanwhile. The calls are made slow here; a 600 MB temp file takes that
+/// long to delete by itself.
+#[test]
+fn a_slow_file_call_of_one_backend_does_not_hold_up_the_others() {
+    let Some(app) = App::cold("slowfile") else { return };
+    let (a, b) = (app.conn(1), app.conn(2));
+    b.rows("SELECT 1");
+    // The series does not fit in memory: it goes to a temp file, which is
+    // deleted when the query ends.
+    a.rows("SET work_mem = '64kB'");
+    // A backend's pid is its slot plus one.
+    let slot: usize = a.rows("SELECT pg_backend_pid()")[0].parse::<usize>().unwrap() - 1;
+    let stall = Duration::from_millis(1500);
+    app.bundle.pg.as_ref().expect("postgres pool").slow_file_calls(slot, stall);
+    let began = Instant::now();
+    let slow = a.spawn("SELECT count(*) FROM generate_series(1, 300000)");
+    let mut answered = 0;
+    let mut worst = Duration::ZERO;
+    let answer = loop {
+        if let Ok(answer) = slow.try_recv() {
+            break answer;
+        }
+        let asked = Instant::now();
+        assert_eq!(b.rows("SELECT 1"), s(&["1"]));
+        worst = worst.max(asked.elapsed());
+        answered += 1;
+    };
+    app.bundle.pg.as_ref().expect("postgres pool").slow_file_calls(slot, Duration::ZERO);
+    assert_eq!((answer.error, answer.rows), (None, s(&["300000"])));
+    assert!(began.elapsed() >= stall, "the query made no slow file call: {:?}", began.elapsed());
+    assert!(answered >= 5, "{answered} answers while a backend was in a file call");
+    assert!(worst < Duration::from_millis(500), "a fast query waited {worst:?} for another backend's file call");
+}
+
 #[test]
 fn a_closed_connection_gives_its_backend_to_the_next_one() {
     let Some(app) = App::cold("close") else { return };

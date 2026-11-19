@@ -578,7 +578,66 @@ impl Transaction<'_> {
     }
 }
 
+/// lacho: a file call that can take long and touches no guest memory while it
+/// runs (a sync to disk, deleting a file). It is resolved against the context
+/// first and run without it, so an embedder that shares one context between
+/// threads, or lets one thread run at a time, holds neither meanwhile.
+pub struct SlowFileCall(SlowFile);
+
+enum SlowFile {
+    Sync(crate::filesystem::Descriptor),
+    SyncData(crate::filesystem::Descriptor),
+    Unlink(crate::filesystem::Dir, String),
+}
+
+/// lacho: `EFAULT`, for an embedder that reads a call's path itself.
+pub const ERRNO_FAULT: i32 = types::Errno::Fault as i32;
+
+fn slow_errno(err: types::Error) -> i32 {
+    err.downcast().unwrap_or(types::Errno::Io) as i32
+}
+
+impl SlowFileCall {
+    /// Make the call on this thread. Returns the WASI errno (0: done).
+    pub fn run(self) -> i32 {
+        let done = crate::runtime::in_tokio(async move {
+            match self.0 {
+                SlowFile::Sync(d) => d.sync().await,
+                SlowFile::SyncData(d) => d.sync_data().await,
+                SlowFile::Unlink(dir, path) => dir.unlink_file_at(path).await,
+            }
+        });
+        match done {
+            Ok(()) => types::Errno::Success as i32,
+            Err(code) => types::Errno::from(code) as i32,
+        }
+    }
+}
+
 impl WasiP1Ctx {
+    /// lacho: `fd_sync` (`data_only`: `fd_datasync`) of `fd`, ready to run.
+    /// `Err` is the errno when `fd` cannot be synced.
+    pub fn slow_sync(&mut self, fd: u32, data_only: bool) -> Result<SlowFileCall, i32> {
+        let fd = self.get_file_fd(types::Fd::from(fd)).map_err(slow_errno)?;
+        let descriptor = match self.filesystem().table.get(&fd) {
+            Ok(d) => d.clone(),
+            Err(_) => return Err(types::Errno::Badf as i32),
+        };
+        Ok(SlowFileCall(if data_only { SlowFile::SyncData(descriptor) } else { SlowFile::Sync(descriptor) }))
+    }
+
+    /// lacho: `path_unlink_file` of `path` under `dirfd`, ready to run.
+    pub fn slow_unlink(&mut self, dirfd: u32, path: Vec<u8>) -> Result<SlowFileCall, i32> {
+        let path = String::from_utf8(path).map_err(|_| types::Errno::Ilseq as i32)?;
+        let fd = self.get_dir_fd(types::Fd::from(dirfd)).map_err(slow_errno)?;
+        let dir = match self.filesystem().table.get(&fd) {
+            Ok(crate::filesystem::Descriptor::Dir(dir)) => dir.clone(),
+            Ok(_) => return Err(types::Errno::Notdir as i32),
+            Err(_) => return Err(types::Errno::Badf as i32),
+        };
+        Ok(SlowFileCall(SlowFile::Unlink(dir, path)))
+    }
+
     /// Lazily initializes [`WasiP1Adapter`] returned by [`WasiPreview1View::adapter_mut`]
     /// and returns [`Transaction`] on success
     fn transact(&mut self) -> Result<Transaction<'_>, types::Error> {

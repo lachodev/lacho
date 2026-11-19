@@ -1609,6 +1609,120 @@ async fn a_merged_go_app_sleeps_wakes_and_reloads_with_all_addons() {
     .unwrap();
 }
 
+/// An app that woke from its memory image and was then dropped without a new
+/// one (evicted, or the host went away) must not wake from the old image: the
+/// databases live in that image, and it would take them back in time. It
+/// boots from the engines' files, with everything written since.
+#[tokio::test]
+async fn an_app_dropped_without_an_image_keeps_what_it_wrote_since_the_last_one() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/gin-app");
+    let stage = tmp("gin-evict-stage");
+    let env = HashMap::new();
+    let cache = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-gin");
+    let out = SourceBuilder::new(cache.clone())
+        .language(Arc::new(GoLanguage::new(cache, Some(GoConfig::default()))))
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "gin-evict",
+            deploy_id: "d",
+            project_root: &fixture,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap();
+    let toolchain = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+    let mut addons = HashMap::new();
+    for kind in ["sqlite", "valkey", "postgres"] {
+        addons.insert(kind.to_string(), toolchain.join(format!("lacho-{kind}.wasm")));
+    }
+    let root = tmp("gin-evict-run");
+    let opts = out.options.clone();
+    std::thread::spawn(move || {
+        let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: root.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: addons,
+            module_cache: Some(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+        })
+        .unwrap();
+        rt.bind_app("gin-evict", "org").unwrap();
+        rt.set_policy(
+            "gin-evict",
+            &lacho_runtime::AppLimits {
+                addons: Some(
+                    ["sqlite", "valkey", "postgres"]
+                        .into_iter()
+                        .map(lacho_runtime::AddonSpec::new)
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.deploy("gin-evict", "d1", &stage, &opts).unwrap();
+        let serve = |method: &str, path: &str, body: &str| {
+            let reply = rt
+                .serve(
+                    "gin-evict",
+                    lacho_runtime::Request {
+                        method: method.into(),
+                        path: path.into(),
+                        query: String::new(),
+                        headers: vec![("host".into(), "gin-evict.test".into())],
+                        body: body.as_bytes().to_vec(),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+            assert_eq!(reply.status, 200, "{method} {path}: {}", String::from_utf8_lossy(&reply.body));
+            (String::from_utf8_lossy(&reply.body).into_owned(), reply.meta.cold)
+        };
+        let state = || {
+            (
+                serve("GET", "/api/notes", "").0,
+                serve("GET", "/api/pg/notes", "").0,
+                serve("GET", "/api/kv/color", "").0,
+            )
+        };
+
+        serve("POST", "/api/notes", "sql-one");
+        serve("POST", "/api/pg/notes", "pg-one");
+        serve("POST", "/api/kv/color", "blue");
+        // An image with one note in each database, and a wake from it.
+        rt.sleep("gin-evict");
+        assert_eq!(state(), (r#"["sql-one"]"#.into(), r#"["pg-one"]"#.into(), "blue".into()), "wake from the image");
+
+        // Written after that image.
+        serve("POST", "/api/notes", "sql-two");
+        serve("POST", "/api/pg/notes", "pg-two");
+        serve("POST", "/api/kv/color", "red");
+        let after = (r#"["sql-one","sql-two"]"#.to_string(), r#"["pg-one","pg-two"]"#.to_string(), "red".to_string());
+
+        // Dropped with no new image, twice over.
+        for round in ["first", "second"] {
+            rt.evict("gin-evict");
+            let (_, cold) = serve("GET", "/api/notes", "");
+            assert!(cold, "{round} evict must drop the warm slot");
+            assert_eq!(state(), after, "{round} wake after an evict went back to the old image");
+        }
+
+        // A sleep writes a new image, and that one is restored.
+        serve("POST", "/api/pg/notes", "pg-three");
+        rt.sleep("gin-evict");
+        assert_eq!(serve("GET", "/api/pg/notes", "").0, r#"["pg-one","pg-two","pg-three"]"#);
+        rt.shutdown();
+    })
+    .join()
+    .unwrap();
+}
+
 /// SQLite answers several queries at once for a Go program too. While a slow
 /// read runs, quick reads and a write finish; a transaction's own statements
 /// stay together; and it is the same after the app slept and woke, and after

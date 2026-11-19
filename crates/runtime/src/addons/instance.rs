@@ -1170,5 +1170,87 @@ pub(super) fn link_engine_host(linker: &mut Linker<AddonStoreState>) -> Result<(
         )
         .wt()
         .context("link engine_wake")?;
-    Ok(())
+    link_slow_file_calls(linker)
+}
+
+/// File calls that can take long and touch no guest memory while they run:
+/// a sync to disk, and deleting a file (the time grows with the file: 600 MB
+/// of a query's temp file took 135 ms). A Postgres backend makes them off its
+/// turn, so the other connections run meanwhile, as they do beside a process
+/// that sits in a system call.
+///
+/// Call after the WASI functions are in `linker`: these replace three.
+fn link_slow_file_calls(linker: &mut Linker<AddonStoreState>) -> Result<()> {
+    type Caller<'a> = wasmtime::Caller<'a, AddonStoreState>;
+    linker.allow_shadowing(true);
+    let linked = (|| -> Result<()> {
+        linker
+            .func_wrap("wasi_snapshot_preview1", "fd_sync", |mut caller: Caller<'_>, fd: i32| -> i32 {
+                slow_file_call(&mut caller, |ctx| ctx.slow_sync(fd as u32, false))
+            })
+            .wt()?;
+        linker
+            .func_wrap("wasi_snapshot_preview1", "fd_datasync", |mut caller: Caller<'_>, fd: i32| -> i32 {
+                slow_file_call(&mut caller, |ctx| ctx.slow_sync(fd as u32, true))
+            })
+            .wt()?;
+        linker
+            .func_wrap(
+                "wasi_snapshot_preview1",
+                "path_unlink_file",
+                |mut caller: Caller<'_>, dirfd: i32, path: i32, len: i32| -> i32 {
+                    let Some(path) = guest_bytes(&mut caller, path as u32 as usize, len as u32 as usize) else {
+                        return p1::ERRNO_FAULT;
+                    };
+                    slow_file_call(&mut caller, |ctx| ctx.slow_unlink(dirfd as u32, path))
+                },
+            )
+            .wt()?;
+        Ok(())
+    })();
+    linker.allow_shadowing(false);
+    linked.context("link slow file calls")
+}
+
+/// `len` bytes of the engine's memory at `at`, copied out.
+fn guest_bytes(caller: &mut wasmtime::Caller<'_, AddonStoreState>, at: usize, len: usize) -> Option<Vec<u8>> {
+    let end = at.checked_add(len)?;
+    match caller.get_export("memory")? {
+        wasmtime::Extern::Memory(m) => Some(m.data(&*caller).get(at..end)?.to_vec()),
+        wasmtime::Extern::SharedMemory(m) => {
+            let cells = m.data().get(at..end)?;
+            // SAFETY: a copy out of memory the engine handed to this call.
+            Some(cells.iter().map(|cell| unsafe { *cell.get() }).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a slow file call against the engine's files, then make it: off
+/// the turn for a Postgres backend, on the spot for any other engine.
+fn slow_file_call(
+    caller: &mut wasmtime::Caller<'_, AddonStoreState>,
+    prepare: impl FnOnce(&mut p1::WasiP1Ctx) -> Result<p1::SlowFileCall, i32>,
+) -> i32 {
+    let call = match prepare(caller.data_mut().wasi.get()) {
+        Ok(call) => call,
+        Err(errno) => return errno,
+    };
+    // The call has its own handle on the file: the other threads may use
+    // the engine's files while it runs.
+    caller.data_mut().wasi.release();
+    let Some(pg) = caller.data().pg.clone() else {
+        return call.run();
+    };
+    #[cfg(test)]
+    let delay = pg.shared.test_file_delay(pg.slot);
+    caller.data_mut().stop_clock();
+    let errno = pg.shared.turns.away(|| {
+        #[cfg(test)]
+        std::thread::sleep(delay);
+        call.run()
+    });
+    pg.shared.make_current(pg.slot);
+    caller.data_mut().start_clock();
+    errno
 }

@@ -410,7 +410,9 @@ impl Runtime {
     }
 
     /// Drop the warm slot without writing images. A guest image already on
-    /// disk is still restored on the next wake if it matches the deploy.
+    /// disk is still restored on the next wake if it matches the deploy,
+    /// unless the app's engines live in that image and it has woken from it
+    /// before: then the next wake boots from the engines' files.
     pub fn evict(&self, app_id: &str) {
         let gate = self.gate(app_id);
         let _gate = gate.lock().expect("gate poisoned");
@@ -571,7 +573,7 @@ impl Runtime {
                                     tracing::info!("{app_id}: sleep snapshot write: {e:#}");
                                 }
                             }
-                            Ok(None) => {}
+                            Ok(None) => tracing::info!("{app_id}: sleep without image; the app was not at rest"),
                             Err(e) => tracing::info!("{app_id}: sleep snapshot: {e:#}"),
                         }
                     } else {
@@ -923,6 +925,7 @@ fn commit_images(
     files: Vec<(PathBuf, Vec<u8>)>,
     cancel: &AtomicBool,
 ) -> Result<bool> {
+    let mut dirs = std::collections::BTreeSet::new();
     for (path, bytes) in files {
         if !snapshot::write_image(&path, &bytes, cancel)? {
             return Ok(false);
@@ -936,6 +939,11 @@ fn commit_images(
         } else {
             tracing::info!("{app_id}: saved addon memory kind={kind}");
         }
+        dirs.insert(path.parent().map(|d| d.to_path_buf()).unwrap_or_default());
+    }
+    // The whole set is written: it is the app's state again.
+    for dir in dirs {
+        snapshot::mark_fresh(&dir)?;
     }
     Ok(true)
 }

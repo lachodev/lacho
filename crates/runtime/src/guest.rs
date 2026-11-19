@@ -1268,7 +1268,8 @@ impl Warm {
         let (addons, app_memory, restore_images) = match &shared {
             Some(module) => {
                 let restore = restore_images
-                    && shared_images_ready(durable_dir, guest.as_deref(), &sibling_specs);
+                    && shared_images_ready(durable_dir, guest.as_deref(), &sibling_specs)
+                    && snapshot::mark_spent(durable_dir).is_ok();
                 if !restore {
                     // A partial set of images is not one app state.
                     let _ = snapshot::invalidate(durable_dir);
@@ -1674,6 +1675,9 @@ fn shared_images_ready(durable: &Path, guest: Option<&LoadedGuest>, specs: &[cra
     meta.deploy_id == guest.deploy_id
         && meta.runtime_id == guest.runtime_id
         && specs.iter().all(|s| snapshot::image_path(durable, &s.kind).is_file())
+        // The app ran on since these were written and was dropped without a
+        // new set: its state is in the engines' files now.
+        && !snapshot::is_spent(durable)
 }
 
 /// The app's shared memory, as large as the guest's and every engine's import.
