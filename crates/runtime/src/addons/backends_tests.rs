@@ -449,6 +449,59 @@ fn a_terminated_backend_leaves_and_its_connection_gets_a_new_one() {
     assert_eq!(a.rows("SELECT count(*) FROM t"), s(&["1"]));
 }
 
+/// A backend that exited is replaced in its slot at once: right after the
+/// exit nothing else ran, so the slot's static memory is still the dead
+/// backend's and has to be replaced, not swapped.
+#[test]
+fn an_exited_backend_is_replaced_in_its_slot_at_once() {
+    let Some(app) = App::cold("replace") else { return };
+    let a = app.conn(1);
+    for round in 0..3 {
+        let pid = a.rows("SELECT pg_backend_pid()").remove(0);
+        // Killed from the host's own connection; nothing runs on another
+        // backend before the next statement.
+        assert_eq!(rows_on_leader(&app, &format!("SELECT pg_terminate_backend({pid})")), s(&["t"]));
+        assert_eq!(a.fails("SELECT 1"), "57P01", "round {round}");
+        assert_eq!(a.rows("SELECT 1"), s(&["1"]), "round {round}: a new backend in the same slot");
+    }
+    // And a new connection in a slot whose backend just exited.
+    let pid = a.rows("SELECT pg_backend_pid()").remove(0);
+    rows_on_leader(&app, &format!("SELECT pg_terminate_backend({pid})"));
+    let _ = a.sql("SELECT 1");
+    a.hang_up();
+    assert_eq!(app.conn(2).rows("SELECT 1"), s(&["1"]));
+}
+
+/// A backend that exits in the middle of a call leaves none of its open
+/// files behind: the app's image holds the file table, and a wake reopens
+/// every file in it.
+#[test]
+fn an_app_sleeps_and_wakes_after_a_backend_exited() {
+    let Some(app) = App::cold("exit-sleep") else { return };
+    let a = app.conn(1);
+    a.rows("CREATE TABLE t (id int)");
+    a.rows("INSERT INTO t VALUES (1)");
+    let pid = a.rows("SELECT pg_backend_pid()").remove(0);
+    rows_on_leader(&app, &format!("SELECT pg_terminate_backend({pid})"));
+    assert_eq!(a.fails("SELECT 1"), "57P01");
+
+    app.bundle.flush_files().expect("flush");
+    let images = app
+        .bundle
+        .dump_all(&app.dir, "deploy", crate::snapshot::never_cancel())
+        .expect("dump")
+        .expect("no backend is inside a call");
+    for (path, bytes) in &images {
+        crate::snapshot::write_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
+    }
+    let memory = app.memory_image();
+    let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());
+    std::mem::forget(app);
+
+    let app = App::wake(engine, module, dir, Some(&memory));
+    assert_eq!(app.conn(1).rows("SELECT count(*) FROM t"), s(&["1"]));
+}
+
 #[test]
 fn connections_past_the_last_backend_are_refused() {
     let Some(app) = App::cold("full") else { return };

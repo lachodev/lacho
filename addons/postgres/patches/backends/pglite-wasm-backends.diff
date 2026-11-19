@@ -1,10 +1,9 @@
 --- a/pglite-wasm/interactive_one.c
 +++ b/pglite-wasm/interactive_one.c
-@@ -16,11 +16,19 @@
- volatile int cma_wsize = 0;
+@@ -17,10 +17,18 @@
  volatile int cma_rsize = 0;  // also defined in postgres.c for pqcomm
  volatile bool sockfiles = false; // also defined in postgres.c for pqcomm
-+
+ 
 +#if defined(__wasi__)
 +/* Lacho: the transfer zone is allocated on first use (pqcomm.c). */
 +extern char *pgl_cma;
@@ -12,7 +11,7 @@
 +extern void pgl_cma_init(void);
 +extern void pgl_dispatch_signals(void);
 +#endif
- 
++
  __attribute__((export_name("get_buffer_size")))
  int
  get_buffer_size(int fd) {
@@ -30,7 +29,19 @@
      return (int)(&pgl_cma[0]) + ( get_buffer_size(fd) *fd);
  #else
      return 1 + ( get_buffer_size(fd) *fd);
-@@ -383,6 +391,12 @@
+@@ -371,6 +379,11 @@
+ }
+ 
+ extern void pg_startcma();
++
++/* Lacho: the wire input of the call in progress. A backend that exits in the
++   middle of a call never reaches the close below: its exit hook closes it,
++   or its descriptor stays in the app's file table. */
++static FILE *pgl_wire_in = NULL;
+ 
+ __attribute__((export_name("interactive_one"))) void
+ interactive_one() {
+@@ -383,6 +396,12 @@
      FILE *fp = NULL;
      int packetlen;
  
@@ -43,7 +54,7 @@
      bool had_notification = notifyInterruptPending;
      bool notified = false;
      // send_ready_for_query = false;
-@@ -451,7 +465,6 @@
+@@ -451,7 +470,6 @@
      //  temp fix for -O0 but less efficient than literal
      #define IO ((char *)(1+(int)cma_port))
  #elif defined(__wasi__)
@@ -51,15 +62,16 @@
      #define IO (&pgl_cma[0])
  #else
      #define IO ((char *)(1))
-@@ -481,7 +494,6 @@
+@@ -481,7 +499,7 @@
          }
      } else {
          fp = fopen(PGS_IN, "r");
 -puts("# 475:" PGS_IN "\r\n");
++        pgl_wire_in = fp;
          // read file in socket buffer for SocketBackend to consumme.
          if (fp) {
              fseek(fp, 0L, SEEK_END);
-@@ -540,7 +552,7 @@
+@@ -540,7 +558,7 @@
                  firstchar = peek;
                  goto incoming;
              } // wire msg
@@ -68,7 +80,7 @@
          } // fp data read
  
          // is it REPL in cma ?
-@@ -697,7 +709,7 @@
+@@ -697,7 +715,7 @@
  
                  if (sockfiles) {
  #if PGDEBUG
@@ -77,7 +89,7 @@
  #endif
                      rename(PGS_OLOCK, PGS_OUT);
                  }
-@@ -725,7 +737,7 @@
+@@ -725,7 +743,7 @@
          if (SOCKET_DATA>0) {
                  puts("# 686: socket has data");
              if (sockfiles)
@@ -86,7 +98,15 @@
          } else {
  // TODO: dedup 723
              if (sockfiles) {
-@@ -764,7 +776,6 @@
+@@ -742,6 +760,7 @@
+     /* always FD CLEANUP */
+     if (fp) {
+         fclose(fp);
++        pgl_wire_in = NULL;
+         unlink(PGS_IN);
+     }
+ 
+@@ -764,7 +783,6 @@
   * Same contract as the host import: 0 ok, 2 = out too small (*n_out = need,
   * caller retries with the same request and a bigger buffer; the reply is
   * kept, the query does not run twice), -1 = bad args. */
@@ -94,7 +114,7 @@
  static char *lacho_pending = NULL;
  static int lacho_pending_len = 0;
  static int lacho_pending_id = -1;
-@@ -796,6 +807,7 @@
+@@ -796,6 +814,7 @@
          lacho_pending = NULL;
      }
      /* request + 2-byte gap must fit the CMA zone */
@@ -216,7 +236,7 @@
                   (!am_walsender) ? INIT_PG_LOAD_SESSION_LIBS : 0,
 --- a/pglite-wasm/pgl_attach.c
 +++ b/pglite-wasm/pgl_attach.c
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,357 @@
 +/*
 + * Lacho: more than one backend on one shared memory.
 + *
@@ -381,6 +401,11 @@
 +		SOCKET_FILE = NULL;
 +		SOCKET_DATA = 0;
 +		rename(PGS_OLOCK, PGS_OUT);
++	}
++	if (pgl_wire_in)
++	{
++		fclose(pgl_wire_in);
++		pgl_wire_in = NULL;
 +	}
 +	unlink(PGS_IN);
 +}

@@ -132,20 +132,28 @@ impl PgShared {
         swap.current = slot;
     }
 
+    /// Give `slot` a fresh static range, copied from `from`: in place when
+    /// the slot is the current one (a backend that exited leaves its range
+    /// there, and `make_current` would keep it), else in its parking area.
+    fn renew(&self, slot: usize, from: usize) {
+        let swap = self.swap.lock().unwrap_or_else(|e| e.into_inner());
+        let len = swap.end - swap.start;
+        let to = if swap.current == slot { swap.start } else { swap.parks[slot] };
+        assert!(to != 0 && self.in_memory(from, len) && self.in_memory(to, len));
+        // SAFETY: both ranges are inside the memory and apart. Under the
+        // swap lock nobody puts another range in place; the slot has no
+        // backend running, so nothing executes on the range being replaced.
+        unsafe {
+            let base = self.base();
+            std::ptr::copy_nonoverlapping(base.add(from), base.add(to), len);
+        }
+    }
+
     /// Pages of the app's memory for the host. Nothing else is handed them.
     fn grow(&self, bytes: usize) -> Result<usize> {
         let pages = bytes.div_ceil(PAGE) as u64;
         let old = self.memory.grow(pages).map_err(|e| anyhow::anyhow!("grow the app's memory: {e}"))?;
         Ok(old as usize * PAGE)
-    }
-
-    fn copy(&self, from: usize, to: usize, len: usize) {
-        assert!(self.in_memory(from, len) && self.in_memory(to, len));
-        // SAFETY: both ranges are inside the memory; the caller owns `to`.
-        unsafe {
-            let base = self.base();
-            std::ptr::copy(base.add(from), base.add(to), len);
-        }
     }
 
     fn write(&self, at: usize, bytes: &[u8]) {
@@ -800,10 +808,10 @@ impl PgPool {
                 0 => self.shared.grow(len)?,
                 park => park,
             };
+            self.shared.swap.lock().unwrap_or_else(|e| e.into_inner()).parks[slot] = park;
             // The backend starts from the process image, whatever an earlier
             // backend of this slot left.
-            self.shared.copy(self.pristine_at, park, len);
-            self.shared.swap.lock().unwrap_or_else(|e| e.into_inner()).parks[slot] = park;
+            self.shared.renew(slot, self.pristine_at);
         }
         let started = Instant::now();
         inst.pg_attach(self.params_at, slot).with_context(|| format!("attach postgres backend {slot}"))?;

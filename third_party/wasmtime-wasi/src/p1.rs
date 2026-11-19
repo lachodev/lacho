@@ -3047,7 +3047,8 @@ impl WasiP1Ctx {
                     read,
                     write,
                 } => {
-                    let std_file = std::fs::File::open(host_path)?;
+                    let std_file = std::fs::File::open(host_path)
+                        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", host_path.display())))?;
                     let dir = crate::filesystem::Dir::new(
                         std_file,
                         crate::filesystem::FsPerms::ReadWrite,
@@ -3083,7 +3084,9 @@ impl WasiP1Ctx {
                     if !*read && !*write {
                         opts.read(true);
                     }
-                    let std_file = opts.open(host_path)?;
+                    let std_file = opts
+                        .open(host_path)
+                        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", host_path.display())))?;
                     let fs_file = crate::filesystem::File::new(
                         std_file,
                         crate::filesystem::FsPerms::ReadWrite,

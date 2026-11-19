@@ -157,6 +157,8 @@ Run on the final code unless noted.
 | `pg_terminate_backend`: `57P01` to its client, its transaction and locks gone, the connection carries on with a new backend | `a_terminated_backend_leaves_and_its_connection_gets_a_new_one` |
 | `53300` past the last backend, served again once one closes | `connections_past_the_last_backend_are_refused` |
 | `NOTIFY` reaches a listening connection | `notify_reaches_a_listening_connection` |
+| a backend that exited is replaced in its slot at once (before: the new one attached on the dead one's static memory and trapped) | `an_exited_backend_is_replaced_in_its_slot_at_once` (fails on the code before) |
+| a backend that exits mid-call leaves no open file: the app sleeps and wakes after it (before: wake failed, `.s.PGSQL.5432-N.in` missing) | `an_app_sleeps_and_wakes_after_a_backend_exited` (fails on the engine before) |
 | `postgresql.conf` reaches the leader and attached backends on first boot and after a restart; `ALTER SYSTEM SET max_connections` waits for a restart and new backends still attach | `the_config_file_reaches_every_backend` (fails on the engine before) |
 | a connection creates its tables in `public`; `DISCARD ALL` returns to the default `search_path` | `a_connection_creates_its_tables_in_public` (fails on the engine before: `pg_catalog`) |
 | a named extended-protocol portal, half read, goes on after sleep and wake | `a_named_portal_survives_sleep_and_wake` |
@@ -208,6 +210,10 @@ pid 0, invisible in `pg_stat_activity`); timeouts were switched off.
   `SET TIME ZONE 'Europe/Istanbul'` fails. The host sets GMT.
 - **`pg_reload_conf()`** is not wired: a setting changed in the file applies
   at the next restart, not at a reload.
+- **Memory of an exited backend.** The next backend of the slot starts a new
+  heap; the old one's pages (about 1.15 MiB, measured over 20 exits) stay in
+  the app's memory and its image until a cold restart. A closed connection
+  costs nothing: its backend is reset and reused.
 - **Valkey and SQLite** are unchanged.
 - The spike driver's checks run on one thread; the host's turn hand-off is
   covered by the tests above, not by the driver.
