@@ -3153,6 +3153,7 @@ dependencies = [
  "lacho-addon-env",
  "lacho-addon-protocol",
  "lacho-guest-io",
+ "libc",
  "md-5 0.10.6",
  "memmap2",
  "openssl",
