@@ -732,13 +732,29 @@ fn zero_pages(dst: &mut [u8]) {
 }
 
 /// Zero `dst`, a range of the app's shared memory (anonymous pages of this
-/// process, page aligned), without backing it: fresh zero pages are mapped
-/// over it. Reading a page to see whether it is zero would back it.
+/// process, page aligned), without backing it. Reading a page to see whether
+/// it is zero would back it.
+///
+/// On Linux the pages are dropped where they are: an anonymous page reads as
+/// zero again, and the memory stays the one mapping it was. Fresh zero pages
+/// mapped over the range, as on other systems, stay a mapping of their own
+/// there: a wake with 512 gaps made 1,024 mappings of 1, and a process may
+/// have 65,530.
 fn unback(dst: &mut [u8]) {
     if dst.is_empty() {
         return;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `dst` is mapped, page aligned (wasm pages on a page-aligned
+        // base) and nothing runs on it.
+        let rc = unsafe { libc::madvise(dst.as_mut_ptr() as *mut libc::c_void, dst.len(), libc::MADV_DONTNEED) };
+        if rc == 0 {
+            return;
+        }
+        tracing::warn!("restore: drop pages: {}", std::io::Error::last_os_error());
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         // SAFETY: `dst` is mapped, read-write, page aligned (wasm pages on
         // a page-aligned base) and nothing runs on it during a restore.
@@ -760,12 +776,29 @@ fn unback(dst: &mut [u8]) {
     zero_pages(dst);
 }
 
+/// Keep huge pages off `dst`, the app's shared memory. Where the host turns
+/// them on for every mapping, reading one 64 KiB page of an image backs up
+/// to 2 MiB around it: a wake of 4 pages backed 41.
+fn no_huge_pages(dst: &mut [u8]) {
+    #[cfg(target_os = "linux")]
+    if !dst.is_empty() {
+        // SAFETY: advice on mapped memory; it changes no byte. A kernel
+        // built without huge pages refuses it, and has none to keep off.
+        unsafe { libc::madvise(dst.as_mut_ptr() as *mut libc::c_void, dst.len(), libc::MADV_NOHUGEPAGE) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dst;
+}
+
 /// Read one memory of an image into `dst` (the memory, at least `byte_len`
 /// long): every byte up to `byte_len` ends as the image has it.
 fn read_memory(f: &mut File, full: bool, byte_len: usize, dst: &mut [u8], name: &str, shared: bool) -> Result<()> {
     let zero = if shared { unback } else { zero_pages };
     if byte_len > dst.len() {
         bail!("snapshot memory `{name}` is {byte_len} bytes but the instance has {}", dst.len());
+    }
+    if shared {
+        no_huge_pages(dst);
     }
     if full {
         return f.read_exact(&mut dst[..byte_len]).with_context(|| format!("read memory `{name}`"));
@@ -1225,6 +1258,23 @@ mod tests {
         vec.iter().filter(|b| **b & 1 != 0).count() * page / IMAGE_PAGE
     }
 
+    /// Mappings of this process that hold a part of `bytes`.
+    #[cfg(target_os = "linux")]
+    fn mappings_of(bytes: &[u8]) -> usize {
+        let (lo, hi) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.len());
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                let range = line.split(' ').next().unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let start = usize::from_str_radix(start, 16).unwrap();
+                let end = usize::from_str_radix(end, 16).unwrap();
+                start < hi && end > lo
+            })
+            .count()
+    }
+
     fn write_image_file(bytes: &[u8]) -> (std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile_dir();
         let path = dir.join("app.snap");
@@ -1301,6 +1351,34 @@ mod tests {
         assert!(bytes_of(&memory2) == bytes_of(&memory));
         assert!(resident <= 8, "{resident} of {pages} pages resident after a wake");
         assert!(resident_full >= pages as usize / 2, "the full format backed only {resident_full} pages");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A woken memory is one mapping of the process, however many gaps its
+    /// image has. A process may have 65,530 mappings; a gap that stayed one
+    /// of its own would make every app awake cost hundreds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_woken_memory_stays_one_mapping() {
+        let pages = 1024;
+        let (mut store, instance, memory) = shared_app(pages);
+        let data = bytes_of(&memory);
+        // Every other page is not zero: 512 runs, 512 gaps.
+        for page in (0..pages as usize).step_by(2) {
+            data[page * IMAGE_PAGE] = 1;
+        }
+        let image = image_of(&mut store, &instance);
+        let (dir, path) = write_image_file(&image);
+
+        // A memory with bytes of its own in the gaps: every gap is replaced.
+        let (mut store2, instance2, memory2) = shared_app(pages);
+        bytes_of(&memory2).fill(5);
+        let before = mappings_of(bytes_of(&memory2));
+        restore(&mut store2, &instance2, &path).unwrap();
+        let after = mappings_of(bytes_of(&memory2));
+        eprintln!("woken with 512 gaps: {before} mappings before, {after} after");
+        assert!(bytes_of(&memory2) == bytes_of(&memory), "restored memory differs");
+        assert!(after <= before, "{after} mappings after a wake with 512 gaps, {before} before");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
