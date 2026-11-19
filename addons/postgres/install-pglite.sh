@@ -25,6 +25,11 @@ mkdir -p "$TC/pglite-own-prefix.new/share/postgresql/extension"
 cp "$EXT/pgcrypto.control" "$EXT/pgcrypto--1.3.sql" "$EXT/vector.control" "$EXT/vector--0.8.0.sql" \
   "$TC/pglite-own-prefix.new/share/postgresql/extension/"
 cp "$OUT/pglite.wasi" "$TC/pglite-own-prefix.new/bin/pglite.wasi"
+# The time zone database: the build does not make it (GETZIC=false).
+ZIC="$(command -v zic || true)"
+[ -n "$ZIC" ] || { echo "[pglite] zic is needed for the time zone database" >&2; exit 1; }
+"$ZIC" -d "$TC/pglite-own-prefix.new/share/postgresql/timezone" \
+  "$TC/src/pglite-build/postgresql-REL_17_5_WASM/src/timezone/data/tzdata.zi"
 rm -rf "$TC/pglite-own-prefix"
 mv "$TC/pglite-own-prefix.new" "$TC/pglite-own-prefix"
 # Every backend keeps its own copy of the module's writable static memory,

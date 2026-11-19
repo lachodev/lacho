@@ -17,6 +17,7 @@ mod guest_exec;
 mod merge;
 pub mod limits;
 mod memory_budget;
+mod native_stack;
 mod ops;
 pub mod orgs;
 mod policy;
@@ -61,6 +62,9 @@ pub(crate) const ADDON_EPOCH_DEADLINE: u64 = 1 << 40;
 
 /// wasm32 maximum for one linear memory. Pooling needs a number; usage limits are the quota.
 const WASM32_MAX_LINEAR_MEMORY: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Native stack a wasm call may use before Wasmtime stops it.
+pub(crate) const WASM_STACK_MAX: usize = 8 * 1024 * 1024;
 
 pub(crate) trait WasmtimeResult<T> {
     fn wt(self) -> anyhow::Result<T>;
@@ -149,7 +153,7 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     // its own thread) import it, so a database call never blocks the guest.
     config.wasm_threads(true);
     config.shared_memory(true);
-    config.max_wasm_stack(8 * 1024 * 1024);
+    config.max_wasm_stack(WASM_STACK_MAX);
     config.async_stack_size(16 * 1024 * 1024);
     config.memory_reservation(WASM32_MAX_LINEAR_MEMORY);
     config.memory_guard_size(64 * 1024);

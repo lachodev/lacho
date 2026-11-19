@@ -1469,6 +1469,10 @@ mod tests {
         linker.allow_shadowing(true);
         linker.func_wrap("lacho_host", "engine_yield", || {}).unwrap();
         linker.func_wrap("lacho_host", "engine_wake", |_: i32, _: i32| -> i32 { 0 }).unwrap();
+        // No account of the heap: the engine grows the memory itself.
+        linker.func_wrap("lacho_host", "engine_heap", |_: i32| -> i32 { -1 }).unwrap();
+        // Its depth on the native stack, as for any engine.
+        linker.func_wrap("lacho_host", "engine_stack", || -> i32 { crate::native_stack::used() }).unwrap();
         linker
             .func_wrap("lacho_host", "engine_wait", |_: i32, _: i32, timeout_us: i64| -> wasmtime::Result<i32> {
                 if timeout_us < 0 {

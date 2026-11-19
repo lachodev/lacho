@@ -514,6 +514,20 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
             Err(wasmtime::Error::msg("engine_wake called on the guest's thread"))
         },
     )?;
+    linker.func_wrap(
+        "lacho_host",
+        "engine_heap",
+        |_: Caller<'_, HostState>, _: i32| -> wasmtime::Result<i32> {
+            Err(wasmtime::Error::msg("engine_heap called on the guest's thread"))
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
+        "engine_stack",
+        |_: Caller<'_, HostState>| -> wasmtime::Result<i32> {
+            Err(wasmtime::Error::msg("engine_stack called on the guest's thread"))
+        },
+    )?;
     // A guest thread other than the main one waits for its host job here.
     linker.func_wrap(
         "lacho_host",

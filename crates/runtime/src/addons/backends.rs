@@ -49,6 +49,13 @@ const RECLAIM_AFTER: Duration = Duration::from_secs(30);
 
 const PAGE: usize = 65536;
 
+/// C stack of each backend, the leader's too: room for Postgres'
+/// `max_stack_depth` (2MB, set in `pglite::LOW_GUC`) and a megabyte to spare,
+/// as Postgres asks of the kernel's limit. The module's own stack (128 KiB, in
+/// the range every backend swaps) only boots the leader. Pages a backend never
+/// reached stay unbacked and out of the app's image.
+pub(crate) const STACK_BYTES: usize = 3 << 20;
+
 /// One sleeping backend.
 #[derive(Default)]
 pub(crate) struct Waiter {
@@ -65,6 +72,9 @@ struct Swap {
     current: usize,
     /// Where each slot's range is kept while another backend runs; 0: none.
     parks: Vec<usize>,
+    /// Top of each slot's own C stack; 0: none yet. A stack is not swapped:
+    /// each backend has its own, at its own address.
+    stacks: Vec<usize>,
 }
 
 /// What the backends of one app share on the host side.
@@ -76,10 +86,42 @@ pub(crate) struct PgShared {
     sleeping: Mutex<HashMap<u32, Vec<Arc<Waiter>>>>,
     /// The app is going away: sleeping backends wake up and fail.
     closing: AtomicBool,
+    /// Heap pages of the attached backends, and of those that exited.
+    heaps: Mutex<Heaps>,
     /// Tests: every sync and file delete of the backend in this slot takes
     /// this much longer.
     #[cfg(test)]
     file_delay: Mutex<(usize, Duration)>,
+}
+
+/// Postgres' SIGINT (wasi-libc's numbering): cancel the running statement.
+const SIGINT: i32 = 2;
+
+/// Heap pages (malloc's `sbrk`) of the attached backends, by slot, and the
+/// pages of backends that exited, free for the next ones. Runs of pages as
+/// (address, length); the leader's heap is its own for good and not here.
+#[derive(Default)]
+struct Heaps {
+    by_slot: Vec<Vec<(usize, usize)>>,
+    free: Vec<(usize, usize)>,
+    /// Where the pages last handed to each slot end (its `sbrk(0)`).
+    end: Vec<usize>,
+}
+
+/// Add `run` to `runs`, joining it to the runs it touches; `runs` stays
+/// sorted by address.
+fn add_run(runs: &mut Vec<(usize, usize)>, run: (usize, usize)) {
+    let i = runs.partition_point(|r| r.0 < run.0);
+    runs.insert(i, run);
+    // With the next one, then with the one before.
+    if i + 1 < runs.len() && runs[i].0 + runs[i].1 == runs[i + 1].0 {
+        runs[i].1 += runs[i + 1].1;
+        runs.remove(i + 1);
+    }
+    if i > 0 && runs[i - 1].0 + runs[i - 1].1 == runs[i].0 {
+        runs[i - 1].1 += runs[i].1;
+        runs.remove(i);
+    }
 }
 
 /// A backend's place among its app's backends.
@@ -90,13 +132,14 @@ pub(crate) struct PgCtx {
 }
 
 impl PgShared {
-    fn new(memory: SharedMemory, start: usize, end: usize, current: usize, parks: Vec<usize>) -> Arc<Self> {
+    fn new(memory: SharedMemory, start: usize, end: usize, current: usize, parks: Vec<usize>, stacks: Vec<usize>) -> Arc<Self> {
         Arc::new(Self {
             turns: Turns::new(),
             memory,
-            swap: Mutex::new(Swap { start, end, current, parks }),
+            swap: Mutex::new(Swap { start, end, current, parks, stacks }),
             sleeping: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
+            heaps: Mutex::new(Heaps { by_slot: vec![Vec::new(); MAX_BACKENDS + 1], free: Vec::new(), end: vec![0; MAX_BACKENDS + 1] }),
             #[cfg(test)]
             file_delay: Mutex::new((0, Duration::ZERO)),
         })
@@ -149,7 +192,83 @@ impl PgShared {
         }
     }
 
+    /// `bytes` (whole pages) of heap for the backend in `slot`: pages of a
+    /// backend that exited when there are, else new ones.
+    pub(crate) fn heap_take(&self, slot: usize, bytes: usize) -> Result<usize> {
+        let len = bytes.div_ceil(PAGE) * PAGE;
+        let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match heaps.free.iter().position(|(_, l)| *l >= len) {
+            Some(i) => {
+                let (at, l) = heaps.free[i];
+                if l == len {
+                    heaps.free.remove(i);
+                } else {
+                    heaps.free[i] = (at + len, l - len);
+                }
+                at
+            }
+            None => self.grow(len)?,
+        };
+        add_run(&mut heaps.by_slot[slot], (at, len));
+        heaps.end[slot] = at + len;
+        Ok(at)
+    }
+
+    /// Where the heap pages last handed to `slot` end; the memory's end
+    /// before any.
+    pub(crate) fn heap_end(&self, slot: usize) -> usize {
+        match self.heaps.lock().unwrap_or_else(|e| e.into_inner()).end[slot] {
+            0 => self.memory.data_size(),
+            end => end,
+        }
+    }
+
+    /// The backend in `slot` is gone: its heap pages are free for the next
+    /// backends, and zero pages again (no RAM, nothing in an image).
+    pub(crate) fn heap_release(&self, slot: usize) {
+        let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        let runs = std::mem::take(&mut heaps.by_slot[slot]);
+        heaps.end[slot] = 0;
+        for (at, len) in runs {
+            assert!(self.in_memory(at, len));
+            // SAFETY: the pages are inside the memory and nobody's: their
+            // backend exited and no other one points into a backend's heap.
+            snapshot::unback(unsafe { std::slice::from_raw_parts_mut(self.base().add(at), len) });
+            add_run(&mut heaps.free, (at, len));
+        }
+    }
+
+    /// The heap runs, for the image labels: slots 1.., then the free ones.
+    fn heap_runs(&self) -> Vec<Vec<(usize, usize)>> {
+        let heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<_> = heaps.by_slot.iter().skip(1).cloned().collect();
+        out.push(heaps.free.clone());
+        out
+    }
+
+    fn set_heap_runs(&self, runs: Vec<Vec<(usize, usize)>>) {
+        let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runs = runs.into_iter();
+        for slot in 1..=MAX_BACKENDS {
+            heaps.by_slot[slot] = runs.next().unwrap_or_default();
+        }
+        heaps.free = runs.next().unwrap_or_default();
+    }
+
     /// Pages of the app's memory for the host. Nothing else is handed them.
+    /// Top of the C stack of `slot`, made the first time: pages of the
+    /// app's memory, so its image keeps them, at an address no other backend
+    /// of the app runs on.
+    /// `true` with it when it was made now.
+    fn stack_of(&self, slot: usize) -> Result<(usize, bool)> {
+        let mut swap = self.swap.lock().unwrap_or_else(|e| e.into_inner());
+        let made = swap.stacks[slot] == 0;
+        if made {
+            swap.stacks[slot] = self.grow(STACK_BYTES)? + STACK_BYTES;
+        }
+        Ok((swap.stacks[slot], made))
+    }
+
     fn grow(&self, bytes: usize) -> Result<usize> {
         let pages = bytes.div_ceil(PAGE) as u64;
         let old = self.memory.grow(pages).map_err(|e| anyhow::anyhow!("grow the app's memory: {e}"))?;
@@ -270,11 +389,24 @@ struct Slot {
     last_used: Instant,
     /// The guest hung up while the backend was inside a call.
     hung_up: bool,
+    /// A cancel is on its way to the backend (its client hung up inside a
+    /// call); `cancelled` once it is there. Such a backend is retired, not
+    /// reset: a cancel landing after the call would hit the next connection.
+    cancelling: bool,
+    cancelled: bool,
 }
 
 impl Slot {
     fn empty() -> Self {
-        Self { conn: None, attached: false, in_transaction: false, last_used: Instant::now(), hung_up: false }
+        Self {
+            conn: None,
+            attached: false,
+            in_transaction: false,
+            last_used: Instant::now(),
+            hung_up: false,
+            cancelling: false,
+            cancelled: false,
+        }
     }
 }
 
@@ -282,9 +414,9 @@ struct Conns {
     /// Slot of each guest connection (slots count from 1; 0 is the leader).
     by_conn: HashMap<u32, usize>,
     slots: Vec<Slot>,
-    /// Connections whose backend was given to another: their next message
-    /// is answered with an error, once.
-    evicted: Vec<u32>,
+    /// Connections whose backend was given to another or terminated: their
+    /// next message is answered with this error, once.
+    evicted: Vec<(u32, Vec<u8>)>,
 }
 
 /// What it takes to start one more backend.
@@ -308,6 +440,10 @@ mod label {
     pub(super) fn park(slot: usize) -> String {
         format!("pg.park.{slot}")
     }
+    /// Top of a slot's C stack (none in images from before backends had one).
+    pub(super) fn stack(slot: usize) -> String {
+        format!("pg.stack.{slot}")
+    }
     pub(super) fn attached(slot: usize) -> String {
         format!("pg.attached.{slot}")
     }
@@ -317,6 +453,14 @@ mod label {
     }
     pub(super) fn in_transaction(slot: usize) -> String {
         format!("pg.intx.{slot}")
+    }
+    /// Heap runs: lists 0.. are slots 1.., the last one the free runs. Each
+    /// run is (first page << 32) | pages.
+    pub(super) fn heap_count(list: usize) -> String {
+        format!("pg.heap.{list}.n")
+    }
+    pub(super) fn heap_run(list: usize, i: usize) -> String {
+        format!("pg.heap.{list}.{i}")
     }
 }
 
@@ -333,6 +477,8 @@ pub(crate) struct PgPool {
     /// Attached backends by slot - 1, started on first use.
     backends: Vec<Mutex<Option<AddonInstance>>>,
     conns: Mutex<Conns>,
+    /// A slot's cancel was sent (`Slot::cancelling` went false).
+    cancel_sent: Condvar,
     spawn: Spawn,
     /// The process image a backend starts from (the range, never run).
     pristine_at: usize,
@@ -346,6 +492,8 @@ pub(crate) struct PgPool {
     /// An image of the backends was taken: their files must stay as the
     /// image has them (no exit, no session reset after it).
     imaged: AtomicBool,
+    /// The leader moves to a stack of its own before its next statement.
+    leader_needs_stack: AtomicBool,
 }
 
 /// Leave the session of a connection that is over: no open transaction, no
@@ -362,11 +510,12 @@ fn reset_session(inst: &mut AddonInstance) -> (bool, u64) {
             return (false, ran);
         }
     }
-    (true, ran)
+    // What the client set in its startup packet: RESET went back to that.
+    (inst.pg_client_reset(), ran)
 }
 
 /// A Postgres `ErrorResponse` that ends the connection.
-fn fatal(sqlstate: &str, message: &str) -> Vec<u8> {
+pub(super) fn fatal(sqlstate: &str, message: &str) -> Vec<u8> {
     let mut body = Vec::new();
     for (field, text) in [(b'S', "FATAL"), (b'V', "FATAL"), (b'C', sqlstate), (b'M', message)] {
         body.push(field);
@@ -400,7 +549,7 @@ impl PgPool {
         if pristine.len() != len {
             bail!("postgres process image is {} bytes, its range {len}", pristine.len());
         }
-        let shared = PgShared::new(app_memory.memory.clone(), range.0, range.1, 0, vec![0; MAX_BACKENDS + 1]);
+        let shared = PgShared::new(app_memory.memory.clone(), range.0, range.1, 0, vec![0; MAX_BACKENDS + 1], vec![0; MAX_BACKENDS + 1]);
         // The leader's parking area, the process image, and the parameters
         // an attaching backend is handed: pages of the app's memory, so the
         // app's memory image holds them.
@@ -410,8 +559,9 @@ impl PgPool {
         shared.write(pristine_at, pristine);
         shared.swap.lock().unwrap_or_else(|e| e.into_inner()).parks[0] = park;
         leader.join_backends(PgCtx { shared: Arc::clone(&shared), slot: 0 });
+        leader.pg_use_stack(shared.stack_of(0)?.0).context("postgres leader stack")?;
         leader.pg_backend_params(params_at).context("postgres backend parameters")?;
-        Ok((shared, PoolSeed { pristine_at, params_at, slots: vec![Slot::empty(); MAX_BACKENDS] }))
+        Ok((shared, PoolSeed { pristine_at, params_at, slots: vec![Slot::empty(); MAX_BACKENDS], leader_needs_stack: false }))
     }
 
     /// The pool of an app woken from its image: everything is in the
@@ -425,9 +575,11 @@ impl PgPool {
             return Ok(None);
         };
         let mut parks = vec![0usize; MAX_BACKENDS + 1];
+        let mut stacks = vec![0usize; MAX_BACKENDS + 1];
         let mut slots = vec![Slot::empty(); MAX_BACKENDS];
         for slot in 0..=MAX_BACKENDS {
             parks[slot] = get(&label::park(slot)).unwrap_or(0) as usize;
+            stacks[slot] = get(&label::stack(slot)).unwrap_or(0) as usize;
             if slot == 0 {
                 continue;
             }
@@ -436,9 +588,23 @@ impl PgPool {
             s.conn = get(&label::conn(slot)).filter(|c| *c > 0).map(|c| (c - 1) as u32);
             s.in_transaction = get(&label::in_transaction(slot)) == Some(1);
         }
-        let shared = PgShared::new(app_memory.memory.clone(), start as usize, end as usize, current as usize, parks);
+        let leader_needs_stack = stacks[0] == 0;
+        let shared = PgShared::new(app_memory.memory.clone(), start as usize, end as usize, current as usize, parks, stacks);
+        let runs = (0..=MAX_BACKENDS)
+            .map(|list| {
+                (0..get(&label::heap_count(list)).unwrap_or(0) as usize)
+                    .filter_map(|i| get(&label::heap_run(list, i)))
+                    .map(|run| (((run >> 32) as usize) * PAGE, ((run & 0xffff_ffff) as usize) * PAGE))
+                    .collect()
+            })
+            .collect();
+        shared.set_heap_runs(runs);
         leader.join_backends(PgCtx { shared: Arc::clone(&shared), slot: 0 });
-        Ok(Some((shared, PoolSeed { pristine_at: pristine_at as usize, params_at: params_at as usize, slots })))
+        // Its stack pointer and depth reference came back with its globals
+        // and the memory. An image from before the leader had a stack of its
+        // own moves it there before its next statement: not now, its memory
+        // is not in place yet.
+        Ok(Some((shared, PoolSeed { pristine_at: pristine_at as usize, params_at: params_at as usize, slots, leader_needs_stack })))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -468,6 +634,7 @@ impl PgPool {
             shared,
             backends: (0..MAX_BACKENDS).map(|_| Mutex::new(None)).collect(),
             conns: Mutex::new(Conns { by_conn, slots: seed.slots, evicted: Vec::new() }),
+            cancel_sent: Condvar::new(),
             spawn: Spawn {
                 engine: engine.clone(),
                 module: module.clone(),
@@ -483,6 +650,7 @@ impl PgPool {
             leader_in_transaction: AtomicBool::new(false),
             borrowed: std::sync::atomic::AtomicU32::new(0),
             imaged: AtomicBool::new(false),
+            leader_needs_stack: AtomicBool::new(seed.leader_needs_stack),
         }
     }
 
@@ -543,7 +711,12 @@ impl PgPool {
                         }
                     }
                 };
+                self.leader_stack(&mut leader);
                 let (result, ran) = leader.call_packet(packet);
+                let terminating = leader.take_terminating();
+                if terminating != 0 {
+                    self.end_terminated(0, terminating);
+                }
                 // A transaction left open on the leader keeps later
                 // statements there: they belong to it.
                 if let Ok(Ok(Reply::Ok(Value::Bytes(bytes)))) = result.as_ref().map(|reply| lacho_addon_protocol::decode_reply(reply)) {
@@ -557,7 +730,12 @@ impl PgPool {
                 let Ok(mut leader) = self.leader.lock() else {
                     return (Err("postgres is unavailable".into()), 0);
                 };
+                self.leader_stack(&mut leader);
                 let (result, ran) = leader.call_packet(packet);
+                let terminating = leader.take_terminating();
+                if terminating != 0 {
+                    self.end_terminated(0, terminating);
+                }
                 (result.map_err(|e| format!("{e:#}")), ran)
             }
         }
@@ -597,9 +775,8 @@ impl PgPool {
     /// time. `Err` is the reply for a connection that gets none.
     fn slot_of(&self, conn: u32) -> Result<usize, Vec<u8>> {
         let mut conns = self.conns();
-        if let Some(at) = conns.evicted.iter().position(|c| *c == conn) {
-            conns.evicted.swap_remove(at);
-            return Err(fatal("57P05", "terminating connection due to idle-session timeout"));
+        if let Some(at) = conns.evicted.iter().position(|(c, _)| *c == conn) {
+            return Err(conns.evicted.swap_remove(at).1);
         }
         if let Some(slot) = conns.by_conn.get(&conn) {
             return Ok(*slot);
@@ -635,7 +812,7 @@ impl PgPool {
                 };
                 let old = conns.slots[i].conn.take().expect("a taken slot has a connection");
                 conns.by_conn.remove(&old);
-                conns.evicted.push(old);
+                conns.evicted.push((old, fatal("57P05", "terminating connection due to idle-session timeout")));
                 // The session is reset before the new connection uses it.
                 conns.slots[i].hung_up = true;
                 tracing::info!("{}: postgres connection {old} idle; its backend goes to connection {conn}", self.app_id);
@@ -672,6 +849,8 @@ impl PgPool {
                 Ok(inst) => *backend = Some(inst),
                 Err(e) => {
                     tracing::warn!("{}: postgres backend {slot} did not start: {e:#}", self.app_id);
+                    self.shared.heap_release(slot);
+                    self.conns().slots[slot - 1].attached = false;
                     self.forget(slot);
                     return (Ok(fatal("53300", "could not start a database backend")), ran);
                 }
@@ -680,12 +859,21 @@ impl PgPool {
         let inst = backend.as_mut().expect("backend started");
         let (result, spent, after) = inst.pg_wire(bytes);
         ran += spent;
+        let terminating = inst.take_terminating();
+        if terminating != 0 {
+            self.end_terminated(slot, terminating);
+        }
         match after {
             // It trapped and is still attached: nothing more can be trusted
             // to run in it. It leaves the cluster.
             After::Running if result.is_err() => {
                 self.retire(slot, &mut backend);
                 self.forget(slot);
+                let e = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                tracing::warn!("{}: postgres backend {slot} left the cluster: {e}", self.app_id);
+                // The client hears it as Postgres would say it: its connection
+                // is over, and the next one gets a new backend.
+                return (Ok(fatal("XX000", &format!("terminating connection: {e}"))), ran);
             }
             After::Running => {
                 let mut conns = self.conns();
@@ -697,9 +885,19 @@ impl PgPool {
                     }
                 }
                 if s.hung_up {
-                    // The guest hung up while this call ran.
+                    // The guest hung up while this call ran. A cancel sent to
+                    // it is there before the backend is let go.
+                    while conns.slots[slot - 1].cancelling {
+                        conns = self.cancel_sent.wait(conns).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let cancelled = std::mem::take(&mut conns.slots[slot - 1].cancelled);
                     drop(conns);
-                    self.release(slot, &mut backend);
+                    if cancelled {
+                        self.retire(slot, &mut backend);
+                        self.forget(slot);
+                    } else {
+                        self.release(slot, &mut backend);
+                    }
                 }
             }
             // The client said goodbye: the backend stays for the next one.
@@ -708,6 +906,7 @@ impl PgPool {
             // of no more use.
             After::Gone => {
                 *backend = None;
+                self.shared.heap_release(slot);
                 self.forget(slot);
                 self.conns().slots[slot - 1].attached = false;
                 // Its last words are the reply. Without any, the client is
@@ -720,6 +919,46 @@ impl PgPool {
             }
         }
         (result.map_err(|e| format!("{e:#}")), ran)
+    }
+
+    /// A leader woken from an older image moves to its own stack, between
+    /// two calls (it stays on the module's if that fails).
+    fn leader_stack(&self, leader: &mut AddonInstance) {
+        if !self.leader_needs_stack.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if let Err(e) = self.shared.stack_of(0).and_then(|(top, _)| leader.pg_use_stack(top)) {
+            tracing::warn!("{}: postgres leader stays on the module's stack: {e:#}", self.app_id);
+        }
+    }
+
+    /// The idle backends among the pids in `pids` (bit pid) take their
+    /// terminate signal now, as a backend waiting for its client does: their
+    /// locks go back at once. Busy ones take it as they run.
+    fn end_terminated(&self, caller: usize, pids: u32) {
+        // Attached backend in slot N has pid N + 1; pid 1 is the leader.
+        for slot in 1..=MAX_BACKENDS {
+            if slot == caller || pids & (1 << (slot + 1)) == 0 {
+                continue;
+            }
+            let Ok(mut backend) = self.backends[slot - 1].try_lock() else {
+                continue;
+            };
+            let Some(inst) = backend.as_mut() else { continue };
+            if !inst.pg_idle_signals() {
+                continue;
+            }
+            *backend = None;
+            self.shared.heap_release(slot);
+            let mut conns = self.conns();
+            conns.slots[slot - 1].attached = false;
+            if let Some(conn) = conns.slots[slot - 1].conn {
+                conns.evicted.push((conn, fatal("57P01", "terminating connection due to administrator command")));
+            }
+            drop(conns);
+            self.forget(slot);
+            tracing::info!("{}: postgres backend {slot} terminated while idle", self.app_id);
+        }
     }
 
     /// The connection of `slot` is over: reset the session and free the
@@ -739,6 +978,7 @@ impl PgPool {
         if let Some(mut inst) = backend.take() {
             inst.pg_exit();
         }
+        self.shared.heap_release(slot);
         self.conns().slots[slot - 1].attached = false;
     }
 
@@ -761,20 +1001,43 @@ impl PgPool {
         }
         let slot = {
             let mut conns = self.conns();
-            conns.evicted.retain(|c| *c != conn);
+            conns.evicted.retain(|(c, _)| *c != conn);
             let Some(slot) = conns.by_conn.get(&conn).copied() else {
                 return;
             };
             conns.slots[slot - 1].hung_up = true;
             slot
         };
-        // Idle: reset it now. Inside a call: `wire` does it when the call
-        // returns.
+        // Idle: reset it now.
         if let Ok(mut backend) = self.backends[slot - 1].try_lock() {
             if std::mem::take(&mut self.conns().slots[slot - 1].hung_up) {
                 self.release(slot, &mut backend);
             }
+            return;
+        }
+        // Inside a call, perhaps waiting for a lock another connection
+        // holds: nobody waits for its answer any more. Its statement is
+        // cancelled, as a client's cancel request does, and `wire` retires
+        // the backend when the call returns.
+        {
+            let mut conns = self.conns();
+            if !conns.slots[slot - 1].hung_up {
+                // The call returned meanwhile and the session was reset.
+                return;
+            }
+            conns.slots[slot - 1].cancelling = true;
+        }
+        let sent = match self.leader.lock() {
+            Ok(mut leader) => leader.pg_signal(slot as i32 + 1, SIGINT),
+            Err(_) => Err(anyhow::anyhow!("addon lock poisoned")),
         };
+        if let Err(e) = &sent {
+            tracing::warn!("{}: cancel postgres backend {slot}: {e:#}", self.app_id);
+        }
+        let mut conns = self.conns();
+        conns.slots[slot - 1].cancelling = false;
+        conns.slots[slot - 1].cancelled = sent.is_ok();
+        self.cancel_sent.notify_all();
     }
 
     /// Start the backend of `slot`: attach a fresh process image, or pick
@@ -797,6 +1060,13 @@ impl PgPool {
             if snap.exists() {
                 inst.restore_globals(&snap).with_context(|| format!("restore postgres backend {slot}"))?;
             }
+            // Its stack pointer and depth reference came back with its
+            // globals and the memory; a backend of an image from before it
+            // had a stack of its own moves to one.
+            let (top, made) = self.shared.stack_of(slot)?;
+            if made {
+                inst.pg_use_stack(top).with_context(|| format!("postgres backend {slot} stack"))?;
+            }
             return Ok(inst);
         }
         {
@@ -815,6 +1085,9 @@ impl PgPool {
         }
         let started = Instant::now();
         inst.pg_attach(self.params_at, slot).with_context(|| format!("attach postgres backend {slot}"))?;
+        // After attaching: its start code set its static data as the module
+        // has it, the stack depth's reference point too.
+        inst.pg_use_stack(self.shared.stack_of(slot)?.0).with_context(|| format!("postgres backend {slot} stack"))?;
         self.conns().slots[slot - 1].attached = true;
         tracing::info!(
             "{}: postgres backend {slot} attached in {:.1}ms",
@@ -846,6 +1119,15 @@ impl PgPool {
             labels.push((label::CURRENT.to_string(), swap.current as i64));
             for (slot, park) in swap.parks.iter().enumerate() {
                 labels.push((label::park(slot), *park as i64));
+            }
+            for (slot, top) in swap.stacks.iter().enumerate() {
+                labels.push((label::stack(slot), *top as i64));
+            }
+        }
+        for (list, runs) in self.shared.heap_runs().into_iter().enumerate() {
+            labels.push((label::heap_count(list), runs.len() as i64));
+            for (i, (at, len)) in runs.into_iter().enumerate() {
+                labels.push((label::heap_run(list, i), (((at / PAGE) as i64) << 32) | (len / PAGE) as i64));
             }
         }
         labels.push((label::PRISTINE.to_string(), self.pristine_at as i64));
@@ -898,6 +1180,8 @@ pub(crate) struct PoolSeed {
     pristine_at: usize,
     params_at: usize,
     slots: Vec<Slot>,
+    /// The leader still runs on the module's stack (an older image).
+    leader_needs_stack: bool,
 }
 
 /// A backend after a wire call.

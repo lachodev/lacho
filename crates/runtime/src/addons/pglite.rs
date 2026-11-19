@@ -29,6 +29,9 @@ pub const DEFAULT_SHARED_BUFFERS: &str = "16MB";
 // 64MB, which would checkpoint far more often. Settings the engine also gets
 // on its command line (`WASM_PGOPTS`: shared_buffers, work_mem, temp_buffers,
 // wal_buffers) are decided there; the command line wins over the file.
+// `max_stack_depth` is Postgres' default, which it only takes from a kernel
+// limit it cannot read here; every backend's stack has room for it
+// (`backends::STACK_BYTES`).
 const LOW_GUC: &str = "\
 shared_buffers = 16MB
 work_mem = 1MB
@@ -38,8 +41,7 @@ wal_buffers = 512kB
 max_connections = 16
 max_wal_size = 1GB
 autovacuum = off
-timezone = 'GMT'
-log_timezone = 'GMT'
+max_stack_depth = 2MB
 ";
 
 pub fn module_is_pglite(module: &Module) -> bool {
@@ -58,6 +60,13 @@ pub struct PgliteAbi {
     pub use_wire: Option<TypedFunc<(i32,), ()>>,
     pub clear_error: Option<TypedFunc<(), ()>>,
     pub shutdown: Option<TypedFunc<(), ()>>,
+    /// Signals that came while idle: a cancel is dropped, a terminate ends
+    /// the backend. Returns the state. Attached backends only.
+    pub idle_signals: Option<TypedFunc<(), i32>>,
+    /// Pids told to terminate that have not run since (bit pid).
+    pub terminating: Option<TypedFunc<(), i32>>,
+    /// Put back the settings the client of this backend set at startup.
+    pub client_reset: Option<TypedFunc<(), i32>>,
 }
 
 /// Seed PGDATA / prefix / urandom under `data_dir` (host paths for WASI mounts).
@@ -69,6 +78,8 @@ pub fn prepare_data_dir(data_dir: &Path, prefix_dir: Option<&Path>) -> Result<()
         seed_prefix(prefix, &dest)?;
         // Always (re)install SQL-only stubs — seed_prefix no-ops once PGDATA exists.
         ensure_sql_extensions(prefix, &dest)?;
+        // Apps seeded before the prefix had time zones get them too.
+        ensure_timezones(prefix, &dest)?;
     }
     write_urandom(&data_dir.join("dev"))?;
     fs::create_dir_all(data_dir.join("pglite").join("base")).context("create PGDATA")?;
@@ -229,6 +240,9 @@ pub(super) fn instantiate(
         shutdown: instance
             .get_typed_func::<(), ()>(&mut store, "pgl_shutdown")
             .ok(),
+        idle_signals: None,
+        terminating: None,
+        client_reset: None,
     };
 
     Ok((store, instance, memory, abi))
@@ -348,6 +362,9 @@ pub fn abi_of<T>(
         shutdown: instance
             .get_typed_func::<(), ()>(&mut *store, &n("pgl_shutdown"))
             .ok(),
+        idle_signals: instance.get_typed_func::<(), i32>(&mut *store, &n("pgl_idle_signals")).ok(),
+        terminating: instance.get_typed_func::<(), i32>(&mut *store, &n("pgl_terminating")).ok(),
+        client_reset: instance.get_typed_func::<(), i32>(&mut *store, &n("pgl_client_reset")).ok(),
     })
 }
 
@@ -508,13 +525,71 @@ pub fn handle_call<T>(
     encode_reply(&reply).context("encode postgres reply")
 }
 
+/// Wire bytes to a Postgres that keeps running after a trap (the leader,
+/// a one-backend engine): it is brought back to idle, and the client is told
+/// its statement failed.
 pub(super) fn forward_wire<T>(
     store: &mut Store<T>,
     abi: &PgliteAbi,
     payload: &[u8],
 ) -> Result<Vec<u8>> {
+    let (reply, trap) = forward_wire_trapped(store, abi, payload, true)?;
+    Ok(match trap {
+        Some(trap) => with_error(reply, "XX000", &format!("the database engine trapped: {trap}")),
+        None => reply,
+    })
+}
+
+/// A Postgres `ErrorResponse` (ERROR: the statement failed, the session goes on).
+pub(super) fn error_response(sqlstate: &str, message: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (field, text) in [(b'S', "ERROR"), (b'V', "ERROR"), (b'C', sqlstate), (b'M', message)] {
+        body.push(field);
+        body.extend_from_slice(text.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    let mut out = vec![b'E'];
+    out.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// `reply` with an error before its last ReadyForQuery, unless it has one.
+fn with_error(reply: Vec<u8>, sqlstate: &str, message: &str) -> Vec<u8> {
+    let mut at = 0;
+    let mut last_ready = None;
+    while reply.len() >= at + 5 {
+        let len = u32::from_be_bytes(reply[at + 1..at + 5].try_into().unwrap()) as usize;
+        if len < 4 || reply.len() < at + 1 + len {
+            break;
+        }
+        match reply[at] {
+            b'E' => return reply,
+            b'Z' => last_ready = Some(at),
+            _ => {}
+        }
+        at += 1 + len;
+    }
+    let at = last_ready.unwrap_or(reply.len());
+    let mut out = reply[..at].to_vec();
+    out.extend_from_slice(&error_response(sqlstate, message));
+    out.extend_from_slice(&reply[at..]);
+    out
+}
+
+/// Wire bytes to Postgres: its reply, and the trap that stopped it (a trap
+/// leaves the C state of the statement it stopped half undone). With
+/// `recover`, Postgres is brought back to idle after a trap; without, nothing
+/// more runs in it.
+pub(super) fn forward_wire_trapped<T>(
+    store: &mut Store<T>,
+    abi: &PgliteAbi,
+    payload: &[u8],
+    recover: bool,
+) -> Result<(Vec<u8>, Option<String>)> {
     if payload.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     if let Some(use_wire) = &abi.use_wire {
         use_wire.call(&mut *store, (1,)).ok();
@@ -532,6 +607,7 @@ pub(super) fn forward_wire<T>(
     fs::rename(&lock_in, &in_file).context("deliver pglite .in")?;
 
     let mut replies = Vec::new();
+    let mut trap = None;
     for _ in 0..256 {
         collect_out(&out_file, &mut replies);
         match abi.interactive_one.call(&mut *store, ()) {
@@ -545,6 +621,11 @@ pub(super) fn forward_wire<T>(
                     if replies.is_empty() {
                         return Err(e).wt().context("postgres backend exited");
                     }
+                    break;
+                }
+                trap = Some(format!("{e:#}"));
+                if !recover {
+                    let _ = fs::remove_file(&in_file);
                     break;
                 }
                 if let Some(clear) = &abi.clear_error {
@@ -599,7 +680,7 @@ pub(super) fn forward_wire<T>(
             break;
         }
     }
-    Ok(replies.concat())
+    Ok((replies.concat(), trap))
 }
 
 fn collect_out(out_file: &Path, replies: &mut Vec<Vec<u8>>) -> bool {
@@ -713,6 +794,36 @@ fn seed_prefix(src: &Path, dest: &Path) -> Result<()> {
     copy_tree(src, dest)
 }
 
+/// The time zone database (`share/postgresql/timezone`), hard-linked from the
+/// toolchain prefix: the files are read only, and every app shares them.
+fn ensure_timezones(src_prefix: &Path, dest_prefix: &Path) -> Result<()> {
+    let tail = Path::new("share").join("postgresql").join("timezone");
+    let (src, dest) = (src_prefix.join(&tail), dest_prefix.join(&tail));
+    if !src.is_dir() || dest.join("UTC").is_file() {
+        return Ok(());
+    }
+    let partial = dest.with_extension("partial");
+    let _ = fs::remove_dir_all(&partial);
+    link_tree(&src, &partial)?;
+    let _ = fs::remove_dir_all(&dest);
+    fs::rename(&partial, &dest).with_context(|| format!("install {}", dest.display()))
+}
+
+/// `copy_tree` with hard links, falling back to a copy across file systems.
+fn link_tree(src: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), dest.join(entry.file_name()));
+        if from.is_dir() {
+            link_tree(&from, &to)?;
+        } else if fs::hard_link(&from, &to).is_err() {
+            fs::copy(&from, &to).with_context(|| format!("copy {} → {}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Copy SQL-only extension stubs (e.g. pgcrypto) from the toolchain prefix.
 /// Stock WASI pglite ships plpgsql only; apps like Umami need `CREATE EXTENSION pgcrypto`.
 fn ensure_sql_extensions(src_prefix: &Path, dest_prefix: &Path) -> Result<()> {
@@ -753,6 +864,9 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
         let from = entry.path();
         let to = dest.join(&name);
         if from.is_dir() {
+            if name == "timezone" && src.ends_with("postgresql") {
+                continue;
+            }
             copy_tree(&from, &to)?;
             continue;
         }
@@ -774,6 +888,30 @@ mod tests {
     use crate::memory_budget::AppMemoryBudget;
     use lacho_addon_protocol::{encode_call, Call, Reply};
     use wasmtime::{Config, Engine, Module, Store};
+
+    /// An app seeded before the prefix had time zones gets them, as links to
+    /// the toolchain's files (no copy per app).
+    #[test]
+    fn an_app_seeded_before_gets_the_time_zones_linked() {
+        let root = std::env::temp_dir().join(format!("lacho-pg-tz-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dest) = (root.join("prefix"), root.join("app"));
+        fs::create_dir_all(src.join("share/postgresql/timezone/Europe")).unwrap();
+        fs::write(src.join("share/postgresql/timezone/UTC"), b"TZif-utc").unwrap();
+        fs::write(src.join("share/postgresql/timezone/Europe/Istanbul"), b"TZif-ist").unwrap();
+        fs::create_dir_all(dest.join("share/postgresql")).unwrap();
+        ensure_timezones(&src, &dest).unwrap();
+        ensure_timezones(&src, &dest).unwrap();
+        let ist = dest.join("share/postgresql/timezone/Europe/Istanbul");
+        assert_eq!(fs::read(&ist).unwrap(), b"TZif-ist");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (fs::metadata(&ist).unwrap(), fs::metadata(src.join("share/postgresql/timezone/Europe/Istanbul")).unwrap());
+            assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()), "a link, not a copy");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 
     /// The host's settings go at the end once; a file with an older block
     /// gets the current one after it.

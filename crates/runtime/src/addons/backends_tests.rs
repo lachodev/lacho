@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -449,6 +450,176 @@ fn a_terminated_backend_leaves_and_its_connection_gets_a_new_one() {
     assert_eq!(a.rows("SELECT count(*) FROM t"), s(&["1"]));
 }
 
+#[test]
+fn an_idle_backend_told_to_terminate_lets_go_of_its_locks_at_once() {
+    let Some(app) = App::cold("terminate-idle") else { return };
+    let (a, b, c) = (app.conn(1), app.conn(2), app.conn(3));
+    a.rows("CREATE TABLE t (id int PRIMARY KEY, v int)");
+    a.rows("INSERT INTO t VALUES (1, 0)");
+    a.rows("BEGIN");
+    a.rows("UPDATE t SET v = 1 WHERE id = 1");
+    let pid = a.rows("SELECT pg_backend_pid()").remove(0);
+    // C waits for A's row lock; A sits idle in its transaction.
+    let waiting = c.spawn("UPDATE t SET v = 2 WHERE id = 1 RETURNING v");
+    assert!(waiting.recv_timeout(Duration::from_millis(500)).is_err(), "C waits for A");
+    assert_eq!(b.rows(&format!("SELECT pg_terminate_backend({pid})")), s(&["t"]));
+    // As a backend waiting for its client: it ends now, not at its next
+    // statement, and its transaction and locks go with it.
+    let answer = waiting.recv_timeout(Duration::from_secs(10)).expect("C gets the row once A is gone");
+    assert_eq!((answer.error, answer.rows), (None, s(&["2"])));
+    assert_eq!(b.rows(&format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}")), s(&["0"]));
+    assert_eq!(a.fails("SELECT 1"), "57P01");
+    assert_eq!(a.rows("SELECT v FROM t"), s(&["2"]), "A carries on with a new backend");
+}
+
+#[test]
+fn a_backend_that_signals_itself_takes_the_signal_at_once() {
+    let Some(app) = App::cold("signal-self") else { return };
+    let (a, b) = (app.conn(1), app.conn(2));
+    // Cancelling itself cancels the statement that sent it.
+    assert_eq!(a.fails("SELECT pg_cancel_backend(pg_backend_pid()), pg_sleep(5)"), "57014");
+    assert_eq!(a.rows("SELECT 1"), s(&["1"]));
+    // Terminating itself ends it there, with its locks.
+    a.rows("SELECT pg_advisory_lock(42)");
+    let waiting = b.spawn("SELECT pg_advisory_lock(42)");
+    assert!(waiting.recv_timeout(Duration::from_millis(500)).is_err(), "B waits for A");
+    assert_eq!(a.fails("SELECT pg_terminate_backend(pg_backend_pid())"), "57P01");
+    let answer = waiting.recv_timeout(Duration::from_secs(10)).expect("B gets the lock once A is gone");
+    assert_eq!(answer.error, None);
+    assert_eq!(a.rows("SELECT 1"), s(&["1"]), "A carries on with a new backend");
+}
+
+#[test]
+fn a_cancel_sent_to_an_idle_backend_cancels_nothing() {
+    let Some(app) = App::cold("cancel-idle") else { return };
+    let (a, b) = (app.conn(1), app.conn(2));
+    let pid = a.rows("SELECT pg_backend_pid()").remove(0);
+    assert_eq!(b.rows(&format!("SELECT pg_cancel_backend({pid})")), s(&["t"]));
+    // Nothing ran when it came: the next statement is not cancelled.
+    assert_eq!(a.rows("SELECT 1"), s(&["1"]));
+    a.rows("BEGIN");
+    assert_eq!(b.rows(&format!("SELECT pg_cancel_backend({pid})")), s(&["t"]));
+    assert_eq!(a.rows("SELECT 2"), s(&["2"]));
+    assert_eq!(a.sql("COMMIT").status, Some('I'));
+}
+
+/// Recursion with no end stops at `max_stack_depth` with an error, as
+/// Postgres promises, and the backend is sound after it.
+#[test]
+fn runaway_recursion_ends_in_an_error() {
+    let Some(app) = App::cold("stack-depth") else { return };
+    let (a, b) = (app.conn(1), app.conn(2));
+    a.rows("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    a.rows("INSERT INTO t SELECT g, 'row ' || g FROM generate_series(1, 1000) g");
+    a.rows("CREATE FUNCTION down(n int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN down(n + 1); END $$");
+    assert_eq!(a.fails("SELECT down(0)"), "54001");
+    a.rows("CREATE FUNCTION sql_down(n int) RETURNS int LANGUAGE sql AS 'SELECT sql_down(n + 1)'");
+    assert_eq!(a.fails("SELECT sql_down(0)"), "54001");
+    // Nothing of A's or anyone's was overwritten.
+    assert_eq!(a.rows("SELECT count(*) FROM t WHERE v = 'row ' || id"), s(&["1000"]));
+    assert_eq!(a.rows("SELECT v FROM t WHERE id = 777"), s(&["row 777"]));
+    assert_eq!(b.rows("SELECT sum(id)::text FROM t"), s(&["500500"]));
+    assert_eq!(a.rows("SHOW work_mem"), b.rows("SHOW work_mem"));
+}
+
+/// What Postgres' isolation test subxid-overflow runs: a hundred nested
+/// PL/pgSQL calls, each with an exception block (a subtransaction).
+#[test]
+fn a_hundred_nested_calls_with_subtransactions_run() {
+    let Some(app) = App::cold("nested-subxacts") else { return };
+    let a = app.conn(1);
+    a.rows("CREATE TABLE subxids (subx int, val int)");
+    a.rows("INSERT INTO subxids VALUES (0, 0)");
+    a.rows(
+        "CREATE FUNCTION gen_subxids(n int) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN
+           IF n <= 0 THEN UPDATE subxids SET val = 1 WHERE subx = 0; RETURN;
+           ELSE PERFORM gen_subxids(n - 1); RETURN;
+           END IF;
+         EXCEPTION WHEN raise_exception THEN NULL;
+         END $$",
+    );
+    a.rows("BEGIN");
+    assert_eq!(a.sql("SELECT gen_subxids(100)").error, None);
+    a.rows("COMMIT");
+    assert_eq!(a.rows("SELECT val FROM subxids WHERE subx = 0"), s(&["1"]));
+}
+
+/// The startup packet and the password message of a client, as libpq sends
+/// them: what the backend answered to both.
+fn connect(conn: &Conn, settings: &[(&str, &str)]) -> Answer {
+    let mut body = 196608u32.to_be_bytes().to_vec();
+    for (name, value) in [("user", "postgres"), ("database", "template1")].iter().chain(settings) {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(value.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    let mut packet = (body.len() as u32 + 4).to_be_bytes().to_vec();
+    packet.extend_from_slice(&body);
+    let first = conn.wire(packet);
+    if first.error.is_some() {
+        return first;
+    }
+    conn.wire(message(b'p', b"md5a4f1e2b3c4d5e6f708192a3b4c5d6e7f\0"))
+}
+
+#[test]
+fn startup_settings_apply_and_stay_with_their_connection() {
+    let Some(app) = App::cold("startup-settings") else { return };
+    // The server's settings, as every backend starts with them.
+    let names = ["DateStyle", "TimeZone", "application_name", "work_mem", "statement_timeout"];
+    let server: Vec<Vec<String>> = names.iter().map(|n| rows_on_leader(&app, &format!("SHOW {n}"))).collect();
+    assert_ne!(server[0], s(&["Postgres, MDY"]));
+    assert_ne!(server[3], s(&["8MB"]));
+    let a = app.conn(1);
+    let answer = connect(
+        &a,
+        &[
+            ("DateStyle", "Postgres, MDY"),
+            ("TimeZone", "America/Los_Angeles"),
+            ("application_name", "app-a"),
+            ("options", "-c work_mem=8MB --statement_timeout=5s"),
+        ],
+    );
+    assert_eq!((answer.error, answer.status), (None, Some('I')));
+    assert_eq!(a.rows("SELECT '2008-12-23'::date::text"), s(&["12-23-2008"]));
+    assert_eq!(a.rows("SHOW TimeZone"), s(&["America/Los_Angeles"]));
+    assert_eq!(a.rows("SHOW application_name"), s(&["app-a"]));
+    assert_eq!(a.rows("SHOW work_mem"), s(&["8MB"]));
+    assert_eq!(a.rows("SHOW statement_timeout"), s(&["5s"]));
+    // RESET goes back to what the connection started with.
+    a.rows("SET DateStyle = 'ISO, DMY'");
+    a.rows("RESET DateStyle");
+    assert_eq!(a.rows("SHOW DateStyle"), s(&["Postgres, MDY"]));
+    let pid = a.rows("SELECT pg_backend_pid()");
+    a.terminate();
+
+    // The next connection on that backend starts from the server's settings.
+    let b = app.conn(2);
+    let answer = connect(&b, &[]);
+    assert_eq!((answer.error, answer.status), (None, Some('I')));
+    assert_eq!(b.rows("SELECT pg_backend_pid()"), pid, "the same backend");
+    for (name, value) in names.iter().zip(&server) {
+        assert_eq!(&b.rows(&format!("SHOW {name}")), value, "{name}");
+    }
+    b.rows("RESET ALL");
+    assert_eq!(b.rows("SHOW DateStyle"), server[0]);
+}
+
+#[test]
+fn a_bad_startup_setting_ends_the_connection() {
+    let Some(app) = App::cold("startup-bad") else { return };
+    let a = app.conn(1);
+    assert_eq!(connect(&a, &[("no_such_setting", "1")]).error.as_deref(), Some("42704"));
+    assert_eq!(connect(&app.conn(2), &[("DateStyle", "nonsense")]).error.as_deref(), Some("22023"));
+    // The backends that refused them are replaced; the next one works.
+    let c = app.conn(3);
+    assert_eq!(connect(&c, &[]).error, None);
+    assert_eq!(c.rows("SELECT 1"), s(&["1"]));
+}
+
 /// A backend that exited is replaced in its slot at once: right after the
 /// exit nothing else ran, so the slot's static memory is still the dead
 /// backend's and has to be replaced, not swapped.
@@ -500,6 +671,190 @@ fn an_app_sleeps_and_wakes_after_a_backend_exited() {
 
     let app = App::wake(engine, module, dir, Some(&memory));
     assert_eq!(app.conn(1).rows("SELECT count(*) FROM t"), s(&["1"]));
+}
+
+/// Named time zones work: the engine has its time zone database.
+#[test]
+fn a_connection_uses_a_named_time_zone() {
+    let Some(app) = App::cold("tz") else { return };
+    let a = app.conn(1);
+    assert_eq!(a.rows("SHOW TimeZone"), s(&["UTC"]));
+    a.rows("SET TIME ZONE 'Europe/Istanbul'");
+    assert_eq!(a.rows("SELECT '2026-01-01 00:00:00+00'::timestamptz::text"), s(&["2026-01-01 03:00:00+03"]));
+    a.rows("SET TIME ZONE 'America/New_York'");
+    assert_eq!(a.rows("SELECT '2026-07-01 12:00:00+00'::timestamptz::text"), s(&["2026-07-01 08:00:00-04"]));
+    assert_eq!(rows_on_leader(&app, "SELECT count(*) > 300 FROM pg_timezone_names"), s(&["t"]));
+}
+
+/// A backend that exits leaves its heap to the next one: the app's memory
+/// does not grow with every exit, and that holds after a sleep and wake.
+#[test]
+fn exited_backends_leave_their_heap_to_the_next_ones() {
+    fn exits(app: &App, a: &Conn, n: usize) {
+        for _ in 0..n {
+            let pid = a.rows("SELECT pg_backend_pid()").remove(0);
+            rows_on_leader(app, &format!("SELECT pg_terminate_backend({pid})"));
+            assert_eq!(a.fails("SELECT 1"), "57P01");
+            assert_eq!(a.rows("SELECT count(*) FROM items WHERE name LIKE 'item 1%'"), s(&["1111"]));
+        }
+    }
+    let Some(app) = App::cold("heaps") else { return };
+    let mem = |app: &App| app.memory.memory.data().len();
+    rows_on_leader(&app, "CREATE TABLE items (id int PRIMARY KEY, name text)");
+    rows_on_leader(&app, "INSERT INTO items SELECT g, 'item ' || g FROM generate_series(1, 2000) g");
+    let a = app.conn(1);
+    exits(&app, &a, 3);
+    let before = mem(&app);
+    exits(&app, &a, 10);
+    let grown = mem(&app) - before;
+    assert!(grown <= 1 << 20, "10 backend exits grew the memory by {} KiB", grown / 1024);
+
+    app.bundle.flush_files().expect("flush");
+    let images = app
+        .bundle
+        .dump_all(&app.dir, "deploy", crate::snapshot::never_cancel())
+        .expect("dump")
+        .expect("no backend is inside a call");
+    for (path, bytes) in &images {
+        crate::snapshot::write_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
+    }
+    let memory = app.memory_image();
+    let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());
+    std::mem::forget(app);
+    let app = App::wake(engine, module, dir, Some(&memory));
+    let a = app.conn(1);
+    exits(&app, &a, 2);
+    let before = mem(&app);
+    exits(&app, &a, 10);
+    let grown = mem(&app) - before;
+    assert!(grown <= 1 << 20, "after a wake, 10 backend exits grew the memory by {} KiB", grown / 1024);
+}
+
+/// A connection whose client hung up while it waited for a lock does not
+/// wait on: its statement is cancelled, the app can sleep, and the lock
+/// holder's open transaction comes through sleep and wake.
+#[test]
+fn a_hung_up_waiter_lets_the_app_sleep() {
+    let Some(app) = App::cold("waiter") else { return };
+    let (a, b) = (app.conn(1), app.conn(2));
+    a.rows("CREATE TABLE t (id int PRIMARY KEY, v int)");
+    a.rows("INSERT INTO t VALUES (1, 1)");
+    a.rows("BEGIN");
+    a.rows("UPDATE t SET v = 2 WHERE id = 1");
+    let waiting = b.spawn("UPDATE t SET v = 3 WHERE id = 1");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(waiting.try_recv().is_err(), "B waits for A's row lock");
+    let dump = |app: &App| app.bundle.dump_all(&app.dir, "deploy", crate::snapshot::never_cancel()).expect("dump");
+    assert!(dump(&app).is_none(), "no image while a backend is inside a call");
+
+    // B's client goes away.
+    b.hang_up();
+    let answer = waiting.recv_timeout(Duration::from_secs(5)).expect("B's wait ends once its client is gone");
+    assert_eq!(answer.error.as_deref(), Some("57014"), "B's statement is cancelled");
+
+    app.bundle.flush_files().expect("flush");
+    let images = dump(&app).expect("the app can be imaged now");
+    for (path, bytes) in &images {
+        crate::snapshot::write_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
+    }
+    let memory = app.memory_image();
+    let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());
+    std::mem::forget(app);
+    let app = App::wake(engine, module, dir, Some(&memory));
+    let a = app.conn(1);
+    assert_eq!(a.rows("SELECT v FROM t"), s(&["2"]), "A is still inside its transaction");
+    assert_eq!(a.sql("COMMIT").status, Some('I'));
+    // The next connections are not touched by B's cancel.
+    for id in 3..6 {
+        assert_eq!(app.conn(id).rows("SELECT v FROM t"), s(&["2"]));
+    }
+}
+
+/// Load: six connections move money between accounts at once while two
+/// check the books. Every snapshot sums to the same total, every transfer
+/// commits exactly once, and no error but a deadlock (retried) shows up.
+#[test]
+fn concurrent_transfers_keep_the_books_balanced() {
+    const WRITERS: u32 = 6;
+    const TRANSFERS: u32 = 150;
+    const ACCOUNTS: u32 = 100;
+    let Some(app) = App::cold("load") else { return };
+    rows_on_leader(&app, "CREATE TABLE accounts (id int PRIMARY KEY, balance bigint NOT NULL)");
+    rows_on_leader(&app, &format!("INSERT INTO accounts SELECT g, 1000 FROM generate_series(1, {ACCOUNTS}) g"));
+    rows_on_leader(&app, "CREATE TABLE transfers (writer int, n int, PRIMARY KEY (writer, n))");
+    let total = (ACCOUNTS * 1000).to_string();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Instant::now();
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|w| {
+            let c = app.conn(w + 1);
+            std::thread::spawn(move || {
+                let mut seed = 0x9e37_79b9u32.wrapping_mul(w + 1);
+                let mut next = || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed
+                };
+                let (mut deadlocks, mut worst) = (0, Duration::ZERO);
+                for n in 0..TRANSFERS {
+                    let (from, to, amount) = (next() % ACCOUNTS + 1, next() % ACCOUNTS + 1, next() % 50 + 1);
+                    loop {
+                        let began = Instant::now();
+                        let sql = format!(
+                            "BEGIN; UPDATE accounts SET balance = balance - {amount} WHERE id = {from}; \
+                             UPDATE accounts SET balance = balance + {amount} WHERE id = {to}; \
+                             INSERT INTO transfers VALUES ({w}, {n}); COMMIT;"
+                        );
+                        let answer = c.sql(&sql);
+                        worst = worst.max(began.elapsed());
+                        match answer.error.as_deref() {
+                            None => break,
+                            Some("40P01") => {
+                                deadlocks += 1;
+                                assert_eq!(c.sql("ROLLBACK").error, None);
+                            }
+                            Some(e) => panic!("writer {w}, transfer {n}: {e}"),
+                        }
+                    }
+                }
+                (deadlocks, worst)
+            })
+        })
+        .collect();
+    let readers: Vec<_> = (0..2)
+        .map(|r| {
+            let (c, done, total) = (app.conn(100 + r), Arc::clone(&done), total.clone());
+            std::thread::spawn(move || {
+                let mut checks = 0;
+                while !done.load(Ordering::Acquire) {
+                    let answer = c.sql("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT sum(balance)::text FROM accounts; COMMIT;");
+                    assert_eq!(answer.error, None);
+                    assert_eq!(answer.rows, vec![total.clone()], "a snapshot that does not add up");
+                    checks += 1;
+                }
+                checks
+            })
+        })
+        .collect();
+    let mut deadlocks = 0;
+    let mut worst = Duration::ZERO;
+    for w in writers {
+        let (d, t) = w.join().expect("writer");
+        deadlocks += d;
+        worst = worst.max(t);
+    }
+    let took = started.elapsed();
+    done.store(true, Ordering::Release);
+    let checks: u32 = readers.into_iter().map(|r| r.join().expect("reader")).sum();
+    let transfers = WRITERS * TRANSFERS;
+    eprintln!(
+        "load: {transfers} transfers in {took:.2?} ({:.0}/s), {deadlocks} deadlocks retried, slowest {worst:.2?}; {checks} snapshot checks",
+        transfers as f64 / took.as_secs_f64()
+    );
+    assert_eq!(rows_on_leader(&app, "SELECT sum(balance)::text FROM accounts"), vec![total]);
+    assert_eq!(rows_on_leader(&app, "SELECT count(*) FROM transfers"), vec![transfers.to_string()]);
+    assert!(checks > 0);
 }
 
 #[test]
@@ -682,8 +1037,7 @@ fn the_config_file_reaches_every_backend() {
     // `postgresql.auto.conf`), none a default.
     let want = |max_connections: &str| {
         vec![
-            // The build has no time zone database: GMT, from the host's settings.
-            "TimeZone=GMT configuration file".to_string(),
+            "TimeZone=UTC configuration file".to_string(),
             "maintenance_work_mem=16384 configuration file".to_string(),
             format!("max_connections={max_connections} configuration file"),
             "max_wal_size=1024 configuration file".to_string(),
@@ -728,4 +1082,118 @@ fn a_connection_creates_its_tables_in_public() {
     assert_eq!(b.rows("SHOW search_path"), s(&["\"$user\", public"]), "a reset comes back to the default");
     // The host's own statements (the leader) see the same tables.
     assert_eq!(rows_on_leader(&app, "SELECT count(*) FROM made_here"), s(&["0"]));
+}
+
+/// Postgres' own isolation suite (`src/test/isolation`) against the pool,
+/// through a TCP bridge: each TCP connection is a guest connection.
+/// Needs the native `pg_isolation_regress` built from our Postgres source;
+/// `LACHO_PG_ISOLATION` is its directory (src/test/isolation of that build).
+/// The results are in `LACHO_PG_ISOLATION/output_iso`.
+#[test]
+#[ignore = "needs the native isolation tester: LACHO_PG_ISOLATION"]
+fn postgres_isolation_suite() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let Ok(iso) = std::env::var("LACHO_PG_ISOLATION") else { return };
+    let Some(app) = App::cold("isolation-suite") else { return };
+    let bundle = Arc::clone(&app.bundle);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let next_conn = Arc::new(std::sync::atomic::AtomicU32::new(1000));
+
+    /// Complete protocol messages at the start of `buf` (the first one a
+    /// startup packet when `started` is false): their length.
+    fn complete(buf: &[u8], mut started: bool) -> (usize, bool) {
+        let mut at = 0;
+        loop {
+            let (head, len) = if started {
+                if buf.len() < at + 5 {
+                    break;
+                }
+                (1, u32::from_be_bytes(buf[at + 1..at + 5].try_into().unwrap()) as usize)
+            } else {
+                if buf.len() < at + 4 {
+                    break;
+                }
+                (0, u32::from_be_bytes(buf[at..at + 4].try_into().unwrap()) as usize)
+            };
+            if buf.len() < at + head + len {
+                break;
+            }
+            at += head + len;
+            started = true;
+        }
+        (at, started)
+    }
+
+    fn serve(mut tcp: TcpStream, bundle: Arc<AddonBundle>, conn: u32) {
+        let c = Conn { bundle: Arc::clone(&bundle), id: conn };
+        let (mut buf, mut started, mut chunk) = (Vec::new(), false, [0u8; 65536]);
+        loop {
+            let n = match tcp.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            // A cancel request: its own connection, nothing else on it.
+            if !started && buf.len() >= 16 && buf[..8] == [0, 0, 0, 16, 0x04, 0xd2, 0x16, 0x2e] {
+                let pid = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                let _ = call(&bundle, "wire", vec![("bytes".into(), Value::Bytes(super::pgwire::encode_query(&format!("SELECT pg_cancel_backend({pid})"))))]);
+                return;
+            }
+            let (len, now_started) = complete(&buf, started);
+            if len == 0 {
+                continue;
+            }
+            started = now_started;
+            let messages: Vec<u8> = buf.drain(..len).collect();
+            let terminate = messages.last_chunk::<5>().is_some_and(|m| m == &[b'X', 0, 0, 0, 4]);
+            let reply = call(&bundle, "wire", vec![("bytes".into(), Value::Bytes(messages)), ("conn".into(), Value::Integer(conn as i64))]);
+            match reply {
+                Ok(bytes) => {
+                    if tcp.write_all(&bytes).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("bridge: connection {conn}: {e}");
+                    break;
+                }
+            }
+            if terminate {
+                return;
+            }
+        }
+        c.hang_up();
+    }
+
+    {
+        let bundle = Arc::clone(&bundle);
+        let next_conn = Arc::clone(&next_conn);
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let conn = next_conn.fetch_add(1, Ordering::Relaxed);
+                let bundle = Arc::clone(&bundle);
+                std::thread::spawn(move || serve(tcp, bundle, conn));
+            }
+        });
+    }
+    let schedule = std::env::var("LACHO_PG_ISOLATION_SCHEDULE").unwrap_or_else(|_| format!("{iso}/isolation_schedule"));
+    let mut cmd = std::process::Command::new(format!("{iso}/pg_isolation_regress"));
+    cmd.current_dir(&iso)
+        .args(["--use-existing", "--host=127.0.0.1", &format!("--port={port}"), "--dbname=template1"])
+        .arg(format!("--inputdir={iso}"))
+        .arg(format!("--outputdir={iso}/output_iso"))
+        .arg(format!("--schedule={schedule}"))
+        .env("PGSSLMODE", "disable")
+        .env("PGGSSENCMODE", "disable")
+        .env("PGPASSWORD", "lacho")
+        .env("PGUSER", "postgres")
+        .env("PGCONNECT_TIMEOUT", "30");
+    let out = cmd.output().expect("run pg_isolation_regress");
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        eprintln!("{line}");
+    }
+    eprintln!("{}", String::from_utf8_lossy(&out.stderr));
 }

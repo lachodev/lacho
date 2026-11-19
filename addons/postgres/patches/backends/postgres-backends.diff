@@ -1,3 +1,33 @@
+--- a/src/backend/Makefile
++++ b/src/backend/Makefile
+@@ -82,7 +82,7 @@
+ postgres: $(OBJS)
+ 	$(AR) rcs $(top_builddir)/libpgmain.a $(PGMAIN)
+ 	$(AR) rcs $(LIBPG) $(filter-out $(PGMAIN),$(call expand_subsys,$(ONLYOBJS)))
+-	$(CC) -r -o $(top_builddir)/libpgcore.o -Wl,--whole-archive $(PGCORE)
++	$(CC) -r -o $(top_builddir)/libpgcore.o -Wl,--wrap=sbrk -Wl,--whole-archive $(PGCORE)
+ 	$(AR) rcs $(LIBPGCORE) $(top_builddir)/libpgcore.o
+ 	COPTS="$(LOPTS)" $(CC) $(MAIN_MODULE) $(CFLAGS) $(LDFLAGS) -o $@ $(LIBPGCORE) $(top_builddir)/libpgmain.a $(LIBS)
+ endif
+@@ -96,7 +96,7 @@
+ postgres: $(OBJS)
+ 	$(AR) rcs $(top_builddir)/libpgmain.a $(PGMAIN)
+ 	$(AR) rcs $(LIBPG) $(filter-out $(PGMAIN),$(call expand_subsys,$(ONLYOBJS)))
+-	$(CC) -r -o $(top_builddir)/libpgcore.o -Wl,--whole-archive $(PGCORE)
++	$(CC) -r -o $(top_builddir)/libpgcore.o -Wl,--wrap=sbrk -Wl,--whole-archive $(PGCORE)
+ 	$(AR) rcs $(LIBPGCORE) $(top_builddir)/libpgcore.o
+ 	COPTS="$(LOPTS)" $(CC) $(MAIN_MODULE) $(CFLAGS) $(LDFLAGS) -nostartfiles -o $@ $(LIBPGCORE) $(top_builddir)/libpgmain.a $(LIBS)
+ 	mv $@ $@.wasi
+--- a/src/backend/access/transam/xact.c
++++ b/src/backend/access/transam/xact.c
+@@ -1761,7 +1761,6 @@
+ 	if (TransactionIdDidCommit(xid))
+ 		elog(PANIC, "cannot abort transaction %u, it was already committed",
+ 			 xid);
+-	else elog(WARNING, "# 1743: aborting transaction %u", xid);
+ 
+ 	/*
+ 	 * Are we using the replication origins feature?  Or, in other words, are
 --- a/src/backend/commands/async.c
 +++ b/src/backend/commands/async.c
 @@ -1651,7 +1651,7 @@
@@ -73,7 +103,7 @@
  SUBDIRS += win32
 --- a/src/backend/port/pgl_backend.c
 +++ b/src/backend/port/pgl_backend.c
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,369 @@
 +/*-------------------------------------------------------------------------
 + *
 + * pgl_backend.c
@@ -92,6 +122,7 @@
 +
 +#if defined(__wasi__)
 +
++#include <errno.h>
 +#include <signal.h>
 +#include <unistd.h>
 +
@@ -267,13 +298,40 @@
 +			if (sig != 0)
 +			{
 +				slot->pending |= ((uint32) 1 << sig);
-+				pgl_wake_slot(slot);
++				/*
++				 * A signal a process sends itself is handled before kill()
++				 * returns (pg_terminate_backend(pg_backend_pid()) ends the
++				 * statement that sent it, as there).
++				 */
++				if (slot == pgl_my_slot())
++					pgl_dispatch_signals();
++				else
++					pgl_wake_slot(slot);
 +			}
 +			return 0;
 +		}
 +	}
 +	errno = ESRCH;
 +	return -1;
++}
++
++/* The backends told to terminate that have not run since: bit pid. */
++uint32
++pgl_terminating(void)
++{
++	uint32		mask = 0;
++
++	if (pgl_shared == NULL)
++		return 0;
++	for (int i = 0; i < pgl_shared->nslots; i++)
++	{
++		PglProcSlot *slot = &pgl_shared->slots[i];
++
++		if (slot->pid > 0 && slot->pid < 32 &&
++			(slot->pending & ((uint32) 1 << SIGTERM)))
++			mask |= (uint32) 1 << slot->pid;
++	}
++	return mask;
 +}
 +
 +/* Run the handlers of the signals sent to this backend. */
@@ -347,6 +405,71 @@
 +
 +	pgl_alarm_check();
 +	pgl_dispatch_signals();
++}
++
++/*
++ * malloc's memory. A backend's heap is its own: when it exits, nothing points
++ * into it any more, and the host hands its pages to the next backend of the
++ * slot instead of growing the app's memory again. libpgcore is linked with
++ * --wrap=sbrk (src/backend/Makefile): malloc's calls to sbrk come here.
++ *
++ * Pages the host hands out are where it has them, not after the last ones.
++ * dlmalloc starts out taking each sbrk as an extension of the last one and
++ * does not check; after one sbrk fails it stops (disable_contiguous) and
++ * asks sbrk(n), then sbrk(0) for where those pages end. So a backend's first
++ * request fails, once.
++ */
++static bool pgl_heap_anywhere = false;
++
++void *__wrap_sbrk(intptr_t increment);
++
++void *
++__wrap_sbrk(intptr_t increment)
++{
++	int			at;
++
++	if (increment < 0)
++	{
++		errno = EINVAL;
++		return (void *) -1;
++	}
++	/* -1: the host keeps no account of this heap; else where it ends. */
++	at = lacho_engine_heap(0);
++	if (at == -1)
++	{
++		if (increment == 0)
++			return (void *) (__builtin_wasm_memory_size(0) * 65536);
++		return pgl_grow(increment);
++	}
++	if (increment == 0)
++		return (void *) (uintptr_t) at;
++	if (!pgl_heap_anywhere)
++	{
++		pgl_heap_anywhere = true;
++		errno = ENOMEM;
++		return (void *) -1;
++	}
++	increment = (increment + 65535) & ~(intptr_t) 65535;
++	at = lacho_engine_heap((int) increment);
++	if (at == 0 || at == -1)
++	{
++		errno = ENOMEM;
++		return (void *) -1;
++	}
++	return (void *) (uintptr_t) at;
++}
++
++void *
++pgl_grow(intptr_t bytes)
++{
++	size_t		old = __builtin_wasm_memory_grow(0, (bytes + 65535) / 65536);
++
++	if (old == (size_t) -1)
++	{
++		errno = ENOMEM;
++		return (void *) -1;
++	}
++	return (void *) (old * 65536);
 +}
 +
 +#endif							/* __wasi__ */
@@ -488,6 +611,46 @@
  
  		/* Free all smgr objects, as CheckpointerMain() normally would. */
  		smgrdestroyall();
+--- a/src/backend/tcop/postgres.c
++++ b/src/backend/tcop/postgres.c
+@@ -3581,6 +3581,15 @@
+ 	}
+ }
+ 
++#if defined(__wasi__)
++/*
++ * Lacho: bytes of the host's native stack this call into the engine has
++ * used, or INT_MAX when what is left of it is too little to go deeper.
++ */
++__attribute__((import_module("lacho_host"), import_name("engine_stack")))
++extern int	lacho_engine_stack(void);
++#endif
++
+ bool
+ stack_is_too_deep(void)
+ {
+@@ -3598,7 +3607,21 @@
+ 	if (stack_depth < 0)
+ 		stack_depth = -stack_depth;
+ 
++#if defined(__wasi__)
+ 	/*
++	 * Lacho: the frames of wasm code are on the host's native stack; this C
++	 * stack holds only what has its address taken (a deep recursion uses a
++	 * few bytes of it per level). The deeper of the two is the depth.
++	 */
++	{
++		long		native = lacho_engine_stack();
++
++		if (native > stack_depth)
++			stack_depth = native;
++	}
++#endif
++
++	/*
+ 	 * Trouble?
+ 	 *
+ 	 * The test on stack_base_ptr prevents us from erroring out if called
 --- a/src/backend/storage/ipc/dsm.c
 +++ b/src/backend/storage/ipc/dsm.c
 @@ -136,6 +136,10 @@
@@ -528,7 +691,17 @@
   * shared memory segment is re-attached, so that we can record the control
 --- a/src/backend/storage/ipc/dsm_impl.c
 +++ b/src/backend/storage/ipc/dsm_impl.c
-@@ -155,6 +155,137 @@
+@@ -59,6 +59,9 @@
+ #endif
+ 
+ #include "common/file_perm.h"
++#ifdef __wasi__
++#include "port/pgl_backend.h"
++#endif
+ #include "libpq/pqsignal.h"
+ #include "miscadmin.h"
+ #include "pgstat.h"
+@@ -155,6 +158,137 @@
   * silently return false.
   *-----
   */
@@ -605,7 +778,7 @@
 +				memset(fits->address, 0, request_size);
 +			else if (empty != NULL)
 +			{
-+				void	   *mem = sbrk(pages);
++				void	   *mem = pgl_grow(pages);
 +
 +				if (mem == (void *) -1)
 +				{
@@ -666,7 +839,7 @@
  bool
  dsm_impl_op(dsm_op op, dsm_handle handle, Size request_size,
  			void **impl_private, void **mapped_address, Size *mapped_size,
-@@ -164,6 +295,11 @@
+@@ -164,6 +298,11 @@
  	Assert((op != DSM_OP_CREATE && op != DSM_OP_ATTACH) ||
  		   (*mapped_address == NULL && *mapped_size == 0));
  
@@ -1159,7 +1332,7 @@
  #else
 --- a/src/include/port/pgl_backend.h
 +++ b/src/include/port/pgl_backend.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,91 @@
 +/*-------------------------------------------------------------------------
 + *
 + * pgl_backend.h
@@ -1196,6 +1369,19 @@
 +__attribute__((import_module("lacho_host"), import_name("engine_yield")))
 +extern void lacho_engine_yield(void);
 +
++/*
++ * Heap pages for this backend (malloc's sbrk), `bytes` a multiple of 64 KiB:
++ * their address, 0 when there are none. `bytes` 0: where the pages last
++ * handed out end. -1 either way when the host keeps no account of this
++ * backend's heap (then it grows the memory itself). The next backends get
++ * the pages of one that exited.
++ */
++__attribute__((import_module("lacho_host"), import_name("engine_heap")))
++extern int	lacho_engine_heap(int bytes);
++
++/* Pages of the memory that are nobody's heap (DSM segments, the host's). */
++extern void *pgl_grow(intptr_t bytes);
++
 +struct Latch;
 +struct LWLock;
 +
@@ -1224,6 +1410,7 @@
 +extern void pgl_wait(struct Latch *latch, long timeout_ms);
 +extern void pgl_wake_latch_owner(struct Latch *latch);
 +extern int	pgl_kill(int pid, int sig);
++extern uint32 pgl_terminating(void);
 +extern struct LWLock *pgl_checkpoint_lock(void);
 +
 +/* timeout.c */

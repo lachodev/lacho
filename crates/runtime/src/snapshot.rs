@@ -740,7 +740,7 @@ fn zero_pages(dst: &mut [u8]) {
 /// mapped over the range, as on other systems, stay a mapping of their own
 /// there: a wake with 512 gaps made 1,024 mappings of 1, and a process may
 /// have 65,530.
-fn unback(dst: &mut [u8]) {
+pub(crate) fn unback(dst: &mut [u8]) {
     if dst.is_empty() {
         return;
     }

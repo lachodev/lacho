@@ -115,6 +115,8 @@ pub struct AddonInstance {
     image_labels: std::collections::HashMap<String, i64>,
     /// Labels to put on this engine's next image, beside its own.
     extra_labels: Vec<(String, i64)>,
+    /// Pids the last wire call told to terminate (bit pid).
+    pg_terminating: u32,
 }
 
 /// Image label of a reader thread's stack top.
@@ -168,6 +170,7 @@ impl AddonInstance {
                 reader_stacks: Vec::new(),
                 image_labels: Default::default(),
                 extra_labels: Vec::new(),
+                pg_terminating: 0,
             });
         }
 
@@ -273,6 +276,7 @@ impl AddonInstance {
             reader_stacks: Vec::new(),
             image_labels: Default::default(),
             extra_labels: Vec::new(),
+            pg_terminating: 0,
         })
     }
 
@@ -840,9 +844,14 @@ impl AddonInstance {
         if let Some(gate) = &self.gate {
             gate.wait(std::time::Duration::from_secs(120))?;
         }
+        let _native = crate::native_stack::enter();
         let _turn = self.enter();
         self.store.data_mut().start_clock();
         let out = self.call_engine(request);
+        // Backends this statement told to terminate (pg_terminate_backend).
+        if let AddonAbi::Pglite(PgliteAbi { terminating: Some(f), .. }) = &self.abi {
+            self.pg_terminating = f.call(&mut self.store, ()).unwrap_or(0) as u32;
+        }
         self.store.data_mut().stop_clock();
         out
     }
@@ -1001,6 +1010,7 @@ impl AddonInstance {
             reader_stacks: Vec::new(),
             image_labels: Default::default(),
             extra_labels: Vec::new(),
+            pg_terminating: 0,
         };
         svc.join_backends(ctx);
         Ok(svc)
@@ -1027,26 +1037,112 @@ impl AddonInstance {
         let AddonAbi::Pglite(abi) = &self.abi else {
             return (Err(anyhow::anyhow!("not a postgres engine")), 0, After::Running);
         };
+        let _native = crate::native_stack::enter();
         let turn = self.store.data().turns.as_ref().map(|t| t.enter());
         if let Some(pg) = &self.store.data().pg {
             pg.shared.make_current(pg.slot);
         }
         self.store.data_mut().start_clock();
-        let result = pglite::forward_wire(&mut self.store, abi, bytes);
-        let after = if pglite::exited(&mut self.store, abi) {
-            After::Gone
-        } else if pglite::take_closed(&mut self.store, &self.instance, self.prefix) {
-            After::Closed
+        // A signal that came while it waited for these bytes, as a backend
+        // reading from its client takes it: a terminate ends it here.
+        let terminated = abi.idle_signals.as_ref().is_some_and(|f| f.call(&mut self.store, ()).is_ok_and(|s| s == 2));
+        let (result, after) = if terminated {
+            (Ok(super::backends::fatal("57P01", "terminating connection due to administrator command")), After::Gone)
         } else {
-            After::Running
+            // A trap leaves the backend's C state half undone: the pool
+            // takes it out of the cluster (an `Err` here).
+            let result = match pglite::forward_wire_trapped(&mut self.store, abi, bytes, false) {
+                Ok((_, Some(trap))) => Err(anyhow::anyhow!("the database backend trapped: {trap}")),
+                Ok((reply, None)) => Ok(reply),
+                Err(e) => Err(e),
+            };
+            let after = if pglite::exited(&mut self.store, abi) {
+                After::Gone
+            } else if pglite::take_closed(&mut self.store, &self.instance, self.prefix) {
+                After::Closed
+            } else {
+                After::Running
+            };
+            (result, after)
+        };
+        // Backends this call told to terminate, for the pool to end those
+        // that are idle.
+        self.pg_terminating = match (&after, &abi.terminating) {
+            (After::Gone, _) | (_, None) => 0,
+            (_, Some(f)) => f.call(&mut self.store, ()).unwrap_or(0) as u32,
         };
         self.store.data_mut().stop_clock();
         drop(turn);
         (result, self.store.data().ran_ns, after)
     }
 
+    /// Send `sig` to the backend with `pid`, as Postgres' `kill` does, from
+    /// this backend (it runs on its turn, as any call into it).
+    pub(super) fn pg_signal(&mut self, pid: i32, sig: i32) -> Result<i32> {
+        let _turn = self.enter();
+        let name = format!("{}pgl_signal", self.prefix);
+        let signal = self
+            .instance
+            .get_typed_func::<(i32, i32), i32>(&mut self.store, &name)
+            .wt()
+            .with_context(|| format!("{name} is not exported"))?;
+        signal.call(&mut self.store, (pid, sig)).wt().context("pgl_signal")
+    }
+
     /// End this attached backend: abort its transaction and give its
     /// `PGPROC` back. Nothing may run in it afterwards.
+    /// Run this backend on the C stack whose top is `top` (it grows down).
+    /// Between two calls only: no frame is on the stack it leaves.
+    pub(super) fn pg_use_stack(&mut self, top: usize) -> Result<()> {
+        // On a woken app, after its memory image is in place.
+        if let Some(gate) = &self.gate {
+            gate.wait(std::time::Duration::from_secs(120))?;
+        }
+        let _turn = self.enter();
+        let name = format!("{}__stack_pointer", self.prefix);
+        let top = i32::try_from(top).context("postgres stack above 2 GiB")?;
+        self.instance
+            .get_global(&mut self.store, &name)
+            .with_context(|| format!("{name} is not exported"))?
+            .set(&mut self.store, wasmtime::Val::I32(top))
+            .wt()
+            .with_context(|| format!("set {name}"))?;
+        // Postgres measures its stack depth from here (max_stack_depth).
+        let name = format!("{}pgl_stack_rebase", self.prefix);
+        self.instance
+            .get_typed_func::<(), ()>(&mut self.store, &name)
+            .wt()
+            .with_context(|| format!("{name} is not exported"))?
+            .call(&mut self.store, ())
+            .wt()
+            .context("pgl_stack_rebase")
+    }
+
+    /// Pids the last call told to terminate (bit pid), if they have not
+    /// run since.
+    pub(super) fn take_terminating(&mut self) -> u32 {
+        std::mem::take(&mut self.pg_terminating)
+    }
+
+    /// This idle backend takes the signals sent to it. `true` when that
+    /// ended it.
+    pub(super) fn pg_idle_signals(&mut self) -> bool {
+        let _turn = self.enter();
+        let AddonAbi::Pglite(abi) = &self.abi else { return false };
+        abi.idle_signals.as_ref().is_some_and(|f| f.call(&mut self.store, ()).is_ok_and(|s| s == 2))
+    }
+
+    /// Put back the settings its last client set at startup. `false` when
+    /// one could not be.
+    pub(super) fn pg_client_reset(&mut self) -> bool {
+        let _turn = self.enter();
+        let AddonAbi::Pglite(abi) = &self.abi else { return true };
+        match &abi.client_reset {
+            Some(f) => f.call(&mut self.store, ()).is_ok_and(|ok| ok == 1),
+            None => true,
+        }
+    }
+
     pub(super) fn pg_exit(&mut self) {
         let _turn = self.enter();
         pglite::backend_exit(&mut self.store, &self.instance, self.prefix);
@@ -1170,6 +1266,34 @@ pub(super) fn link_engine_host(linker: &mut Linker<AddonStoreState>) -> Result<(
         )
         .wt()
         .context("link engine_wake")?;
+    // `engine_heap(bytes)`: malloc's pages for an attached backend, from the
+    // pages of one that exited when there are; 0 when there is no memory.
+    // `engine_heap(0)`: where its pages last handed out end. -1: the engine
+    // keeps no account with the host (the leader, an engine with one
+    // backend) and grows the memory itself.
+    linker
+        .func_wrap("lacho_host", "engine_heap", |caller: wasmtime::Caller<'_, AddonStoreState>, bytes: i32| -> i32 {
+            match &caller.data().pg {
+                Some(pg) if pg.slot > 0 && bytes == 0 => pg.shared.heap_end(pg.slot) as i32,
+                Some(pg) if pg.slot > 0 && bytes > 0 => match pg.shared.heap_take(pg.slot, bytes as usize) {
+                    Ok(at) => at as i32,
+                    Err(e) => {
+                        tracing::warn!("postgres backend {}: no heap pages: {e:#}", pg.slot);
+                        0
+                    }
+                },
+                _ => -1,
+            }
+        })
+        .wt()
+        .context("link engine_heap")?;
+    // `engine_stack()`: how deep the engine is on the host's native stack,
+    // where its wasm frames are (its own C stack holds little of them):
+    // bytes used by this call, or i32::MAX when the room left is too little.
+    linker
+        .func_wrap("lacho_host", "engine_stack", || -> i32 { crate::native_stack::used() })
+        .wt()
+        .context("link engine_stack")?;
     link_slow_file_calls(linker)
 }
 

@@ -22,7 +22,7 @@ index b5f9907..80dfdb0 100755
 +            COPTS="$LOPTS" ${CC} ${CC_PGLITE} -ferror-limit=1 \
 +             -Wl,--import-memory -Wl,--export-memory \
 +             -Wl,--global-base=${GLOBAL_BASE_B} -Wl,--export=__heap_base -Wl,--export=__heap_end \
-+             -Wl,--export=__data_end -o ${PG_DIST}/pglite.wasi \
++             -Wl,--export=__data_end -Wl,--export=__stack_pointer -o ${PG_DIST}/pglite.wasi \
               -nostartfiles ${PGINC} ${BUILD_PATH}/pglite.o \
               ${BUILD_PATH}/sdk_port-wasi.o \
               $LINKER $LIBPGCORE \

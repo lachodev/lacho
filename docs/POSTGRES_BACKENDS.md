@@ -47,13 +47,42 @@ their glue `pg_main.c`, `interactive_one.c`); names still say pglite.
 
 ```
 module data (read-only)            same for every backend
-private static range (669 KiB)     .data, .bss, C stack, first heap page:
-  pgl_private_start .. __heap_end  one copy in place, the others parked
+private static range (669 KiB)     .data, .bss, module C stack, first heap
+  pgl_private_start .. __heap_end  page: one copy in place, the others parked
 pages from memory.grow             each run belongs to whoever grew it:
-                                   a backend's heap, the shared segment,
-                                   dynamic shared memory segments, the
-                                   wire buffer (pgl_cma), parking areas
+                                   a backend's heap, its C stack (3 MiB), the
+                                   shared segment, dynamic shared memory
+                                   segments, the wire buffer (pgl_cma),
+                                   parking areas
 ```
+
+Each backend, the leader too, runs on a C stack of its own (`STACK_BYTES`,
+3 MiB), not swapped: the host sets the engine's exported `__stack_pointer`
+between two calls and `pgl_stack_rebase` makes it Postgres' reference point
+for `max_stack_depth` (2MB, in `LOW_GUC`). The module's own 128 KiB stack
+only boots the leader. The image labels keep each slot's stack
+(`pg.stack.N`); a woken backend's stack pointer and reference point come back
+with its globals and the memory, and nothing runs at wake for it (the memory
+image is not in place yet then). A backend of an older image, without a
+stack of its own, moves to one before its next statement. Before, every
+backend ran on that 128 KiB, directly
+above the module's static data, and `stack_base_ptr` was never set: Postgres
+checked no depth at all, and a recursion (100 nested PL/pgSQL calls with
+exception blocks) ran off the stack into the static data.
+
+Wasm frames live on the host thread's native stack, which holds far more of a
+recursion than the C stack (1600 PL/pgSQL levels use under 100 kB of the C
+stack). `stack_is_too_deep` also asks the host (`lacho_host.engine_stack`,
+`native_stack.rs`) how much native stack the call has used, and is told it is
+too deep when less than 512 KiB is left before Wasmtime's limit
+(`WASM_STACK_MAX`, 8 MiB) or the thread's own end. A runaway recursion gets
+`54001 stack depth limit exceeded`, as from Postgres, instead of a trap (or,
+on a 2 MiB thread, the host process aborting on a stack overflow).
+
+A trap that still happens takes the backend out of the cluster and tells its
+client (`XX000`, FATAL); on the leader the statement gets an `XX000` error.
+Before, the trap was cleared and the client got `ReadyForQuery` as if the
+statement had succeeded, with the backend's C state half undone.
 
 The module is linked at one address, so all backends have their static
 memory at the same place. Only the backend whose turn it is has its range in
@@ -91,8 +120,14 @@ their own wire files `.s.PGSQL.5432-N.*`).
   - `pg_usleep` sleeps in the host.
 - Signals: a slot per `PGPROC` in shared memory (`pgl_backend.c`) with the
   pending signals and a wake counter. `kill()` sets the bit and wakes the
-  target; it runs the handler at its next interrupt check, wait, or wire
-  call. This gives `pg_cancel_backend`, `pg_terminate_backend`, `NOTIFY` and
+  target; it runs the handler at its next interrupt check or wait. A signal
+  a backend sends itself runs its handler before `kill()` returns. A backend
+  between two calls takes its signals as one waiting for its client does
+  (`pgl_idle_signals`): a cancel is dropped, a terminate ends it. The host
+  does that at the start of each call, and right after any call that left a
+  terminate pending (`pgl_terminating`) for the idle backends it names, so
+  `pg_terminate_backend` of an idle session gives its locks back at once.
+  This gives `pg_cancel_backend`, `pg_terminate_backend`, `NOTIFY` and
   procsignal barriers.
 - Timeouts: `timeout.c` keeps its deadlines; the nearest one is checked at
   interrupt checks and around waits (`pgl_alarm_check`), and a wait never
@@ -109,6 +144,19 @@ runs with them. The engine's command line (`WASM_PGOPTS`) wins over the file
 for the settings it names: shared_buffers, work_mem, temp_buffers,
 wal_buffers, min_wal_size. Backends start with Postgres' default
 `search_path` (`"$user", public`).
+
+The settings of a client's startup packet apply, as `process_startup_options`
+applies them (`pgl_apply_startup_options`): `DateStyle`, `TimeZone`,
+`application_name`, `options` (`-c name=value`) and any other setting, with
+`RESET` going back to them. A bad one ends the connection (`42704`,
+`22023`). `user` and `database` are not settings: one user, one database.
+When the connection is over the backend puts back what its client set
+(`pgl_client_reset`), so the next connection starts from the server's
+settings. Before, the packet was not read (`ProcessStartupPacket` is a stub).
+
+Going idle, a backend reports its statistics to shared memory and its state
+to `pg_stat_activity`, as `PostgresMain` does. Before, statistics reached the
+others only when a backend exited.
 
 The leader writes the settings a new session of it gets
 (`global/config_exec_params`); an attached backend starts from those, not
@@ -155,6 +203,14 @@ Run on the final code unless noted.
 | a slow query shares the engine: fast queries on another connection answer meanwhile, worst under 500 ms | `a_slow_query_shares_the_engine_with_other_connections` |
 | Terminate and hang-up reset the session (open transaction rolled back, prepared statements and settings gone); the backend serves the next connection | `a_closed_connection_gives_its_backend_to_the_next_one` |
 | `pg_terminate_backend`: `57P01` to its client, its transaction and locks gone, the connection carries on with a new backend | `a_terminated_backend_leaves_and_its_connection_gets_a_new_one` |
+| `pg_terminate_backend` of an idle session in a transaction: a waiter on its row lock goes on at once | `an_idle_backend_told_to_terminate_lets_go_of_its_locks_at_once` |
+| a cancel sent to an idle backend cancels nothing later | `a_cancel_sent_to_an_idle_backend_cancels_nothing` |
+| a backend that cancels or terminates itself takes it in that statement | `a_backend_that_signals_itself_takes_the_signal_at_once` |
+| startup packet settings apply, `RESET` returns to them, the next connection on the backend does not inherit them | `startup_settings_apply_and_stay_with_their_connection` |
+| a bad startup setting ends the connection | `a_bad_startup_setting_ends_the_connection` |
+| runaway recursion (PL/pgSQL and SQL functions) ends in `54001`; nothing else is overwritten | `runaway_recursion_ends_in_an_error` (on the engine before: no error at all) |
+| a hundred nested PL/pgSQL calls with exception blocks (isolation's `subxid-overflow`) | `a_hundred_nested_calls_with_subtransactions_run` (on the engine before: `24000` at COMMIT) |
+| the native-stack count, nested calls, a thread near its end | `native_stack::tests` |
 | `53300` past the last backend, served again once one closes | `connections_past_the_last_backend_are_refused` |
 | `NOTIFY` reaches a listening connection | `notify_reaches_a_listening_connection` |
 | a backend that exited is replaced in its slot at once (before: the new one attached on the dead one's static memory and trapped) | `an_exited_backend_is_replaced_in_its_slot_at_once` (fails on the code before) |
@@ -198,22 +254,37 @@ pid 0, invisible in `pg_stat_activity`); timeouts were switched off.
 - **Parallel execution.** Backends take turns: one core for Postgres per app
   (stage 2 in the history below). A slow query shares time with a fast one;
   it does not run beside it.
-- **Load.** No concurrency or stress run beyond the tests above (up to 8
-  backends, a few hundred statements). Postgres' own isolation suite
-  (`src/test/isolation`) has not been run against the pool.
+- **Postgres' isolation suite** (`src/test/isolation`, 117 specs, through
+  the ignored test `postgres_isolation_suite`): 99 passed before the fixes
+  above. What still differs, by cause:
+  - NOTICEs of a session waiting on a lock arrive when its call returns, so
+    their order against other sessions' output differs (`eval-plan-qual*`,
+    `insert-conflict-specconflict`). The `wire` call answers once.
+  - Plans differ from a stock server's (`merge-join`, `merge-update` row
+    order, `eval-plan-qual`): not investigated; this cluster's settings
+    (`shared_buffers`, `autovacuum = off`) differ.
+  - `deadlock-hard` needs 9 connections: 8 backends (`MAX_BACKENDS`).
+  - `intra-grant-inplace-db` names a database `isolation_regression`: one
+    database.
+  - `deadlock-parallel`: no parallel workers.
+  - `reindex-concurrently*`, `reindex-schema`, `multiple-cic`: `REINDEX` /
+    `CREATE INDEX CONCURRENTLY` waited past the step timeout. Not
+    investigated yet.
+  - `stats`: function call counts were 0 (statistics never flushed while
+    idle, fixed above); to be rerun.
+- **Statistics of an idle backend** flushed within a second of its last
+  flush wait for its next statement: there is no idle timer.
 - **A backend asleep on a lock blocks sleep**: the app does not sleep until
   that wait ends (lock holders are other connections of the same app, so the
   app is busy anyway). Not tested with a client that holds a lock and goes
   idle for hours.
-- **Time zones.** The build ships no time zone database
-  (`share/postgresql/timezone`): only GMT and fixed offsets work, and
-  `SET TIME ZONE 'Europe/Istanbul'` fails. The host sets GMT.
 - **`pg_reload_conf()`** is not wired: a setting changed in the file applies
   at the next restart, not at a reload.
-- **Memory of an exited backend.** The next backend of the slot starts a new
-  heap; the old one's pages (about 1.15 MiB, measured over 20 exits) stay in
-  the app's memory and its image until a cold restart. A closed connection
-  costs nothing: its backend is reset and reused.
+- **One-backend engines** (the sibling build, no pool) still run on the
+  module's 128 KiB stack with no depth reference point.
+- **Other engines' native stacks.** The host's worker threads have 2 MiB
+  stacks and Wasmtime allows 8 MiB: a deep recursion in SQLite or Valkey can
+  still overflow a worker thread (Postgres stops itself first).
 - **Valkey and SQLite** are unchanged.
 - The spike driver's checks run on one thread; the host's turn hand-off is
   covered by the tests above, not by the driver.

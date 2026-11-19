@@ -1,9 +1,10 @@
 --- a/pglite-wasm/interactive_one.c
 +++ b/pglite-wasm/interactive_one.c
-@@ -17,10 +17,18 @@
+@@ -16,11 +16,19 @@
+ volatile int cma_wsize = 0;
  volatile int cma_rsize = 0;  // also defined in postgres.c for pqcomm
  volatile bool sockfiles = false; // also defined in postgres.c for pqcomm
- 
++
 +#if defined(__wasi__)
 +/* Lacho: the transfer zone is allocated on first use (pqcomm.c). */
 +extern char *pgl_cma;
@@ -11,7 +12,7 @@
 +extern void pgl_cma_init(void);
 +extern void pgl_dispatch_signals(void);
 +#endif
-+
+ 
  __attribute__((export_name("get_buffer_size")))
  int
  get_buffer_size(int fd) {
@@ -29,19 +30,254 @@
      return (int)(&pgl_cma[0]) + ( get_buffer_size(fd) *fd);
  #else
      return 1 + ( get_buffer_size(fd) *fd);
-@@ -371,6 +379,11 @@
+@@ -293,7 +301,212 @@
+     }
+     pq_endmsgread();
  }
++
++#if defined(__wasi__)
++#include "utils/guc_tables.h"
++
++/*
++ * Lacho: the settings of the startup packet (name, value, ...), as
++ * ProcessStartupPacket() keeps them in port->guc_options, applied once the
++ * client is authenticated. "options" is the command line switches.
++ */
++static List *pgl_startup_opts = NIL;
+ 
++/* The settings of this backend before any client changed them. */
++typedef struct PglBaseline
++{
++	char	   *name;
++	char	   *value;
++} PglBaseline;
++static PglBaseline *pgl_baseline = NULL;
++static int	pgl_nbaseline = 0;
++
++/* Read the startup packet: its settings, not who connects to what. */
++static void
++pgl_read_startup_packet(void)
++{
++	uint32		len_n;
++	int32		len;
++	int32		proto;
++	char	   *buf;
++	int			offset;
++
++	list_free_deep(pgl_startup_opts);
++	pgl_startup_opts = NIL;
++
++	pq_startmsgread();
++	if (pq_getbytes((char *) &len_n, 4) == EOF)
++	{
++		pq_endmsgread();
++		return;
++	}
++	len = (int32) pg_ntoh32(len_n);
++	if (len < 8 || len > MAX_STARTUP_PACKET_LENGTH)
++	{
++		pq_endmsgread();
++		return;
++	}
++	len -= 4;
++	buf = palloc0(len + 1);
++	if (pq_getbytes(buf, len) == EOF)
++	{
++		pq_endmsgread();
++		pfree(buf);
++		return;
++	}
++	/* What else came in this transfer, as discard_input() would read it. */
++	for (int i = len + 4; i < cma_rsize; i++)
++		pq_getbyte();
++	pq_endmsgread();
++
++	memcpy(&proto, buf, 4);
++	proto = (int32) pg_ntoh32(proto);
++	if (PG_PROTOCOL_MAJOR(proto) != 3)
++	{
++		pfree(buf);
++		return;
++	}
++	offset = 4;
++	while (offset < len)
++	{
++		char	   *name = buf + offset;
++		char	   *value;
++		int			valoffset;
++
++		if (*name == '\0')
++			break;
++		valoffset = offset + strlen(name) + 1;
++		if (valoffset >= len)
++			break;
++		value = buf + valoffset;
++		offset = valoffset + strlen(value) + 1;
++		/* One database and one user: those are not settings. */
++		if (strcmp(name, "database") == 0 || strcmp(name, "user") == 0 ||
++			strcmp(name, "replication") == 0 || strncmp(name, "_pq_.", 5) == 0)
++			continue;
++		{
++			MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
++
++			pgl_startup_opts = lappend(pgl_startup_opts, pstrdup(name));
++			pgl_startup_opts = lappend(pgl_startup_opts, pstrdup(value));
++			MemoryContextSwitchTo(old);
++		}
++	}
++	pfree(buf);
++}
++
++/* Inside a transaction: the reset values every client starts from. */
++static void
++pgl_note_baseline(bool am_superuser)
++{
++	struct config_generic **vars;
++	int			n;
++
++	if (pgl_baseline != NULL)
++		return;
++	vars = get_guc_variables(&n);
++	pgl_baseline = MemoryContextAllocZero(TopMemoryContext, Max(n, 1) * sizeof(PglBaseline));
++	for (int i = 0; i < n; i++)
++	{
++		struct config_generic *rec = vars[i];
++		const char *value;
++
++		if (rec->context < PGC_SU_BACKEND)
++			continue;			/* no client sets these */
++		if ((rec->flags & GUC_SUPERUSER_ONLY) && !am_superuser)
++			continue;			/* nor these, then */
++		value = GetConfigOptionResetString(rec->name);
++		if (value == NULL)
++			continue;
++		pgl_baseline[pgl_nbaseline].name = MemoryContextStrdup(TopMemoryContext, rec->name);
++		pgl_baseline[pgl_nbaseline].value = MemoryContextStrdup(TopMemoryContext, value);
++		pgl_nbaseline++;
++	}
++}
++
++/*
++ * The settings of the startup packet, as process_startup_options() applies
++ * them. As there, a bad one ends the connection (FATAL).
++ */
++static void
++pgl_apply_startup_options(void)
++{
++	sigjmp_buf *save = PG_exception_stack;
++	GucContext	gucctx;
++	ListCell   *lc;
++	bool		am_superuser;
++
++	if (pgl_startup_opts == NIL)
++		return;
++	/* As in InitPostgres(): an ERROR here is FATAL. */
++	PG_exception_stack = NULL;
++	StartTransactionCommand();
++	am_superuser = superuser();
++	gucctx = am_superuser ? PGC_SU_BACKEND : PGC_BACKEND;
++	pgl_note_baseline(am_superuser);
++
++	/* The command line switches first, then the settings. */
++	for (int pass = 0; pass < 2; pass++)
++	{
++		for (lc = list_head(pgl_startup_opts); lc != NULL;)
++		{
++			char	   *name = lfirst(lc);
++			char	   *value;
++
++			lc = lnext(pgl_startup_opts, lc);
++			value = lfirst(lc);
++			lc = lnext(pgl_startup_opts, lc);
++
++			if ((strcmp(name, "options") == 0) != (pass == 0))
++				continue;
++			if (pass == 0)
++			{
++				int			maxac = 2 + (strlen(value) + 1) / 2;
++				char	  **av = (char **) palloc(maxac * sizeof(char *));
++				int			ac = 0;
++
++				av[ac++] = "postgres";
++				pg_split_opts(av, &ac, value);
++				av[ac] = NULL;
++				(void) process_postgres_switches(ac, av, gucctx, NULL);
++			}
++			else
++				SetConfigOption(name, value, gucctx, PGC_S_CLIENT);
++		}
++	}
++	CommitTransactionCommand();
++	PG_exception_stack = save;
++	list_free_deep(pgl_startup_opts);
++	pgl_startup_opts = NIL;
++}
++
++/*
++ * The client of this backend is gone: what it set at startup is undone, so
++ * the next one starts from the same settings (RESET goes back to them).
++ * Run after the session is reset, outside a transaction. 0 when a setting
++ * could not be put back.
++ */
++__attribute__((export_name("pgl_client_reset")))
++int
++pgl_client_reset(void)
++{
++	int			ok = 1;
++
++	for (int i = 0; i < pgl_nbaseline; i++)
++	{
++		struct config_generic *rec = find_option(pgl_baseline[i].name, false, true, LOG);
++
++		if (rec == NULL || rec->reset_source != PGC_S_CLIENT)
++			continue;
++		if (set_config_option(pgl_baseline[i].name, pgl_baseline[i].value,
++							  PGC_SU_BACKEND, PGC_S_CLIENT, GUC_ACTION_SET,
++							  true, LOG, false) <= 0)
++			ok = 0;
++	}
++	return ok;
++}
++#endif
++
+ void
+ startup_auth() {
+     /* code is in handshake/auth domain so read whole msg now */
+@@ -306,7 +519,11 @@
+         sf_connected++;
+         PDEBUG("# 273: sending auth request");
+         //ClientAuthentication(MyProcPort);
++#if defined(__wasi__)
++        pgl_read_startup_packet();
++#else
+         discard_input();
++#endif
+ 
+ ClientAuthInProgress = true;
+         md5Salt[0]=0x01;
+@@ -347,6 +564,9 @@
+         discard_input();
+     }
+     ClientAuthInProgress = false;
++#if defined(__wasi__)
++    pgl_apply_startup_options();
++#endif
+ 
+     {
+         StringInfoData buf;
+@@ -372,6 +592,11 @@
  
  extern void pg_startcma();
-+
+ 
 +/* Lacho: the wire input of the call in progress. A backend that exits in the
 +   middle of a call never reaches the close below: its exit hook closes it,
 +   or its descriptor stays in the app's file table. */
 +static FILE *pgl_wire_in = NULL;
- 
++
  __attribute__((export_name("interactive_one"))) void
  interactive_one() {
-@@ -383,6 +396,12 @@
+     int	peek = -1;  /* preview of firstchar with no pos change */
+@@ -383,6 +608,12 @@
      FILE *fp = NULL;
      int packetlen;
  
@@ -54,7 +290,38 @@
      bool had_notification = notifyInterruptPending;
      bool notified = false;
      // send_ready_for_query = false;
-@@ -451,7 +470,6 @@
+@@ -433,14 +664,30 @@
+ 
+ 		if (IsAbortedTransactionBlockState()) {
+ 			PDEBUG("@@@@ TODO 403: idle in transaction (aborted)");
++#if defined(__wasi__)
++			pgstat_report_activity(STATE_IDLEINTRANSACTION_ABORTED, NULL);
++#endif
+ 		}
+ 		else if (IsTransactionOrTransactionBlock()) {
+ 			PDEBUG("@@@@ TODO 406: idle in transaction");
++#if defined(__wasi__)
++			pgstat_report_activity(STATE_IDLEINTRANSACTION, NULL);
++#endif
+ 		} else {
+ 			if (notifyInterruptPending) {
+ 				ProcessNotifyInterrupt(false);
+                 notified = true;
+             }
++#if defined(__wasi__)
++			/*
++			 * Lacho: as PostgresMain() does going idle, the statistics of what
++			 * ran go to shared memory for the other backends to see. Too soon
++			 * after the last flush, they wait for the next time it is idle
++			 * (there is no idle timer here to flush them later).
++			 */
++			(void) pgstat_report_stat(false);
++			pgstat_report_activity(STATE_IDLE, NULL);
++#endif
+         }
+         send_ready_for_query = false;
+     }
+@@ -451,7 +698,6 @@
      //  temp fix for -O0 but less efficient than literal
      #define IO ((char *)(1+(int)cma_port))
  #elif defined(__wasi__)
@@ -62,7 +329,7 @@
      #define IO (&pgl_cma[0])
  #else
      #define IO ((char *)(1))
-@@ -481,7 +499,7 @@
+@@ -481,7 +727,7 @@
          }
      } else {
          fp = fopen(PGS_IN, "r");
@@ -71,7 +338,7 @@
          // read file in socket buffer for SocketBackend to consumme.
          if (fp) {
              fseek(fp, 0L, SEEK_END);
-@@ -540,7 +558,7 @@
+@@ -540,7 +786,7 @@
                  firstchar = peek;
                  goto incoming;
              } // wire msg
@@ -80,7 +347,7 @@
          } // fp data read
  
          // is it REPL in cma ?
-@@ -697,7 +715,7 @@
+@@ -697,7 +943,7 @@
  
                  if (sockfiles) {
  #if PGDEBUG
@@ -89,7 +356,7 @@
  #endif
                      rename(PGS_OLOCK, PGS_OUT);
                  }
-@@ -725,7 +743,7 @@
+@@ -725,7 +971,7 @@
          if (SOCKET_DATA>0) {
                  puts("# 686: socket has data");
              if (sockfiles)
@@ -98,7 +365,7 @@
          } else {
  // TODO: dedup 723
              if (sockfiles) {
-@@ -742,6 +760,7 @@
+@@ -742,6 +988,7 @@
      /* always FD CLEANUP */
      if (fp) {
          fclose(fp);
@@ -106,7 +373,7 @@
          unlink(PGS_IN);
      }
  
-@@ -764,7 +783,6 @@
+@@ -764,7 +1011,6 @@
   * Same contract as the host import: 0 ok, 2 = out too small (*n_out = need,
   * caller retries with the same request and a bigger buffer; the reply is
   * kept, the query does not run twice), -1 = bad args. */
@@ -114,7 +381,7 @@
  static char *lacho_pending = NULL;
  static int lacho_pending_len = 0;
  static int lacho_pending_id = -1;
-@@ -796,6 +814,7 @@
+@@ -796,6 +1042,7 @@
          lacho_pending = NULL;
      }
      /* request + 2-byte gap must fit the CMA zone */
@@ -236,7 +503,7 @@
                   (!am_walsender) ? INIT_PG_LOAD_SESSION_LIBS : 0,
 --- a/pglite-wasm/pgl_attach.c
 +++ b/pglite-wasm/pgl_attach.c
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,399 @@
 +/*
 + * Lacho: more than one backend on one shared memory.
 + *
@@ -352,7 +619,7 @@
 +
 +	if (n <= 0)
 +		return 0;
-+	mem = sbrk((intptr_t) n * 65536);
++	mem = pgl_grow((intptr_t) n * 65536);
 +	return mem == (void *) -1 ? 0 : (int) mem;
 +}
 +
@@ -362,6 +629,48 @@
 +pgl_signal(int pid, int sig)
 +{
 +	return pgl_kill(pid, sig);
++}
++
++/*
++ * This backend runs on a stack the host gave it (it set __stack_pointer):
++ * stack depth is measured from there. Called on that stack, between two
++ * calls, before anything runs on it.
++ */
++__attribute__((export_name("pgl_stack_rebase")))
++void
++pgl_stack_rebase(void)
++{
++	(void) set_stack_base();
++}
++
++/* The pids told to terminate that have not run since (bit pid). */
++__attribute__((export_name("pgl_terminating")))
++int
++pgl_terminating_pids(void)
++{
++	return (int) pgl_terminating();
++}
++
++/*
++ * Between two messages, as a backend waiting for its client reads them: a
++ * cancel has no statement to cancel, a terminate ends the backend (its
++ * transaction is aborted, its locks and PGPROC go back). Returns its state
++ * (2 when it is gone). Other signals are handled when it runs next.
++ */
++__attribute__((export_name("pgl_idle_signals")))
++int
++pgl_idle_signals(void)
++{
++	if (!pgl_attached_backend || pgl_backend_state != 1)
++		return pgl_backend_state;
++	pgl_dispatch_signals();
++	QueryCancelPending = false;
++	if (ProcDiePending)
++	{
++		pgStatSessionEndCause = DISCONNECT_KILLED;
++		proc_exit(1);
++	}
++	return pgl_backend_state;
 +}
 +
 +/*
