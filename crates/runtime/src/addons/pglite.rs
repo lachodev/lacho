@@ -794,34 +794,34 @@ fn seed_prefix(src: &Path, dest: &Path) -> Result<()> {
     copy_tree(src, dest)
 }
 
-/// The time zone database (`share/postgresql/timezone`), hard-linked from the
-/// toolchain prefix: the files are read only, and every app shares them.
+/// The time zone database (`share/postgresql/timezone`), copied from the
+/// toolchain prefix: 1.3 MB of the app's own. Postgres can write anywhere in
+/// its app's directory (`COPY ... TO`), so a file there that other apps also
+/// had (a hard link) could be changed for all of them by one.
 fn ensure_timezones(src_prefix: &Path, dest_prefix: &Path) -> Result<()> {
     let tail = Path::new("share").join("postgresql").join("timezone");
     let (src, dest) = (src_prefix.join(&tail), dest_prefix.join(&tail));
-    if !src.is_dir() || dest.join("UTC").is_file() {
+    if !src.is_dir() || is_own_file(&dest.join("UTC")) {
         return Ok(());
     }
     let partial = dest.with_extension("partial");
     let _ = fs::remove_dir_all(&partial);
-    link_tree(&src, &partial)?;
+    copy_tree(&src, &partial)?;
     let _ = fs::remove_dir_all(&dest);
     fs::rename(&partial, &dest).with_context(|| format!("install {}", dest.display()))
 }
 
-/// `copy_tree` with hard links, falling back to a copy across file systems.
-fn link_tree(src: &Path, dest: &Path) -> Result<()> {
-    fs::create_dir_all(dest)?;
-    for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
-        let entry = entry?;
-        let (from, to) = (entry.path(), dest.join(entry.file_name()));
-        if from.is_dir() {
-            link_tree(&from, &to)?;
-        } else if fs::hard_link(&from, &to).is_err() {
-            fs::copy(&from, &to).with_context(|| format!("copy {} → {}", from.display(), to.display()))?;
-        }
+/// `path` is a file under no other name: not one an app was given as a hard
+/// link to the toolchain's.
+fn is_own_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.is_file() && meta.nlink() == 1
     }
-    Ok(())
+    #[cfg(not(unix))]
+    meta.is_file()
 }
 
 /// Copy SQL-only extension stubs (e.g. pgcrypto) from the toolchain prefix.
@@ -889,27 +889,40 @@ mod tests {
     use lacho_addon_protocol::{encode_call, Call, Reply};
     use wasmtime::{Config, Engine, Module, Store};
 
-    /// An app seeded before the prefix had time zones gets them, as links to
-    /// the toolchain's files (no copy per app).
+    /// An app seeded before the prefix had time zones gets them, as files of
+    /// its own: writing one changes nothing outside the app. An app that was
+    /// given links to the toolchain's files gets its own copies in their place.
     #[test]
-    fn an_app_seeded_before_gets_the_time_zones_linked() {
+    fn an_app_seeded_before_gets_time_zones_of_its_own() {
         let root = std::env::temp_dir().join(format!("lacho-pg-tz-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let (src, dest) = (root.join("prefix"), root.join("app"));
-        fs::create_dir_all(src.join("share/postgresql/timezone/Europe")).unwrap();
-        fs::write(src.join("share/postgresql/timezone/UTC"), b"TZif-utc").unwrap();
-        fs::write(src.join("share/postgresql/timezone/Europe/Istanbul"), b"TZif-ist").unwrap();
+        let zones = Path::new("share/postgresql/timezone");
+        fs::create_dir_all(src.join(zones).join("Europe")).unwrap();
+        fs::write(src.join(zones).join("UTC"), b"TZif-utc").unwrap();
+        fs::write(src.join(zones).join("Europe/Istanbul"), b"TZif-ist").unwrap();
         fs::create_dir_all(dest.join("share/postgresql")).unwrap();
         ensure_timezones(&src, &dest).unwrap();
         ensure_timezones(&src, &dest).unwrap();
-        let ist = dest.join("share/postgresql/timezone/Europe/Istanbul");
+        let ist = dest.join(zones).join("Europe/Istanbul");
         assert_eq!(fs::read(&ist).unwrap(), b"TZif-ist");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let (a, b) = (fs::metadata(&ist).unwrap(), fs::metadata(src.join("share/postgresql/timezone/Europe/Istanbul")).unwrap());
-            assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()), "a link, not a copy");
+        fs::write(&ist, b"written by the app").unwrap();
+        fs::write(dest.join(zones).join("UTC"), b"written by the app").unwrap();
+        assert_eq!(fs::read(src.join(zones).join("Europe/Istanbul")).unwrap(), b"TZif-ist");
+        assert_eq!(fs::read(src.join(zones).join("UTC")).unwrap(), b"TZif-utc");
+
+        // An app whose zones are links to the toolchain's files.
+        let linked = root.join("linked");
+        fs::create_dir_all(linked.join(zones).join("Europe")).unwrap();
+        for zone in ["UTC", "Europe/Istanbul"] {
+            fs::hard_link(src.join(zones).join(zone), linked.join(zones).join(zone)).unwrap();
         }
+        ensure_timezones(&src, &linked).unwrap();
+        for zone in ["UTC", "Europe/Istanbul"] {
+            fs::write(linked.join(zones).join(zone), b"written by the app").unwrap();
+        }
+        assert_eq!(fs::read(src.join(zones).join("Europe/Istanbul")).unwrap(), b"TZif-ist");
+        assert_eq!(fs::read(src.join(zones).join("UTC")).unwrap(), b"TZif-utc");
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -686,6 +686,29 @@ fn a_connection_uses_a_named_time_zone() {
     assert_eq!(rows_on_leader(&app, "SELECT count(*) > 300 FROM pg_timezone_names"), s(&["t"]));
 }
 
+/// An app's time zone files are its own. Its SQL can write anywhere in its
+/// directory, a zone file too, and that changes no file of the toolchain's,
+/// which the other apps got theirs from.
+#[test]
+fn an_apps_time_zone_files_are_its_own() {
+    let Some(app) = App::cold("tz-own") else { return };
+    let a = app.conn(1);
+    let zone = "share/postgresql/timezone/Antarctica/Troll";
+    let ours = app.dir.join("postgres/pglite").join(zone);
+    let theirs = crate::merge::find_toolchain().unwrap().join(crate::merge::POSTGRES_OWN_PREFIX).join(zone);
+    let before = std::fs::read(&theirs).unwrap();
+    assert_eq!(std::fs::read(&ours).unwrap(), before);
+    // Checked before the write: a shared file would be changed for good.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&ours).unwrap().nlink(), 1, "the app's zone file has another name");
+    }
+    assert_eq!(a.sql(&format!("COPY (SELECT 'the app wrote this') TO '/tmp/pglite/{zone}'")).error, None);
+    assert_eq!(std::fs::read(&ours).unwrap(), b"the app wrote this\n");
+    assert_eq!(std::fs::read(&theirs).unwrap(), before);
+}
+
 /// A backend that exits leaves its heap to the next one: the app's memory
 /// does not grow with every exit, and that holds after a sleep and wake.
 #[test]
