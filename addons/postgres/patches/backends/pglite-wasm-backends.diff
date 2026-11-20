@@ -503,7 +503,7 @@
                   (!am_walsender) ? INIT_PG_LOAD_SESSION_LIBS : 0,
 --- a/pglite-wasm/pgl_attach.c
 +++ b/pglite-wasm/pgl_attach.c
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,420 @@
 +/*
 + * Lacho: more than one backend on one shared memory.
 + *
@@ -641,6 +641,27 @@
 +pgl_stack_rebase(void)
 +{
 +	(void) set_stack_base();
++}
++
++/*
++ * Where this backend counts what forbids handing its turn to another one in
++ * the middle of its work: LWLocks it holds (they hold off interrupts) and
++ * critical sections. The host reads both, in this backend's static memory,
++ * before it hands the turn over at a file call; it does not when either is
++ * above 0 (pgl_cfi_tick's rule).
++ */
++__attribute__((export_name("pgl_holdoff_count_at")))
++int
++pgl_holdoff_count_at(void)
++{
++	return (int) &InterruptHoldoffCount;
++}
++
++__attribute__((export_name("pgl_crit_section_count_at")))
++int
++pgl_crit_section_count_at(void)
++{
++	return (int) &CritSectionCount;
 +}
 +
 +/* The pids told to terminate that have not run since (bit pid). */

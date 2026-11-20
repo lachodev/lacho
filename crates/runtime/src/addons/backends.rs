@@ -88,10 +88,19 @@ pub(crate) struct PgShared {
     closing: AtomicBool,
     /// Heap pages of the attached backends, and of those that exited.
     heaps: Mutex<Heaps>,
+    /// Where a backend counts the LWLocks it holds (they hold off
+    /// interrupts) and its critical sections, in the static range; set when
+    /// the engine says. A backend hands its turn over at a file call only
+    /// when both are 0; without them its file calls keep the turn.
+    counters: std::sync::OnceLock<(usize, usize)>,
     /// Tests: every sync and file delete of the backend in this slot takes
     /// this much longer.
     #[cfg(test)]
     file_delay: Mutex<(usize, Duration)>,
+    /// Tests: every other file call of the backend in this slot takes this
+    /// much longer, on its turn (as code that runs slowly would).
+    #[cfg(test)]
+    file_hold: Mutex<(usize, Duration)>,
 }
 
 /// Postgres' SIGINT (wasi-libc's numbering): cancel the running statement.
@@ -140,8 +149,11 @@ impl PgShared {
             sleeping: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             heaps: Mutex::new(Heaps { by_slot: vec![Vec::new(); MAX_BACKENDS + 1], free: Vec::new(), end: vec![0; MAX_BACKENDS + 1] }),
+            counters: std::sync::OnceLock::new(),
             #[cfg(test)]
             file_delay: Mutex::new((0, Duration::ZERO)),
+            #[cfg(test)]
+            file_hold: Mutex::new((0, Duration::ZERO)),
         })
     }
 
@@ -173,6 +185,39 @@ impl PgShared {
             std::ptr::copy_nonoverlapping(base.add(back), base.add(swap.start), len);
         }
         swap.current = slot;
+    }
+
+    /// The engine counts held LWLocks and critical sections at these
+    /// addresses (the same in every backend). Ignored unless both are
+    /// aligned words in the static range.
+    pub(crate) fn set_counters(&self, holdoff: usize, crit: usize) {
+        let swap = self.swap.lock().unwrap_or_else(|e| e.into_inner());
+        let inside = |at: usize| at % 4 == 0 && at >= swap.start && at + 4 <= swap.end;
+        if inside(holdoff) && inside(crit) {
+            let _ = self.counters.set((holdoff, crit));
+        } else {
+            tracing::warn!("postgres: lock counters at {holdoff:#x}, {crit:#x} are outside its static range");
+        }
+    }
+
+    /// The backend in `slot`, which holds the turn, holds no LWLock and is
+    /// in no critical section: another one may run before it goes on.
+    /// `false` when that is not known.
+    pub(crate) fn may_hand_over(&self, slot: usize) -> bool {
+        let Some(&(holdoff, crit)) = self.counters.get() else { return false };
+        let swap = self.swap.lock().unwrap_or_else(|e| e.into_inner());
+        if swap.current != slot {
+            return false;
+        }
+        // SAFETY: both are aligned words in the static range (set_counters),
+        // which is inside the memory; the range in place is this backend's,
+        // and only this thread (it holds the turn) runs backend code.
+        unsafe {
+            let base = self.base();
+            let held = std::ptr::read_volatile(base.add(holdoff) as *const u32);
+            let critical = std::ptr::read_volatile(base.add(crit) as *const u32);
+            held == 0 && critical == 0
+        }
     }
 
     /// Give `slot` a fresh static range, copied from `from`: in place when
@@ -358,6 +403,12 @@ impl PgShared {
     #[cfg(test)]
     pub(crate) fn set_test_file_delay(&self, slot: usize, delay: Duration) {
         *self.file_delay.lock().unwrap() = (slot, delay);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_file_hold(&self, slot: usize) -> Duration {
+        let (slow, delay) = *self.file_hold.lock().unwrap();
+        if slow == slot { delay } else { Duration::ZERO }
     }
 
     pub(crate) fn closing(&self) -> bool {
@@ -658,6 +709,13 @@ impl PgPool {
     #[cfg(test)]
     pub(crate) fn slow_file_calls(&self, slot: usize, delay: Duration) {
         self.shared.set_test_file_delay(slot, delay);
+    }
+
+    /// Tests: every other file call of the backend in `slot` (opens, reads,
+    /// writes) is slow and keeps the turn while it is.
+    #[cfg(test)]
+    pub(crate) fn slow_file_calls_on_turn(&self, slot: usize, delay: Duration) {
+        *self.shared.file_hold.lock().unwrap() = (slot, delay);
     }
 
     fn conns(&self) -> MutexGuard<'_, Conns> {

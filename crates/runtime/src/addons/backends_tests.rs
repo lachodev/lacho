@@ -401,6 +401,40 @@ fn a_slow_file_call_of_one_backend_does_not_hold_up_the_others() {
     assert!(worst < Duration::from_millis(500), "a fast query waited {worst:?} for another backend's file call");
 }
 
+/// A connection that starts (its backend attaches, then loads what its
+/// first statement needs) shares the engine as a running statement does:
+/// the other connections are answered meanwhile, not after the start. The
+/// starting backend's file calls are made slow here, on its turn, as code
+/// that runs slowly on a busy machine; the start then takes seconds.
+#[test]
+fn a_starting_connection_does_not_hold_up_the_others() {
+    let Some(app) = App::cold("slowstart") else { return };
+    let b = app.conn(1);
+    assert_eq!(b.rows("SELECT pg_backend_pid()"), s(&["2"]));
+    let pool = app.bundle.pg.as_ref().expect("postgres pool");
+    // The next connection's backend is the one of slot 2 (pid 3).
+    pool.slow_file_calls_on_turn(2, Duration::from_millis(2));
+    let began = Instant::now();
+    let starting = app.conn(2).spawn("SELECT pg_backend_pid()");
+    let mut answered = 0;
+    let mut worst = Duration::ZERO;
+    let answer = loop {
+        if let Ok(answer) = starting.try_recv() {
+            break answer;
+        }
+        let asked = Instant::now();
+        assert_eq!(b.rows("SELECT 1"), s(&["1"]));
+        worst = worst.max(asked.elapsed());
+        answered += 1;
+    };
+    let start = began.elapsed();
+    pool.slow_file_calls_on_turn(2, Duration::ZERO);
+    assert_eq!((answer.error, answer.rows), (None, s(&["3"])));
+    assert!(start >= Duration::from_millis(1000), "the start made few file calls: {start:?}");
+    assert!(answered >= 5, "{answered} answers while a connection started");
+    assert!(worst < Duration::from_millis(500), "a fast query waited {worst:?} for a connection to start");
+}
+
 #[test]
 fn a_closed_connection_gives_its_backend_to_the_next_one() {
     let Some(app) = App::cold("close") else { return };

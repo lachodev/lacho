@@ -109,6 +109,18 @@ their own wire files `.s.PGSQL.5432-N.*`).
   shares the engine and a fast query on another connection does not wait
   for it. It never yields holding an `LWLock` or in a critical section
   (interrupts are held off there).
+- A backend also hands its turn over at a file call (any WASI call: opens,
+  reads, writes, stats) once it has held the turn 2 ms and another backend
+  waits (`AddonStoreState::file_call_hand_over`). This covers stretches with
+  few `CHECK_FOR_INTERRUPTS`: a backend's start (`pgl_attach` reached none)
+  and the catalog loading of its first statement. Same rule: the host reads
+  the backend's `InterruptHoldoffCount` and `CritSectionCount` at the
+  addresses the engine exports (`pgl_holdoff_count_at`,
+  `pgl_crit_section_count_at`) and keeps the turn when either is above 0. It
+  hands over only while the backend's clock runs (the clock runs only while
+  it holds the turn: `call_out`, `pg_wire`, `pg_attach`) and never while the
+  app's file table is locked to it. Measured alone: an attach (8.5 ms) hands
+  over 3 times, none before.
 - The host's futex: `lacho_host.engine_wait(addr, expected, timeout_us)` and
   `engine_wake(addr, count)`. A waiting backend leaves its turn and sleeps on
   a host thread until woken or the time is up.
@@ -201,6 +213,7 @@ Run on the final code unless noted.
 | a deadlock is found and exactly one side gets `40P01` | `a_deadlock_is_found_and_one_side_gives_way` |
 | `statement_timeout` (sleeping and computing), `lock_timeout`, `pg_cancel_backend` from another connection | `timeouts_and_cancel_reach_a_running_backend` |
 | a slow query shares the engine: fast queries on another connection answer meanwhile, worst under 500 ms | `a_slow_query_shares_the_engine_with_other_connections` |
+| a starting connection shares the engine: with its file calls made slow on its turn (a 2 s start), another connection's fast queries answer meanwhile, worst under 500 ms | `a_starting_connection_does_not_hold_up_the_others` (on the engine before: 4 answers, one waited 1.43 s) |
 | Terminate and hang-up reset the session (open transaction rolled back, prepared statements and settings gone); the backend serves the next connection | `a_closed_connection_gives_its_backend_to_the_next_one` |
 | `pg_terminate_backend`: `57P01` to its client, its transaction and locks gone, the connection carries on with a new backend | `a_terminated_backend_leaves_and_its_connection_gets_a_new_one` |
 | `pg_terminate_backend` of an idle session in a transaction: a waiter on its row lock goes on at once | `an_idle_backend_told_to_terminate_lets_go_of_its_locks_at_once` |
@@ -272,6 +285,11 @@ pid 0, invisible in `pg_stat_activity`); timeouts were switched off.
     investigated yet.
   - `stats`: function call counts were 0 (statistics never flushed while
     idle, fixed above); to be rerun.
+- **A file call that blocks in the kernel** holds the turn while it does
+  (a slow disk read, an open on a slow file system). Only syncs and deletes
+  run off the turn. A stretch of pure computation with no
+  `CHECK_FOR_INTERRUPTS` and no file call also holds it; none is known to
+  be long.
 - **Statistics of an idle backend** flushed within a second of its last
   flush wait for its next statement: there is no idle timer.
 - **A backend asleep on a lock blocks sleep**: the app does not sleep until

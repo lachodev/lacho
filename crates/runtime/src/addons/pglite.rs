@@ -187,8 +187,14 @@ pub(super) fn instantiate(
     store.set_epoch_deadline(crate::ADDON_EPOCH_DEADLINE);
 
     let mut linker: Linker<AddonStoreState> = Linker::new(engine);
-    p1::add_to_linker_sync(&mut linker, |state| state.wasi.get())
-        .wt().context("link WASI for pglite")?;
+    p1::add_to_linker_sync(&mut linker, |state| {
+        #[cfg(test)]
+        state.test_hold_file_call();
+        state.file_call_hand_over();
+        state.wasi.get()
+    })
+    .wt()
+    .context("link WASI for pglite")?;
     // Waiting, waking and yielding between backends (our own build).
     super::instance::link_engine_host(&mut linker)?;
     let prefix = if app_memory.is_some() { crate::merge::PG_EXPORT_PREFIX } else { "" };

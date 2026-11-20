@@ -84,6 +84,11 @@ impl AppWasi {
         }
     }
 
+    /// The shared context is locked to this store (a host call is using it).
+    pub(crate) fn held(&self) -> bool {
+        matches!(self, AppWasi::Shared(b) if b.held)
+    }
+
     /// The host call returned: let the app's other threads in.
     pub(crate) fn release(&mut self) {
         if let AppWasi::Shared(b) = self {

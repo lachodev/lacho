@@ -52,6 +52,41 @@ impl AddonStoreState {
         self.ran_since = Some(std::time::Instant::now());
     }
 
+    /// Before a file call of a Postgres backend: when another backend waits
+    /// and this one has run its quantum, let that one run first, as a
+    /// process in a system call would. Not while it holds an LWLock or is in
+    /// a critical section (the rule `pgl_cfi_tick` keeps), nor while the
+    /// app's file table is locked to it. Only where its clock runs: the
+    /// clock runs only while it holds the turn.
+    pub(super) fn file_call_hand_over(&mut self) {
+        let Some(pg) = &self.pg else { return };
+        if !pg.shared.turns.someone_waits() || self.wasi.held() {
+            return;
+        }
+        if !self.ran_since.is_some_and(|since| since.elapsed() >= backends::QUANTUM) {
+            return;
+        }
+        if !pg.shared.may_hand_over(pg.slot) {
+            return;
+        }
+        let pg = pg.clone();
+        self.stop_clock();
+        pg.shared.turns.yield_now();
+        pg.shared.make_current(pg.slot);
+        self.start_clock();
+    }
+
+    /// Tests: a file call of a backend made slow on its turn.
+    #[cfg(test)]
+    pub(super) fn test_hold_file_call(&self) {
+        if let Some(pg) = &self.pg {
+            let hold = pg.shared.test_file_hold(pg.slot);
+            if !hold.is_zero() {
+                std::thread::sleep(hold);
+            }
+        }
+    }
+
     /// This thread stops running engine code (the call ended, or it yielded).
     fn stop_clock(&mut self) {
         if let Some(since) = self.ran_since.take() {
@@ -933,6 +968,20 @@ impl AddonInstance {
     /// This instance is one of the app's Postgres backends: it takes turns
     /// with the others and has a slot.
     pub(super) fn join_backends(&mut self, ctx: PgCtx) {
+        // Addresses only: nothing of the backend runs.
+        let at = |inst: &mut Self, name: &str| -> Option<usize> {
+            let f = inst.instance.get_typed_func::<(), i32>(&mut inst.store, &format!("{}{name}", inst.prefix)).ok()?;
+            f.call(&mut inst.store, ()).ok().map(|v| v as u32 as usize)
+        };
+        match (at(self, "pgl_holdoff_count_at"), at(self, "pgl_crit_section_count_at")) {
+            (Some(holdoff), Some(crit)) => ctx.shared.set_counters(holdoff, crit),
+            // An engine from before them still runs; its file calls keep
+            // the turn, so a starting connection holds the others up.
+            _ => tracing::warn!(
+                "postgres backend {}: the engine exports no lock counters; its file calls never hand the turn over",
+                ctx.slot
+            ),
+        }
         self.store.data_mut().turns = Some(Arc::clone(&ctx.shared.turns));
         self.store.data_mut().pg = Some(ctx);
     }
@@ -1022,7 +1071,11 @@ impl AddonInstance {
             gate.wait(std::time::Duration::from_secs(120))?;
         }
         let _turn = self.enter();
-        pglite::attach(&mut self.store, &self.instance, self.prefix, params_at, slot)
+        // Its clock runs: a long start hands the turn over at its quantum.
+        self.store.data_mut().start_clock();
+        let attached = pglite::attach(&mut self.store, &self.instance, self.prefix, params_at, slot);
+        self.store.data_mut().stop_clock();
+        attached
     }
 
     /// Wire bytes to this backend. Returns its reply, the time it ran, and
