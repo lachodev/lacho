@@ -39,6 +39,20 @@ The box needs Node and a Rust toolchain on the service `PATH`. For Rust apps tha
 
 Go apps are off until `[builder]` names a Go: `go = true` and `go_bin = "/path/to/go/bin/go"`. A stock Go release works (tested with 1.26.10); the server patches the few runtime files it needs in an overlay at build time and stops with a message when a Go version's files do not look as expected. The dashboard and every app are built there on deploy.
 
+## Mail
+
+Sign-in links go by mail through any provider that takes SMTP (Resend, Amazon SES, Postmark, Mailgun, SendGrid, a server of your own):
+
+```toml
+[mail]
+from = "Lacho <login@example.com>"
+smtp = "smtps://smtp.resend.com:465"
+username = "resend"
+password = "${RESEND_API_KEY}"
+```
+
+`smtps://` is TLS from the start (465). `smtp://host:587` upgrades with STARTTLS and refuses a server that cannot. `smtp://host:port?tls=none` is plain, for a mail catcher on the same machine. Without `[mail]` the link is written to the server log, and the dashboard shows it only when `public_base` is `localhost`, `*.localhost` or `*.test`: on any other server, whoever got the link would be signed in.
+
 ## Backup
 
 `[backup].dir` is a folder. `[backup.s3]` is an S3-compatible bucket. Set one of them. The package creates `/var/backups/lacho` for the folder.

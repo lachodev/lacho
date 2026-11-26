@@ -45,6 +45,10 @@ async fn harness(name: &str) -> Harness {
 }
 
 async fn open_harness(name: &str, system_source: Option<PathBuf>) -> Harness {
+    open_harness_with(name, system_source, |_| {}).await
+}
+
+async fn open_harness_with(name: &str, system_source: Option<PathBuf>, tweak: impl FnOnce(&mut Config)) -> Harness {
     let root = std::env::temp_dir().join(format!("lacho-core-e2e-{name}-{}", uuid::Uuid::new_v4()));
     let projects = root.join("projects");
     std::fs::create_dir_all(&projects).unwrap();
@@ -67,6 +71,7 @@ async fn open_harness(name: &str, system_source: Option<PathBuf>) -> Harness {
         platform_key: PLATFORM_KEY.into(),
         org_creation: "open".into(),
         github_app: Default::default(),
+        mail: None,
         cdn: None,
         backup: None,
         system_apps: vec![SystemApp {
@@ -76,6 +81,8 @@ async fn open_harness(name: &str, system_source: Option<PathBuf>) -> Harness {
             source: system_source,
         }],
     };
+    let mut config = config;
+    tweak(&mut config);
     lacho_core::migrate_db(&config.database_url())
         .await
         .unwrap();
@@ -1626,6 +1633,115 @@ async fn github_hook_needs_a_signature() {
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A mail server that takes one message per connection and keeps it.
+async fn smtp_catcher() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = sock.into_split();
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"220 catcher\r\n").await.unwrap();
+                let mut data: Option<String> = None;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(body) = data.as_mut() {
+                        if line == "." {
+                            tx.send(data.take().unwrap()).ok();
+                            write.write_all(b"250 queued\r\n").await.unwrap();
+                        } else {
+                            body.push_str(&line);
+                            body.push('\n');
+                        }
+                        continue;
+                    }
+                    let verb = line.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+                    let reply: &[u8] = match verb.as_str() {
+                        "DATA" => {
+                            data = Some(String::new());
+                            b"354 go on\r\n"
+                        }
+                        "QUIT" => {
+                            write.write_all(b"221 bye\r\n").await.ok();
+                            break;
+                        }
+                        _ => b"250 ok\r\n",
+                    };
+                    write.write_all(reply).await.unwrap();
+                }
+            });
+        }
+    });
+    (port, rx)
+}
+
+/// With `[mail]`, the sign-in link goes to the mailbox and never back to
+/// the caller: whoever holds it is signed in.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sign_in_link_is_mailed_not_returned() {
+    let (port, mut mails) = smtp_catcher().await;
+    let h = open_harness_with("mail", None, |c| {
+        c.mail = Some(
+            lacho_core::mail::Mailer::new(&lacho_core::mail::MailConfig {
+                from: "Lacho <login@lacho.test>".into(),
+                smtp: format!("smtp://127.0.0.1:{port}?tls=none"),
+                username: String::new(),
+                password: String::new(),
+            })
+            .unwrap(),
+        );
+    })
+    .await;
+    let (status, body) = h
+        .call(
+            Method::POST,
+            "/v1/auth/magic-link",
+            None,
+            Some(json!({ "email": "ada@example.com", "name": "Ada", "signup": true, "origin": "http://localhost:8080" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sent"], true);
+    assert!(body.get("url").is_none(), "the link is not handed back: {body}");
+    let mail = tokio::time::timeout(std::time::Duration::from_secs(10), mails.recv()).await.unwrap().unwrap();
+    // The bodies are quoted-printable: undo its soft breaks and `=3D`.
+    let mail = mail.replace("=\n", "").replace("=3D", "=");
+    assert!(mail.contains("To: ada@example.com"), "{mail}");
+    assert!(mail.contains("Subject: Sign in to Lacho"), "{mail}");
+    let token: String = mail
+        .split("token=")
+        .nth(1)
+        .expect("the link is in the mail")
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let (status, session) = h
+        .call(Method::POST, "/v1/auth/magic-link/verify", None, Some(json!({ "token": token })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(session["user"]["email"], "ada@example.com");
+}
+
+/// Without `[mail]`, a server others can reach keeps the link in its log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_server_without_mail_does_not_hand_out_the_link() {
+    let h = open_harness_with("nomail", None, |c| c.public_base = "lacho.dev".into()).await;
+    let (status, body) = h
+        .call(
+            Method::POST,
+            "/v1/auth/magic-link",
+            None,
+            Some(json!({ "email": "ada@example.com", "name": "Ada", "signup": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sent"], false);
+    assert!(body.get("url").is_none(), "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -28,6 +28,15 @@ go = true
 go_bin = ".toolchain/go1.26.10/bin/go"
 sdk = "sdk"
 
+# Sign-in links go by mail. Any provider that takes SMTP: Resend, Amazon SES,
+# Postmark, Mailgun, SendGrid, your own server. Without [mail], the link is in
+# the server log (and on the page only when public_base is localhost or *.test).
+# [mail]
+# from = "Lacho <login@example.com>"
+# smtp = "smtps://smtp.resend.com:465"     # smtp://host:587 = STARTTLS
+# username = "resend"
+# password = "${RESEND_API_KEY}"
+
 [backup]
 dir = "data/backups"
 # Or an S3-compatible bucket instead of dir:

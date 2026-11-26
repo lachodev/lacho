@@ -18,7 +18,7 @@ pub fn ops() -> Vec<Op> {
             "auth.magic_link",
             Method::POST,
             "/v1/auth/magic-link",
-            "Email a one-time sign-in link for a dashboard user. The link is also returned until mail is configured.",
+            "Email a one-time sign-in link for a dashboard user. Without `[mail]` the link is in the server log, and in the answer only on a local server (localhost, *.test).",
             magic_link,
         )
         .public(),
@@ -228,10 +228,27 @@ async fn magic_link(ctx: Ctx, input: MagicLink) -> Result<Reply, ApiError> {
         accounts::create_login_link(db, &email, name, input.signup, invite_hash.as_deref()).await?;
     let base = link_base(&ctx.core.config, input.origin.as_deref())?;
     let url = format!("{base}/login/verify?token={token}");
-    tracing::info!(email = %email, url = %url, "dashboard sign-in link");
-    Reply::ok(
-        json!({ "email": email, "url": url, "expires_in_minutes": accounts::LOGIN_TTL_MINUTES }),
-    )
+    let minutes = accounts::LOGIN_TTL_MINUTES;
+    // The link signs in whoever holds it: it goes to the mailbox, and it is
+    // handed back to the caller only on a server no one else can reach.
+    if let Some(mailer) = &ctx.core.config.mail {
+        let (subject, text, html) = crate::mail::sign_in_message(&url, minutes);
+        if let Err(e) = mailer.send(&email, &subject, text, html).await {
+            tracing::warn!(email = %email, "sign-in mail not sent: {e:#}");
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "mail_failed",
+                "the sign-in mail could not be sent; the server log says why",
+            ));
+        }
+        tracing::info!(email = %email, "sign-in link mailed");
+        return Reply::ok(json!({ "email": email, "sent": true, "expires_in_minutes": minutes }));
+    }
+    tracing::info!(email = %email, url = %url, "dashboard sign-in link (mail is not configured)");
+    if ctx.core.config.is_local() {
+        return Reply::ok(json!({ "email": email, "sent": false, "url": url, "expires_in_minutes": minutes }));
+    }
+    Reply::ok(json!({ "email": email, "sent": false, "expires_in_minutes": minutes }))
 }
 
 #[derive(Deserialize, JsonSchema)]

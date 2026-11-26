@@ -45,7 +45,7 @@ function Frame({ title, description, children }: { title: string; description?: 
 export function Setup() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
-  const [url, setUrl] = useState("");
+  const [sent, setSent] = useState<{ url?: string; sent: boolean } | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
 
@@ -54,11 +54,11 @@ export function Setup() {
     setPending(true);
     setError("");
     try {
-      const res = await request<{ url: string }>("/api/auth/magic-link", {
+      const res = await request<{ url?: string; sent: boolean }>("/api/auth/magic-link", {
         method: "POST",
         body: JSON.stringify({ email, name, signup: true }),
       });
-      setUrl(res.url);
+      setSent(res);
     } catch (err) {
       setError(message(err));
     } finally {
@@ -78,7 +78,7 @@ export function Setup() {
           <Input id="email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="you@example.com" />
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
-        {url && <LinkNotice url={url} />}
+        {sent && <LinkNotice {...sent} />}
         <Button type="submit" className="w-full" disabled={pending}>{pending ? "Sending…" : "Email me a link"}</Button>
       </form>
     </Frame>
@@ -87,7 +87,7 @@ export function Setup() {
 
 export function Login() {
   const [email, setEmail] = useState("");
-  const [url, setUrl] = useState("");
+  const [sent, setSent] = useState<{ url?: string; sent: boolean } | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
 
@@ -96,11 +96,11 @@ export function Login() {
     setPending(true);
     setError("");
     try {
-      const res = await request<{ url: string }>("/api/auth/magic-link", {
+      const res = await request<{ url?: string; sent: boolean }>("/api/auth/magic-link", {
         method: "POST",
         body: JSON.stringify({ email, signup: false }),
       });
-      setUrl(res.url);
+      setSent(res);
     } catch (err) {
       setError(message(err));
     } finally {
@@ -116,18 +116,26 @@ export function Login() {
           <Input id="email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="you@example.com" />
         </div>
         {error && <p className="text-sm text-destructive">{error}</p>}
-        {url && <LinkNotice url={url} />}
+        {sent && <LinkNotice {...sent} />}
         <Button type="submit" variant="outline" className="w-full" disabled={pending}>{pending ? "Sending…" : "Email me a link"}</Button>
       </form>
     </Frame>
   );
 }
 
-function LinkNotice({ url }: { url: string }) {
+function LinkNotice({ url, sent }: { url?: string; sent: boolean }) {
   return (
     <div className="rounded-md bg-accent px-3 py-2 text-sm text-accent-foreground">
-      <p>Mail is not configured. Use this link:</p>
-      <a className="mt-1 block break-all font-mono text-xs underline" href={url}>{url}</a>
+      {sent ? (
+        <p>Check your email for the sign-in link.</p>
+      ) : url ? (
+        <>
+          <p>Mail is not configured. Use this link:</p>
+          <a className="mt-1 block break-all font-mono text-xs underline" href={url}>{url}</a>
+        </>
+      ) : (
+        <p>Mail is not configured on this server. The sign-in link is in the server log; set [mail] in lacho.toml to send it.</p>
+      )}
     </div>
   );
 }

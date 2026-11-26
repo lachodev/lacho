@@ -25,6 +25,7 @@ pub mod github_app;
 pub mod github_webhook;
 pub mod jobs;
 pub mod limits;
+pub mod mail;
 mod origin;
 pub mod plugins;
 mod process_mem;
