@@ -1,5 +1,82 @@
 # Lacho — Go live (single-box operator runbook)
 
+> The runbook below the line describes the older setup in three parts (host, control, edge).
+> Lacho is one binary now: [`PACKAGING.md`](PACKAGING.md) has the install, `[mail]` and backups.
+
+## Missing
+
+**Release** is what the first release needs. The rest is planned, not
+built, and not needed for it.
+
+### Pushing to the browser
+
+- **Streaming replies.** An app's reply is collected whole before it goes out
+  (`body: Vec<u8>` in `crates/runtime/src/serve.rs`). Sending it piece by
+  piece as the app writes it gives Server-Sent Events, streamed AI answers,
+  large downloads and progress updates.
+- **Websockets.** The edge drops the `upgrade` header (hop-by-hop list in
+  `crates/edge/src/lib.rs`), so a websocket request never becomes one. Pass
+  the upgrade through to the app and keep the two-way connection; Axum's
+  `WebSocketUpgrade` and Go's websocket libraries should work unchanged.
+- **Staying awake.** An open stream or websocket counts as work: the app
+  does not go idle or sleep while one is open, and may again when the last
+  closes. Later, the edge can hold idle websockets itself and wake the app
+  when a message comes in either direction (Cloudflare's "hibernatable
+  websockets"), so an app with many quiet connections need not stay in
+  memory.
+
+### Postgres
+
+- **`LISTEN` / `NOTIFY`.** Postgres records a notification, but nothing
+  delivers it to a backend that sits idle in `LISTEN`: a backend only runs
+  while its connection sends something. After a `NOTIFY` commits, the host
+  runs the idle listening backends, and their connections receive the
+  notification as incoming bytes (tokio-postgres `AsyncMessage::Notification`,
+  sqlx `PgListener::recv`). A listening connection keeps its backend.
+  `LISTEN` never keeps an app awake: the database is inside the app, so only
+  the app's own code can send a `NOTIFY`, and that code runs only while the
+  app is awake.
+- **`COPY`.** Not tried. The host passes the bytes through without reading
+  them, so it is expected to work; a test copies about 100k rows in and out
+  with tokio-postgres and sqlx, including one import larger than the wire
+  files' limit.
+- **Pools and Diesel.** deadpool, bb8 and `diesel-async` with Postgres are
+  not tried; they rest on what works (tokio-postgres, Tokio timers). Diesel's
+  usual Postgres backend links `libpq` (C), which does not build for the
+  app's wasm: apps use `diesel-async`, or `libpq` gets a shim as SQLite's C
+  library has.
+- **TLS to databases outside Lacho** (Supabase, Neon, RDS): not tried;
+  rustls' crypto is C and assembly that has to build for the app's wasm.
+
+### Tokio
+
+- **`JoinSet`, `LocalSet`, `spawn_local`** come from Tokio's own scheduler,
+  which never runs in an app (the shim has its own). A program that uses
+  them is expected to hang. Run them on the shim's scheduler. Do this before
+  the pool tests above: pools are the kind of library that uses them.
+
+### Release
+
+- Merge `guest-io-yield` into `main`.
+- Build the amd64 package (`./packaging/build --release` needs `zig` on a
+  Mac, or a Linux x86_64 machine) and run `./packaging/install-test/run` on
+  it.
+- A real test server with the real domain: automatic HTTPS (ACME), DNS,
+  a GitHub App with deploy on push, mail through a real provider, sign-up,
+  a Postgres app, backup and restore, a restart with apps asleep.
+- A load test over hours: many apps, memory over time, wakes under load.
+- A security review of what faces the internet: sign-in, the API, the
+  GitHub webhook, app isolation, outgoing network rules.
+- Apps built by an older Lacho in a format this one does not load are
+  rebuilt at start only when they are system apps (the dashboard); any other
+  has to be deployed again by hand.
+- `a_go_file_walk_does_not_park_per_stat` failed once in a full Linux run
+  (73 ms, limit 20 ms) and passed 8 of 8 alone; cause not found.
+- Rewrite the runbook below for the one-binary setup.
+
+---
+
+
 Bring up **host + edge + control**, then deploy the first-party `**api` + `dashboard` apps from GitHub**
 onto the same host. That is go-live — not sidecar Node processes. Local hacking:
 `[BUILD.md](BUILD.md)`. Planes: `[ARCHITECTURE.md](ARCHITECTURE.md)` §10.
