@@ -778,6 +778,44 @@ async fn system_app_source_deploys_on_first_start_only() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// A system app whose release an older Lacho built, in a format this one
+/// no longer loads, is deployed again from its source at start, instead of
+/// answering every request with an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_system_app_built_by_an_older_lacho_is_deployed_again_at_start() {
+    let src = std::env::temp_dir().join(format!("lacho-dash-src-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(src.join("public")).unwrap();
+    std::fs::write(src.join("public/index.html"), b"<h1>dash</h1>").unwrap();
+    let h = open_harness("sys-stale", Some(src.clone())).await;
+    let first = h
+        .ok(Method::GET, "/v1/apps/dashboard", PLATFORM_KEY, None)
+        .await;
+    let id = first["current_deploy_id"].as_str().unwrap().to_string();
+    // What an older Lacho left: a guest that is a WebAssembly component
+    // (version 0x0d, layer 1), and no compiled copy of it.
+    let release = h.core.runtime.current_release("dashboard").unwrap();
+    std::fs::write(
+        release.join("guest.wasm"),
+        [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00],
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(release.join("guest.cwasm"));
+    assert!(h.core.runtime.current_release_loads("dashboard").is_err());
+
+    h.core.deploy_system_apps().await.unwrap();
+    let again = h
+        .ok(Method::GET, "/v1/apps/dashboard", PLATFORM_KEY, None)
+        .await;
+    assert_ne!(again["current_deploy_id"], id, "deployed again");
+    assert!(h.core.runtime.current_release_loads("dashboard").is_ok());
+    let release = h.core.runtime.current_release("dashboard").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(release.join("static/index.html")).unwrap(),
+        "<h1>dash</h1>"
+    );
+    let _ = std::fs::remove_dir_all(src);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deploys_runs_jobs_and_uploads() {
     let h = harness("deploy").await;

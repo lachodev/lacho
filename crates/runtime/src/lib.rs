@@ -347,6 +347,17 @@ impl Runtime {
             .unwrap_or_default()
     }
 
+    /// `Err` when the app's current release cannot run on this runtime: its
+    /// guest was built in a format this version no longer loads (an older
+    /// Lacho's). `Ok` when it loads, or when the app has no release.
+    pub fn current_release_loads(&self, app_id: &str) -> Result<()> {
+        let dir = self.app_dir(app_id)?;
+        if !artifacts::current_dir(&dir).join("guest.wasm").is_file() {
+            return Ok(());
+        }
+        artifacts::load_module(&self.inner.engine, &dir).map(drop)
+    }
+
     /// Install a staged build as the live release. See [`artifacts`] for the layout.
     pub fn deploy(
         &self,

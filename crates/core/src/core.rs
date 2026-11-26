@@ -245,7 +245,9 @@ impl Core {
         Ok(())
     }
 
-    /// Deploy each system app from its configured source when it has no release yet.
+    /// Deploy each system app from its configured source when it has no
+    /// release yet, or when its release cannot run on this runtime (built by
+    /// an older Lacho in a format this one does not load).
     pub async fn deploy_system_apps(&self) -> anyhow::Result<()> {
         for app in &self.config.system_apps {
             let Some(source) = &app.source else {
@@ -261,7 +263,14 @@ impl Core {
             }
             let stored = db::get_app(&self.db, SYSTEM_ORG_ID, &app.app_id, &self.config).await?;
             if stored.current_deploy_id.is_some() {
-                continue;
+                let app_id = app.app_id.clone();
+                match self.rt(move |rt| rt.current_release_loads(&app_id)).await {
+                    Ok(()) => continue,
+                    Err(e) => tracing::warn!(
+                        app_id = %app.app_id,
+                        "system app release does not load on this runtime ({e:#}); deploying it again from its source"
+                    ),
+                }
             }
             let deploy_id = uuid::Uuid::new_v4().to_string();
             let label = format!("filesystem:{}", source.display());
@@ -292,7 +301,7 @@ impl Core {
                         &stored.app_id,
                         "queued",
                     );
-                    tracing::info!(app_id = %stored.app_id, deploy_id = %deploy_id, path = %source.display(), "system app first deploy");
+                    tracing::info!(app_id = %stored.app_id, deploy_id = %deploy_id, path = %source.display(), "system app deploy");
                     crate::jobs::spawn_deploy(self.clone(), job);
                     self.wait_deploy(&deploy_id).await?;
                 }
