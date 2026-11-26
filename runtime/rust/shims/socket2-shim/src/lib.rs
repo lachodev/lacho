@@ -109,6 +109,16 @@ impl TcpKeepalive {
     pub const fn with_time(self, time: Duration) -> Self {
         Self { time: Some(time) }
     }
+
+    /// Nothing is probed here: there is no network between the program and
+    /// what answers it.
+    pub const fn with_interval(self, _interval: Duration) -> Self {
+        self
+    }
+
+    pub const fn with_retries(self, _retries: u32) -> Self {
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +185,32 @@ impl SockRef<'_> {
     }
 }
 
+/// A view of anything that carries a connection's number as its fd: a
+/// [`Socket`], or Tokio's `TcpStream` (a client sets its keepalive this way).
+impl<'s, S: std::os::fd::AsFd> From<&'s S> for SockRef<'s> {
+    fn from(socket: &'s S) -> SockRef<'s> {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&socket.as_fd());
+        SockRef {
+            socket: Socket::from_raw_fd(fd),
+            _lifetime: std::marker::PhantomData,
+        }
+    }
+}
+
+impl std::os::fd::AsRawFd for Socket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.raw_fd()
+    }
+}
+
+impl std::os::fd::AsFd for Socket {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // SAFETY: nothing is opened or closed through this number; it only
+        // names the connection.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.raw_fd()) }
+    }
+}
+
 impl std::ops::Deref for SockRef<'_> {
     type Target = Socket;
     fn deref(&self) -> &Socket {
@@ -194,6 +230,11 @@ struct State {
     nonblocking: bool,
     local: SocketAddr,
     peer: SocketAddr,
+    /// `Socket` values on this id. The last one dropped closes it.
+    handles: usize,
+    /// Dialed out by the guest: the host is told when it closes, so a
+    /// database ends the session this connection had.
+    dialed: bool,
 }
 
 fn socket_map() -> &'static Mutex<HashMap<u32, State>> {
@@ -226,6 +267,8 @@ impl Socket {
                 nonblocking: false,
                 local: SocketAddr::from(([0, 0, 0, 0], 0)),
                 peer: SocketAddr::from(([0, 0, 0, 0], 0)),
+                handles: 1,
+                dialed: true,
             },
         );
         Ok(Socket { id })
@@ -273,6 +316,8 @@ impl Socket {
                 nonblocking: true,
                 local: SocketAddr::from(([0, 0, 0, 0], 0)),
                 peer: SocketAddr::from(([127, 0, 0, 1], 1)),
+                handles: 1,
+                dialed: false,
             },
         );
         let addr = SockAddr::from(SocketAddr::from(([127, 0, 0, 1], 1)));
@@ -292,7 +337,7 @@ impl Socket {
     }
 
     pub fn try_clone(&self) -> io::Result<Socket> {
-        Ok(Socket { id: self.id })
+        Ok(another_handle(self.id))
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
@@ -360,8 +405,35 @@ impl Socket {
     }
 
     pub fn from_raw_fd(fd: i32) -> Socket {
-        Socket {
-            id: (fd & !FD_TAG) as u32,
+        another_handle((fd & !FD_TAG) as u32)
+    }
+}
+
+/// One more `Socket` on `id`.
+fn another_handle(id: u32) -> Socket {
+    if let Some(state) = socket_map().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+        state.handles += 1;
+    }
+    Socket { id }
+}
+
+/// The last `Socket` on a connection the guest dialed closes it: the host
+/// ends what the connection had there (a Postgres session and its backend).
+/// A socket handed on as a `std::net::TcpStream` is not dropped here; Tokio's
+/// stream closes that one.
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let closed = {
+            let mut map = socket_map().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = map.get_mut(&self.id) else { return };
+            state.handles = state.handles.saturating_sub(1);
+            if state.handles > 0 {
+                return;
+            }
+            map.remove(&self.id).is_some_and(|state| state.dialed)
+        };
+        if closed {
+            lacho_platform_host::hangup(self.id as i32);
         }
     }
 }
@@ -385,20 +457,25 @@ impl Socket {
         let pending = state.round > 0
             || (state.outgoing.len() > state.sent
                 && outbound_ready(&state.outgoing[state.sent..]));
+        drop(map);
         if pending {
-            exchange(self.id, state)?;
+            exchange(self.id)?;
         }
         Ok(buf.len())
     }
 
     fn read_in(&self, buf: &mut [MaybeUninit<u8>]) -> io::Result<(usize, SockAddr)> {
+        let pending = {
+            let map = socket_map().lock().unwrap_or_else(|e| e.into_inner());
+            let state = map.get(&self.id).ok_or_else(missing)?;
+            state.round > 0
+                || (state.outgoing.len() > state.sent && outbound_ready(&state.outgoing[state.sent..]))
+        };
+        if pending {
+            exchange(self.id)?;
+        }
         let mut map = socket_map().lock().unwrap_or_else(|e| e.into_inner());
         let state = map.get_mut(&self.id).ok_or_else(missing)?;
-        if state.round > 0
-            || (state.outgoing.len() > state.sent && outbound_ready(&state.outgoing[state.sent..]))
-        {
-            exchange(self.id, state)?;
-        }
         if state.read_at >= state.incoming.len() {
             if state.nonblocking {
                 return Err(io::Error::new(ErrorKind::WouldBlock, "recv"));
@@ -414,33 +491,51 @@ impl Socket {
     }
 }
 
-fn exchange(id: u32, state: &mut State) -> io::Result<()> {
-    if state.round == 0 {
-        if state.outgoing.len() <= state.sent || !outbound_ready(&state.outgoing[state.sent..]) {
-            return Ok(());
+unsafe extern "C" {
+    /// The tokio shim: wait for the host's reply on connection `id` while the
+    /// program's other tasks run. Not 0: the program is stopping.
+    fn lacho_wait_reply(id: i32) -> i32;
+}
+
+/// Send what is ready of `id`'s outgoing bytes and wait for the reply. The
+/// socket table is not held while waiting, and the wait does not hold the
+/// program: its other tasks run meanwhile (a request behind a slow query is
+/// answered).
+fn exchange(id: u32) -> io::Result<()> {
+    let (payload, class) = {
+        let mut map = socket_map().lock().unwrap_or_else(|e| e.into_inner());
+        let state = map.get_mut(&id).ok_or_else(missing)?;
+        if state.round == 0 {
+            if state.outgoing.len() <= state.sent || !outbound_ready(&state.outgoing[state.sent..]) {
+                return Ok(());
+            }
+            state.round = state.outgoing.len() - state.sent;
         }
-        state.round = state.outgoing.len() - state.sent;
-    }
-    let payload = state.outgoing[state.sent..state.sent + state.round].to_vec();
-    let class = match classify(&payload) {
-        Class::Postgres => CLASS_POSTGRES,
-        Class::Valkey => CLASS_VALKEY,
-        Class::Http => CLASS_HTTP,
-        Class::More => return Ok(()),
-        Class::Unknown => {
-            return Err(io::Error::new(ErrorKind::InvalidData, "unrecognized connection"));
-        }
+        let payload = state.outgoing[state.sent..state.sent + state.round].to_vec();
+        let class = match classify(&payload) {
+            Class::Postgres => CLASS_POSTGRES,
+            Class::Valkey => CLASS_VALKEY,
+            Class::Http => CLASS_HTTP,
+            Class::More => return Ok(()),
+            Class::Unknown => {
+                return Err(io::Error::new(ErrorKind::InvalidData, "unrecognized connection"));
+            }
+        };
+        (payload, class)
     };
     loop {
         match lacho_platform_host::exchange(id as i32, class, &payload)
             .map_err(|_| io::Error::other("connection failed"))?
         {
             lacho_platform_host::Exchange::Pending => {
-                if lacho_platform_host::wait_dial(id as i32) != 0 {
+                // SAFETY: a plain function of the tokio shim.
+                if unsafe { lacho_wait_reply(id as i32) } != 0 {
                     return Err(io::Error::other("connection failed"));
                 }
             }
             lacho_platform_host::Exchange::Ready(bytes) => {
+                let mut map = socket_map().lock().unwrap_or_else(|e| e.into_inner());
+                let state = map.get_mut(&id).ok_or_else(missing)?;
                 if state.read_at >= state.incoming.len() {
                     state.incoming = bytes;
                     state.read_at = 0;

@@ -10,6 +10,7 @@ mod app_id;
 mod app_logs;
 mod artifacts;
 mod cabi_xfer;
+mod clock;
 mod egress;
 mod env_crypto;
 mod guest;
@@ -132,6 +133,34 @@ const ONE_WASM_TABLES: u32 = 4;
 /// for more Postgres backends).
 const THREADS_PER_APP: u32 = 8;
 
+/// How many apps the pool is sized for when the configuration does not say:
+/// what fits the address space with every app on `THREADS_PER_APP` threads.
+pub const DEFAULT_MAX_INSTANCES: u32 = 2_000;
+
+/// Guard region after each linear memory.
+const MEMORY_GUARD: u64 = 64 * 1024;
+/// Address space the pool's memory slots may reserve. A slot reserves 4 GiB
+/// (a guest's memory may grow to that), and the GC heap of every thread of
+/// an app takes a slot of the same size. A 47-bit address space (x86_64
+/// Linux, macOS on Apple silicon) is 128 TiB; the other half is left to the
+/// apps' shared memories, stacks and the rest of the process.
+const MEMORY_POOL_ADDRESS_SPACE: u64 = 64 << 40;
+
+/// Memory slots of the pool for `max_instances` apps: one per thread of each,
+/// and no more than fit the address space. Asking for more does not start
+/// (10,000 apps of 8 threads would reserve 320 TiB).
+fn memory_slots(max_instances: u32) -> u32 {
+    let fit = (MEMORY_POOL_ADDRESS_SPACE / (WASM32_MAX_LINEAR_MEMORY + MEMORY_GUARD)) as u32;
+    let wanted = max_instances.saturating_mul(THREADS_PER_APP);
+    if wanted > fit {
+        tracing::warn!(
+            "max_instances = {max_instances} needs {wanted} memory slots of 4 GiB of address space each; {fit} fit, about {} apps running at once",
+            fit / THREADS_PER_APP
+        );
+    }
+    wanted.min(fit)
+}
+
 pub fn build_engine(max_instances: u32) -> Result<Engine> {
     // A guest opening a file, or asking an open file its type, is answered on
     // its executor thread: microseconds, where the blocking pool costs more
@@ -156,7 +185,7 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     config.max_wasm_stack(WASM_STACK_MAX);
     config.async_stack_size(16 * 1024 * 1024);
     config.memory_reservation(WASM32_MAX_LINEAR_MEMORY);
-    config.memory_guard_size(64 * 1024);
+    config.memory_guard_size(MEMORY_GUARD);
 
     let mut pool = PoolingAllocationConfig::default();
     // A guest component is several core modules. `max_instances` is how many
@@ -166,7 +195,7 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     // Every thread of an app's module (guest + one per engine) is an instance;
     // each holds a GC heap slot for wasm exceptions next to the app's one
     // shared memory.
-    pool.total_memories(max_instances.saturating_mul(THREADS_PER_APP));
+    pool.total_memories(memory_slots(max_instances));
     // One-wasm guests carry a funcref table per merged engine: guest +
     // SQLite + Valkey + Postgres.
     pool.max_tables_per_module(ONE_WASM_TABLES);
@@ -464,4 +493,23 @@ impl Runtime {
 
 pub(crate) fn new_last_used() -> Arc<AtomicU64> {
     guest::new_last_used(now_ms())
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+
+    /// The server's default builds an engine: its memory pool fits the
+    /// address space. A small pool is as large as it was asked to be.
+    #[test]
+    fn the_default_engine_fits_the_address_space() {
+        build_engine(DEFAULT_MAX_INSTANCES).expect("engine for the default number of apps");
+        // Asked for more than fits (10,000 was the default): it still starts.
+        build_engine(10_000).expect("engine for 10,000 apps");
+        assert_eq!(memory_slots(8), 8 * THREADS_PER_APP);
+        assert_eq!(memory_slots(DEFAULT_MAX_INSTANCES), DEFAULT_MAX_INSTANCES * THREADS_PER_APP);
+        let most = u64::from(memory_slots(u32::MAX));
+        assert!(most * (WASM32_MAX_LINEAR_MEMORY + MEMORY_GUARD) <= MEMORY_POOL_ADDRESS_SPACE);
+        assert!(most >= 2_000 * u64::from(THREADS_PER_APP), "fewer than 2,000 apps fit: {most} slots");
+    }
 }

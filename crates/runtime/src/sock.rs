@@ -3,7 +3,7 @@
 //! writes back are the response. Outbound connections are classified by the
 //! guest shim; this module runs the addon or fetch those bytes ask for.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
@@ -34,11 +34,25 @@ struct HubInner {
     inflight: HashMap<u32, tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>>,
     dial: HashMap<u32, Outbound>,
     jobs: HashMap<u32, Job>,
+    /// The running jobs that are timers: the guest waits for time to pass,
+    /// which is rest, not work.
+    timers: HashSet<u32>,
     /// An exchange finished. `wait` returns so the guest can pick it up.
     io_ready: bool,
     dump: DumpState,
     next_id: u32,
     closed: bool,
+}
+
+impl HubInner {
+    /// Host work the guest still waits for. A timer is not work: the app
+    /// sleeps with the timer in its image and starts it again, for the time
+    /// left, when it wakes.
+    fn working(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|(id, job)| matches!(job, Job::Running) && !self.timers.contains(id))
+    }
 }
 
 enum DumpState {
@@ -118,7 +132,11 @@ pub(crate) struct SockHub {
     marks: Mutex<(Option<std::time::Instant>, Option<std::time::Instant>, Option<std::time::Instant>)>,
     /// Closed connections whose database session is not ended yet.
     hangups: Arc<std::sync::atomic::AtomicUsize>,
+    clock: crate::clock::AppClock,
 }
+
+const LABEL_CLOCK: &str = "clock_ns";
+const LABEL_NEXT_ID: &str = "hub.next_id";
 
 /// One closed connection on its way to the database.
 struct Hangup(Arc<std::sync::atomic::AtomicUsize>);
@@ -137,6 +155,7 @@ impl SockHub {
                 inflight: HashMap::new(),
                 dial: HashMap::new(),
                 jobs: HashMap::new(),
+                timers: HashSet::new(),
                 io_ready: false,
                 dump: DumpState::Idle,
                 next_id: 0,
@@ -161,6 +180,7 @@ impl SockHub {
             exchanges: AtomicU64::new(0),
             marks: Mutex::new((None, None, None)),
             hangups: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            clock: crate::clock::AppClock::new(),
         })
     }
 
@@ -453,7 +473,9 @@ impl SockHub {
     /// A sleep that finishes on the timer wheel and wakes the guest through the job queue.
     pub(crate) fn timer_start(self: &Arc<Self>, ms: u64) -> Result<u32, ()> {
         let ms = ms.min(24 * 60 * 60 * 1000);
-        self.start_job(Duration::from_millis(ms), || Ok(Vec::new()))
+        let id = self.start_job(Duration::from_millis(ms), || Ok(Vec::new()))?;
+        self.inner.lock().expect("socket hub poisoned").timers.insert(id);
+        Ok(id)
     }
 
     fn start_job(
@@ -542,6 +564,14 @@ impl SockHub {
         wake_guest_sleep();
     }
 
+    /// The guest no longer waits for job `id` (a timer whose future was
+    /// dropped): its result is not kept, and finishing wakes nobody.
+    pub(crate) fn drop_job(&self, id: u32) {
+        let mut g = self.inner.lock().expect("socket hub poisoned");
+        g.jobs.remove(&id);
+        g.timers.remove(&id);
+    }
+
     /// Job `id` has not finished.
     pub(crate) fn job_running(&self, id: u32) -> bool {
         matches!(
@@ -557,6 +587,7 @@ impl SockHub {
             Some(Job::Running) => PollJob::Pending,
             Some(Job::Failed) => {
                 g.jobs.remove(&id);
+                g.timers.remove(&id);
                 PollJob::Failed
             }
             Some(Job::Done(bytes)) => {
@@ -565,11 +596,36 @@ impl SockHub {
                 } else {
                     let bytes = bytes.clone();
                     g.jobs.remove(&id);
+                    g.timers.remove(&id);
                     PollJob::Ready(bytes)
                 }
             }
             None => PollJob::Failed,
         }
+    }
+
+    /// What an image has to carry of the hub: the app's clock reading, and
+    /// the last id given out. Connections and timers in the image keep their
+    /// ids, so the ids given after the wake must go on after them.
+    pub(crate) fn write_labels(&self, meta: &mut crate::snapshot::SnapshotMeta) {
+        meta.set_label(LABEL_CLOCK, self.clock.now().min(i64::MAX as u64) as i64);
+        let next = self.inner.lock().expect("socket hub poisoned").next_id;
+        meta.set_label(LABEL_NEXT_ID, next as i64);
+    }
+
+    pub(crate) fn read_labels(&self, meta: &crate::snapshot::SnapshotMeta) {
+        if let Some(reading) = meta.label(LABEL_CLOCK) {
+            self.clock.resume_at(reading.max(0) as u64);
+        }
+        if let Some(next) = meta.label(LABEL_NEXT_ID) {
+            let mut g = self.inner.lock().expect("socket hub poisoned");
+            g.next_id = g.next_id.max(next.clamp(0, u32::MAX as i64) as u32);
+        }
+    }
+
+    /// The clock this app's programs read.
+    pub(crate) fn clock(&self) -> crate::clock::AppClock {
+        self.clock.clone()
     }
 
     pub(crate) fn memory_bytes(&self) -> u64 {
@@ -580,7 +636,7 @@ impl SockHub {
         let g = self.inner.lock().expect("socket hub poisoned");
         !g.queue.is_empty()
             || !g.inflight.is_empty()
-            || g.jobs.values().any(|job| matches!(job, Job::Running))
+            || g.working()
             || g.dial
                 .values()
                 .any(|d| matches!(d, Outbound::Running(_)))
@@ -633,7 +689,7 @@ impl SockHub {
         let mut g = self.inner.lock().expect("socket hub poisoned");
         loop {
             let dump = matches!(g.dump, DumpState::Wanted);
-            let jobs = g.jobs.values().any(|job| matches!(job, Job::Running));
+            let jobs = g.working();
             let dials = g
                 .dial
                 .values()
@@ -682,7 +738,7 @@ impl SockHub {
             {
                 let mut g = self.inner.lock().expect("socket hub poisoned");
                 let dump = matches!(g.dump, DumpState::Wanted);
-                let jobs = g.jobs.values().any(|job| matches!(job, Job::Running));
+                let jobs = g.working();
                 let dials = g
                     .dial
                     .values()

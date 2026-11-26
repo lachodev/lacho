@@ -225,7 +225,12 @@ fn compile_raw(
     let stitched = match crate::merge::find_toolchain() {
         Some(tc) => crate::merge::prepare_shared_guest(&raw, &tc, &attached)
             .with_context(|| format!("prepare shared-memory guest from {}", tc.display()))?,
-        None => raw,
+        None => {
+            if !attached.is_empty() {
+                tracing::warn!("no engine builds found (LACHO_TOOLCHAIN, .toolchain, or addons beside the binary); engines keep their own memories");
+            }
+            raw
+        }
     };
     // A threads build (merged or not) imports the app's shared memory, of the
     // app memory's type.

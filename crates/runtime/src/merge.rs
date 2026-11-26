@@ -1228,7 +1228,10 @@ pub fn has_merged_engine(wasm: &[u8], export: &str) -> bool {
     false
 }
 
-/// Locate `.toolchain` next to the binary or via `LACHO_TOOLCHAIN`.
+/// The folder with the engine builds that are linked into apps:
+/// `LACHO_TOOLCHAIN`, else a `.toolchain` beside the binary or above it (a
+/// checkout), else the installed package's `addons` beside the binary's
+/// folder (`/opt/lacho/bin/lacho` and `/opt/lacho/addons`).
 pub fn find_toolchain() -> Option<std::path::PathBuf> {
     if let Ok(path) = std::env::var("LACHO_TOOLCHAIN") {
         let path = std::path::PathBuf::from(path);
@@ -1236,17 +1239,24 @@ pub fn find_toolchain() -> Option<std::path::PathBuf> {
             return Some(path);
         }
     }
-    let exe = std::env::current_exe().ok()?;
+    toolchain_of(&std::env::current_exe().ok()?)
+}
+
+fn toolchain_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let has_engines = |dir: &std::path::Path| {
+        dir.join("lacho-sqlite.placed.wasm").is_file()
+            || dir.join("lacho-sqlite.wasm").is_file()
+            || dir.join("lacho-postgres.wasm").is_file()
+            || dir.join(POSTGRES_OWN_WASM).is_file()
+    };
     for dir in exe.ancestors().take(8) {
         let tc = dir.join(".toolchain");
-        if tc.join("lacho-sqlite.placed.wasm").is_file()
-            || tc.join("lacho-sqlite.wasm").is_file()
-            || tc.join("lacho-postgres.wasm").is_file()
-        {
+        if has_engines(&tc) {
             return Some(tc);
         }
     }
-    None
+    let installed = exe.parent()?.parent()?.join("addons");
+    has_engines(&installed).then_some(installed)
 }
 
 #[cfg(test)]
@@ -1743,6 +1753,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An installed server (`/opt/lacho/bin/lacho`) finds the engines the
+    /// package put in `/opt/lacho/addons`; a checkout's `.toolchain` comes
+    /// first; a folder with no engine build is not one.
+    #[test]
+    fn an_installed_server_finds_its_engines() {
+        let root = std::env::temp_dir().join(format!("lacho-toolchain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = root.join("opt/lacho/bin/lacho");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let addons = root.join("opt/lacho/addons");
+        std::fs::create_dir_all(&addons).unwrap();
+        assert_eq!(toolchain_of(&exe), None);
+        std::fs::write(addons.join(POSTGRES_OWN_WASM), b"").unwrap();
+        assert_eq!(toolchain_of(&exe), Some(addons.clone()));
+        for kind in ["sqlite", "valkey"] {
+            assert_eq!(placed_engine_path(&addons, kind), None);
+        }
+        assert_eq!(placed_engine_path(&addons, "postgres"), Some(addons.join(POSTGRES_OWN_WASM)));
+
+        let checkout = root.join("opt/.toolchain");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join("lacho-sqlite.placed.wasm"), b"").unwrap();
+        assert_eq!(toolchain_of(&exe), Some(checkout));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Our own pglite (linked with --import-memory --global-base) merged into a
     /// guest: one module, one memory, SQL over the in-module wire, guest bytes
     /// below the Postgres base untouched.
@@ -1805,7 +1841,7 @@ mod tests {
         // Production engine has epoch interruption; give the test a deadline.
         store.set_epoch_deadline(u64::MAX / 4);
         let instance = linker.instantiate(&mut store, &module).expect("instantiate");
-        crate::addons::pglite::open_prefixed(&mut store, &instance, &dir, false, PG_EXPORT_PREFIX)
+        crate::addons::pglite::open_prefixed(&mut store, &instance, &dir, false, PG_EXPORT_PREFIX, None)
             .expect("own postgres boots inside the guest module");
         {
             // Nothing outside the engine band may change while Postgres boots:
@@ -2070,7 +2106,7 @@ mod tests {
             let b = linker_b.instantiate(&mut store_b, &module_b).expect("thread B");
             // Postgres's constructors run on its own thread.
             b.get_typed_func::<(), ()>(&mut store_b, "pg:__lacho_start").expect("pg start export").call(&mut store_b, ()).unwrap();
-            let opened = crate::addons::pglite::open_prefixed(&mut store_b, &b, &dir_b, false, PG_EXPORT_PREFIX)
+            let opened = crate::addons::pglite::open_prefixed(&mut store_b, &b, &dir_b, false, PG_EXPORT_PREFIX, None)
                 .map_err(|e| format!("{e:#}"));
             // The engine path production uses (file transport), then CHECKPOINT.
             let opened = opened.and_then(|()| {

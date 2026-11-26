@@ -13,7 +13,7 @@ The package installs:
 | --- | --- |
 | `/opt/lacho/bin/lacho` | The server |
 | `/opt/lacho/bin/lacho-backup` | Archive of `data_dir` |
-| `/opt/lacho/addons/` | SQLite, Postgres, Valkey, and the Postgres prefix |
+| `/opt/lacho/addons/` | SQLite, Postgres, Valkey, the builds of each that are linked into an app (`lacho-sqlite.placed.wasm`, `lacho-valkey.placed.wasm`, `lacho-postgres.backends.wasm`), and the Postgres prefixes (`pglite-prefix`, `pglite-own-prefix`) |
 | `/opt/lacho/dashboard/` | Dashboard source, built on first start |
 | `/etc/lacho/lacho.toml` | Config. Kept on upgrade |
 | `/lib/systemd/system/lacho.service` | systemd unit |
@@ -29,7 +29,15 @@ Edit `/etc/lacho/lacho.toml` (`public_base`, ACME email, dashboard host), then:
 sudo systemctl enable --now lacho
 ```
 
-The box needs Node and a Rust toolchain on the service `PATH`. The dashboard and every app are built there on deploy.
+The server links the engines an app uses into the app's own module. It finds the linked builds in `/opt/lacho/addons` (the `addons` folder beside its `bin`), or in the folder `LACHO_TOOLCHAIN` names. The package build stops when one of them is missing from `.toolchain`.
+
+`./packaging/build --release --native` on Linux builds the package for the architecture of the machine it runs on, to try it there.
+
+`./packaging/install-test/run` does that in Docker and checks the result: it installs the package in a clean container, starts the server as its service user, deploys a Rust app that is built on the box and uses Postgres, opens more connections one after another than an app has backends, and measures quick requests while a slow query runs. Run it before a release; the unit suites start a small runtime and never the installed server.
+
+The box needs Node and a Rust toolchain on the service `PATH`. For Rust apps that is `cargo` and `rustc` from rustup with the `rust-src` component and the `wasm32-wasip1-threads` target (`rustup component add rust-src`, `rustup target add wasm32-wasip1-threads`); the server builds an app's standard library from the sources and links it with the target's C library. A deploy says which of the two is missing. `rsync` comes with the package.
+
+Go apps are off until `[builder]` names a Go: `go = true` and `go_bin = "/path/to/go/bin/go"`. A stock Go release works (tested with 1.26.10); the server patches the few runtime files it needs in an overlay at build time and stops with a message when a Go version's files do not look as expected. The dashboard and every app are built there on deploy.
 
 ## Backup
 

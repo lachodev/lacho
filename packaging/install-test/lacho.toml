@@ -1,0 +1,27 @@
+# The packaged layout on plain HTTP, for packaging/install-test/run.
+
+data_dir = "/var/lib/lacho"
+public_base = "localhost"
+public_url_scheme = "http"
+public_port = 8080
+
+[listen]
+api = "127.0.0.1:3001"
+http = "127.0.0.1:8080"
+https = "127.0.0.1:8443"
+
+[addons]
+sqlite = "/opt/lacho/addons/lacho-sqlite.wasm"
+postgres = "/opt/lacho/addons/lacho-postgres.wasm"
+valkey = "/opt/lacho/addons/lacho-valkey.wasm"
+
+[sources.entries.filesystem]
+type = "filesystem"
+enabled = true
+root = "/install-test"
+
+[builder]
+rust = true
+
+[backup]
+dir = "/var/backups/lacho"

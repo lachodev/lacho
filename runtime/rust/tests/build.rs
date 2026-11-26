@@ -1415,6 +1415,881 @@ fn run_stack(socket_stage: &Path, sql_stage: &Path) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// An app that opens a Postgres connection for every query and drops it
+/// (plain `socket2`) gives each backend back when the socket goes: many more
+/// connections than an app has backends, one after another, are all answered.
+#[tokio::test]
+async fn a_dropped_socket2_connection_gives_its_backend_back() {
+    let root = tmp("stack-many-app");
+    write(
+        &root,
+        &[("Cargo.toml", STACK_CARGO), ("src/main.rs", STACK_MAIN)],
+    );
+    let stage = build_guest(&root, "stack-many").await;
+    let stage2 = stage.clone();
+    tokio::task::spawn_blocking(move || run_many_connections(&stage2))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+fn run_many_connections(stage: &Path) {
+    let toolchain = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain");
+    let path = toolchain.join("lacho-postgres.wasm");
+    assert!(path.is_file(), "missing {}", path.display());
+    let root = tmp("stack-many-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 8,
+        warm_max: 8,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::from([("postgres".to_string(), path)]),
+        module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+    })
+    .unwrap();
+    rt.bind_app("many", "org").unwrap();
+    rt.deploy(
+        "many",
+        "d1",
+        stage,
+        &lacho_runtime::DeployOptions::default(),
+    )
+    .unwrap();
+    rt.set_policy(
+        "many",
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits {
+                timeout: Some("60s".into()),
+                ..Default::default()
+            },
+            addons: Some(vec![lacho_runtime::AddonSpec::new("postgres")]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Every `/pg` opens three connections and drops each: 120 in all.
+    for round in 0..40 {
+        let (status, body) = hit(&rt, "many", "GET", "/pg", &[], b"");
+        assert_eq!(status, 200, "round {round}: {body}");
+        assert!(
+            body.contains("from-pg") && !body.contains("too many clients"),
+            "round {round}: {body}"
+        );
+    }
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A slow Postgres query made with a blocking `socket2` call inside a task
+/// does not hold the app: requests that use no database, quick queries and
+/// writes are answered while it runs, each on a connection of its own.
+#[tokio::test]
+async fn a_slow_postgres_query_over_socket2_does_not_hold_up_the_app() {
+    let root = tmp("pg-many-app");
+    write(
+        &root,
+        &[("Cargo.toml", PG_MANY_CARGO), ("src/main.rs", PG_MANY_MAIN)],
+    );
+    let stage = build_guest(&root, "pg-many").await;
+    let stage2 = stage.clone();
+    tokio::task::spawn_blocking(move || run_pg_many(&stage2))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+fn run_pg_many(stage: &Path) {
+    const APP: &str = "pg-many";
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain/lacho-postgres.wasm");
+    assert!(wasm.is_file(), "missing {}", wasm.display());
+    let root = tmp("pg-many-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        // Room for this app's threads: 16 of Postgres, and one for every
+        // request that waits in a blocking call (24 at once below).
+        max_instances: 16,
+        warm_max: 4,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::from([("postgres".into(), wasm)]),
+        module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+    })
+    .unwrap();
+    rt.bind_app(APP, "org").unwrap();
+    rt.set_policy(
+        APP,
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits {
+                timeout: Some("120s".into()),
+                ..Default::default()
+            },
+            addons: Some(vec![lacho_runtime::AddonSpec::new("postgres")]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    rt.deploy(APP, "d1", stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    let get = |path: &str| {
+        let (status, body) = hit(&rt, APP, "GET", path, &[], b"");
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    };
+    let slow = || {
+        let rt = rt.clone();
+        std::thread::spawn(move || {
+            let (status, body) = hit(&rt, APP, "GET", "/slow", &[], b"");
+            (status, body, std::time::Instant::now())
+        })
+    };
+    // While `running` slow queries are in flight, each of these must answer
+    // before any of them does.
+    let quick_while = |running: Vec<std::thread::JoinHandle<(u16, String, std::time::Instant)>>| {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(get("/"), "hello", "a request that uses no database");
+        assert!(get("/fast").contains("SELECT 1"), "a quick query");
+        assert!(get("/write").contains("INSERT 0 1"), "a write");
+        assert_eq!(get("/"), "hello");
+        let quick_done = std::time::Instant::now();
+        for handle in running {
+            let (status, body, slow_done) = handle.join().unwrap();
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains("10000000"), "the slow query's own answer: {body}");
+            assert!(
+                quick_done < slow_done,
+                "quick requests waited for the slow query ({:?} after it)",
+                quick_done.duration_since(slow_done)
+            );
+        }
+    };
+
+    assert!(get("/setup").contains("CREATE TABLE"));
+    quick_while(vec![slow()]);
+    quick_while(vec![slow(), slow()]);
+    assert!(get("/count").contains("SELECT 1"));
+
+    // A request whose reply has arrived is answered, whatever started after
+    // it: a one-second query, then a six-second one. (Run on top of the
+    // waiting call, the later one held the earlier one's reply until its own.)
+    let timed = |path: &'static str| {
+        let rt = rt.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let (status, body) = hit(&rt, APP, "GET", path, &[], b"");
+            (status, body, started.elapsed())
+        })
+    };
+    let short = timed("/nap1");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let long = timed("/nap6");
+    let (status, body, took) = short.join().unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        took < std::time::Duration::from_secs(4),
+        "the one-second query was answered after {took:?}: it waited for the six-second one"
+    );
+    assert_eq!(long.join().unwrap().0, 200);
+
+    // More blocking connections at once than an app has backends: the ones
+    // past the last backend wait for one and are answered, each on a
+    // connection of its own.
+    let burst: Vec<_> = (0..24).map(|_| timed("/pid")).collect();
+    for (i, handle) in burst.into_iter().enumerate() {
+        let (status, body, took) = handle.join().unwrap();
+        assert_eq!(status, 200, "connection {i}: {body}");
+        assert!(body.contains("pg_backend_pid"), "connection {i} after {took:?}: {body}");
+        assert!(took < std::time::Duration::from_secs(15), "connection {i} waited {took:?}");
+    }
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const PG_MANY_CARGO: &str = r#"
+[package]
+name = "pg-many-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }
+"#;
+
+const PG_MANY_MAIN: &str = r#"
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body = route(&path);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+    }
+}
+
+fn route(path: &str) -> String {
+    match path {
+        "/fast" => ask("SELECT 1"),
+        "/slow" => ask("SELECT count(*) FROM generate_series(1, 10000000)"),
+        "/nap1" => ask("SELECT pg_sleep(1)"),
+        "/nap6" => ask("SELECT pg_sleep(6)"),
+        "/setup" => ask("CREATE TABLE IF NOT EXISTS notes (id serial PRIMARY KEY, body text)"),
+        "/write" => ask("INSERT INTO notes (body) VALUES ('row')"),
+        "/count" => ask("SELECT count(*) FROM notes"),
+        "/pid" => ask("SELECT pg_backend_pid()"),
+        _ => "hello".into(),
+    }
+}
+
+/// One simple query on a connection of its own; the reply's printable bytes.
+fn ask(sql: &str) -> String {
+    let mut body = sql.as_bytes().to_vec();
+    body.push(b';');
+    body.push(0);
+    let mut msg = vec![b'Q'];
+    msg.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+    msg.extend_from_slice(&body);
+    let socket = match socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP)) {
+        Ok(socket) => socket,
+        Err(e) => return format!("socket: {e}"),
+    };
+    let addr: std::net::SocketAddr = "0.0.0.0:1".parse().unwrap();
+    if let Err(e) = socket.connect(&addr.into()) {
+        return format!("connect: {e}");
+    }
+    if let Err(e) = socket.send(&msg) {
+        return format!("send: {e}");
+    }
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 8192];
+    match socket.recv(&mut buf) {
+        Ok(n) => buf[..n]
+            .iter()
+            .map(|b| unsafe { b.assume_init() })
+            .map(|b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
+            .collect(),
+        Err(e) => format!("recv: {e}"),
+    }
+}
+"#;
+
+/// The app of a client-library test: Postgres attached, room for its threads.
+fn pg_client_runtime(app: &str, stage: &Path, root: &Path) -> lacho_runtime::Runtime {
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain/lacho-postgres.wasm");
+    assert!(wasm.is_file(), "missing {}", wasm.display());
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 16,
+        warm_max: 4,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::from([("postgres".into(), wasm)]),
+        module_cache: Some(Path::new(env!("CARGO_TARGET_TMPDIR")).join("addon-modules")),
+    })
+    .unwrap();
+    rt.bind_app(app, "org").unwrap();
+    rt.set_policy(
+        app,
+        &lacho_runtime::AppLimits {
+            http: lacho_runtime::limits::HttpLimits {
+                timeout: Some("120s".into()),
+                ..Default::default()
+            },
+            addons: Some(vec![lacho_runtime::AddonSpec::new("postgres")]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    rt.deploy(app, "d1", stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    rt
+}
+
+/// What every Postgres client library has to do on the platform, asked of
+/// an app over HTTP. The app answers each path with the library it uses:
+/// queries with parameters and typed rows on a shared connection or pool,
+/// a transaction, an error that leaves the connection usable, queries from
+/// several tasks at once, and slow queries on connections of their own
+/// that hold up nobody.
+fn run_pg_client(app: &'static str, stage: &Path) {
+    let root = tmp(&format!("{app}-run"));
+    let rt = pg_client_runtime(app, stage, &root);
+    let get = |path: &str| {
+        let (status, body) = hit(&rt, app, "GET", path, &[], b"");
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    };
+    let timed = |path: &'static str| {
+        let rt = rt.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let (status, body) = hit(&rt, app, "GET", path, &[], b"");
+            (status, body, started.elapsed(), std::time::Instant::now())
+        })
+    };
+
+    assert_eq!(get("/"), "hello");
+    assert_eq!(get("/setup"), "ok");
+    assert_eq!(get("/fast"), "1");
+    // A parameter in, a generated key out.
+    assert_eq!(get("/write"), "1");
+    assert_eq!(get("/write"), "2");
+    assert_eq!(get("/count"), "2");
+    // Rows with text, a 64-bit integer, a boolean and a NULL.
+    assert_eq!(get("/rows"), "1:row:true:none,2:row:true:none");
+    // A rolled-back transaction leaves nothing; a committed one does.
+    assert_eq!(get("/rollback"), "2");
+    assert_eq!(get("/commit"), "3");
+    // An error names its SQLSTATE and the connection goes on.
+    assert_eq!(get("/error"), "42P01 then 1");
+    // Eight queries from eight tasks at once.
+    assert_eq!(get("/many"), "1,2,3,4,5,6,7,8");
+
+    // While slow queries run, each of these answers before any of them does.
+    for running in [1, 2] {
+        let slow: Vec<_> = (0..running).map(|_| timed("/slow")).collect();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(get("/"), "hello", "a request that uses no database");
+        assert_eq!(get("/fast"), "1", "a quick query");
+        assert!(get("/write").parse::<i64>().is_ok(), "a write");
+        assert_eq!(get("/many"), "1,2,3,4,5,6,7,8");
+        let quick_done = std::time::Instant::now();
+        for handle in slow {
+            let (status, body, _, slow_done) = handle.join().unwrap();
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body, "10000000", "the slow query's own answer");
+            assert!(
+                quick_done < slow_done,
+                "quick requests waited for the slow query ({:?} after it)",
+                quick_done.duration_since(slow_done)
+            );
+        }
+    }
+
+    // A reply that has arrived is delivered, whatever started after it.
+    let short = timed("/nap1");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let long = timed("/nap6");
+    let (status, body, took, _) = short.join().unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        took < std::time::Duration::from_secs(4),
+        "the one-second query was answered after {took:?}: it waited for the six-second one"
+    );
+    assert_eq!(long.join().unwrap().0, 200);
+
+    // More connections at once than an app has backends: all are answered.
+    let burst: Vec<_> = (0..24).map(|_| timed("/pid")).collect();
+    for (i, handle) in burst.into_iter().enumerate() {
+        let (status, body, took, _) = handle.join().unwrap();
+        assert_eq!(status, 200, "connection {i}: {body}");
+        assert!(body.parse::<i32>().is_ok(), "connection {i} after {took:?}: {body}");
+        assert!(took < std::time::Duration::from_secs(15), "connection {i} waited {took:?}");
+    }
+    // A statement that runs too long is cancelled by the client's deadline,
+    // and the app is told so.
+    assert_eq!(get("/deadline"), "timed out");
+    assert_eq!(get("/fast"), "1");
+
+    // A connection the program keeps has a session of its own; one opened
+    // beside it does not see that session's settings.
+    assert_eq!(get("/mark"), "ok");
+    assert_eq!(get("/marked"), "kept");
+    assert_eq!(get("/fresh"), "");
+
+    // The app sleeps with the library's connections open, and whatever
+    // timers the library keeps waiting, and wakes with its memory: a count
+    // it keeps only there goes on (a program started again would answer 1),
+    // the kept connection still has its session, and connections opened
+    // after the wake are new sessions, not the kept one's.
+    let rows: i64 = get("/count").parse().unwrap();
+    for wake in 1..=3 {
+        let hits: u64 = get("/hits").parse().unwrap();
+        rt.sleep(app);
+        assert_eq!(
+            get("/hits"),
+            (hits + 1).to_string(),
+            "wake {wake}: the program started again instead of waking with its memory"
+        );
+        assert_eq!(get("/fast"), "1", "wake {wake}");
+        assert_eq!(get("/count"), rows.to_string(), "wake {wake}");
+        assert_eq!(get("/many"), "1,2,3,4,5,6,7,8", "wake {wake}");
+        assert_eq!(get("/marked"), "kept", "wake {wake}: the kept connection lost its session");
+        for n in 0..12 + wake {
+            assert_eq!(get("/fresh"), "", "wake {wake}: new connection {n} is in the kept connection's session");
+        }
+        assert_eq!(get("/marked"), "kept", "wake {wake}: after the new connections");
+    }
+    assert!(get("/write").parse::<i64>().is_ok(), "a write after a wake");
+    // A reload starts the program again: it connects anew and finds its rows.
+    rt.reload(app);
+    assert_eq!(get("/count"), (rows + 1).to_string(), "after a reload");
+    assert_eq!(get("/fast"), "1", "after a reload");
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A program written for `tokio-postgres` with its default features, as on
+/// any server: `tokio_postgres::connect`, the connection spawned as a task.
+#[tokio::test]
+async fn tokio_postgres_reaches_the_postgres_addon() {
+    let root = tmp("tokio-postgres-app");
+    write(
+        &root,
+        &[("Cargo.toml", TOKIO_PG_CARGO), ("src/main.rs", TOKIO_PG_MAIN)],
+    );
+    let stage = build_guest(&root, "tokio-pg").await;
+    let stage2 = stage.clone();
+    tokio::task::spawn_blocking(move || run_pg_client("tokio-pg", &stage2))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+const TOKIO_PG_CARGO: &str = r#"
+[package]
+name = "tokio-postgres-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util", "sync", "time"] }
+tokio-postgres = "0.7"
+"#;
+
+const TOKIO_PG_MAIN: &str = r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_postgres::{Client, Error, NoTls};
+
+/// Requests counted in the program's memory only.
+static HITS: AtomicU64 = AtomicU64::new(0);
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body = match route(&path).await {
+                Ok(body) => body,
+                Err(e) => format!("error: {e:?}"),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+    }
+}
+
+/// A connection of its own, as the crate's documentation opens one.
+async fn connect() -> Result<Client, Error> {
+    let (client, connection) =
+        tokio_postgres::connect("host=localhost user=postgres dbname=postgres", NoTls).await?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            eprintln!("connection error: {e}");
+        }
+    });
+    Ok(client)
+}
+
+/// The connection the quick requests share.
+async fn shared() -> Result<&'static Client, Error> {
+    static DB: tokio::sync::OnceCell<Client> = tokio::sync::OnceCell::const_new();
+    DB.get_or_try_init(connect).await
+}
+
+/// A connection kept for as long as the program runs, with a setting of
+/// its own.
+async fn kept() -> Result<&'static Client, Error> {
+    static DB: tokio::sync::OnceCell<Client> = tokio::sync::OnceCell::const_new();
+    DB.get_or_try_init(connect).await
+}
+
+async fn mark(db: &Client) -> Result<String, Error> {
+    let row = db
+        .query_one("SELECT coalesce(current_setting('lacho.mark', true), '')", &[])
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn count(db: &Client) -> Result<i64, Error> {
+    Ok(db.query_one("SELECT count(*) FROM notes", &[]).await?.get(0))
+}
+
+async fn route(path: &str) -> Result<String, Error> {
+    Ok(match path {
+        "/setup" => {
+            shared()
+                .await?
+                .batch_execute(
+                    "DROP TABLE IF EXISTS notes;
+                     CREATE TABLE notes (id bigserial PRIMARY KEY, body text NOT NULL, ok boolean NOT NULL DEFAULT true, note text)",
+                )
+                .await?;
+            "ok".into()
+        }
+        "/fast" => {
+            let n: i32 = shared().await?.query_one("SELECT 1", &[]).await?.get(0);
+            n.to_string()
+        }
+        "/write" => {
+            let row = shared()
+                .await?
+                .query_one("INSERT INTO notes (body) VALUES ($1) RETURNING id", &[&"row"])
+                .await?;
+            row.get::<_, i64>(0).to_string()
+        }
+        "/count" => count(shared().await?).await?.to_string(),
+        "/rows" => {
+            let db = shared().await?;
+            let stmt = db.prepare("SELECT id, body, ok, note FROM notes WHERE id <= $1 ORDER BY id").await?;
+            let rows = db.query(&stmt, &[&2i64]).await?;
+            rows.iter()
+                .map(|r| {
+                    let note: Option<String> = r.get(3);
+                    format!(
+                        "{}:{}:{}:{}",
+                        r.get::<_, i64>(0),
+                        r.get::<_, String>(1),
+                        r.get::<_, bool>(2),
+                        note.unwrap_or_else(|| "none".into())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+        "/rollback" => {
+            let mut db = connect().await?;
+            let tx = db.transaction().await?;
+            tx.execute("INSERT INTO notes (body) VALUES ($1)", &[&"gone"]).await?;
+            tx.rollback().await?;
+            count(&db).await?.to_string()
+        }
+        "/commit" => {
+            let mut db = connect().await?;
+            let tx = db.transaction().await?;
+            tx.execute("INSERT INTO notes (body) VALUES ($1)", &[&"kept"]).await?;
+            tx.commit().await?;
+            count(&db).await?.to_string()
+        }
+        "/error" => {
+            let db = shared().await?;
+            let code = match db.query("SELECT * FROM no_such_table", &[]).await {
+                Ok(_) => "no error".to_string(),
+                Err(e) => e.code().map(|c| c.code().to_string()).unwrap_or_else(|| format!("{e:?}")),
+            };
+            let n: i32 = db.query_one("SELECT 1", &[]).await?.get(0);
+            format!("{code} then {n}")
+        }
+        "/many" => {
+            let db = shared().await?;
+            let tasks: Vec<_> = (1..=8i32)
+                .map(|i| {
+                    tokio::spawn(async move {
+                        let row = db.query_one("SELECT $1::int4", &[&i]).await?;
+                        Ok::<i32, Error>(row.get(0))
+                    })
+                })
+                .collect();
+            let mut got = Vec::new();
+            for task in tasks {
+                got.push(task.await.unwrap()?.to_string());
+            }
+            got.join(",")
+        }
+        "/slow" => {
+            let db = connect().await?;
+            let n: i64 = db
+                .query_one("SELECT count(*) FROM generate_series(1, 10000000)", &[])
+                .await?
+                .get(0);
+            n.to_string()
+        }
+        "/nap1" => nap(1.0).await?,
+        "/nap6" => nap(6.0).await?,
+        "/pid" => {
+            let db = connect().await?;
+            let pid: i32 = db.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+            pid.to_string()
+        }
+        "/hits" => (HITS.fetch_add(1, Ordering::Relaxed) + 1).to_string(),
+        "/mark" => {
+            kept().await?.batch_execute("SET lacho.mark = 'kept'").await?;
+            "ok".into()
+        }
+        "/marked" => mark(kept().await?).await?,
+        "/fresh" => mark(&connect().await?).await?,
+        "/deadline" => {
+            let db = connect().await?;
+            let cancel = db.cancel_token();
+            match tokio::time::timeout(Duration::from_millis(500), db.query("SELECT pg_sleep(30)", &[])).await {
+                Ok(_) => "finished".into(),
+                Err(_) => {
+                    cancel.cancel_query(NoTls).await?;
+                    "timed out".into()
+                }
+            }
+        }
+        _ => "hello".into(),
+    })
+}
+
+async fn nap(seconds: f64) -> Result<String, Error> {
+    let db = connect().await?;
+    db.execute("SELECT pg_sleep($1)", &[&seconds]).await?;
+    Ok("slept".into())
+}
+"#;
+
+/// A program written for `sqlx` with a Postgres pool, as on any server.
+#[tokio::test]
+async fn sqlx_reaches_the_postgres_addon() {
+    let root = tmp("sqlx-postgres-app");
+    write(
+        &root,
+        &[("Cargo.toml", SQLX_PG_CARGO), ("src/main.rs", SQLX_PG_MAIN)],
+    );
+    let stage = build_guest(&root, "sqlx-pg").await;
+    let stage2 = stage.clone();
+    tokio::task::spawn_blocking(move || run_pg_client("sqlx-pg", &stage2))
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+const SQLX_PG_CARGO: &str = r#"
+[package]
+name = "sqlx-postgres-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util", "sync", "time"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres"] }
+"#;
+
+const SQLX_PG_MAIN: &str = r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::{Connection, PgConnection, Row};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const URL: &str = "postgres://postgres@localhost/postgres";
+
+/// Requests counted in the program's memory only.
+static HITS: AtomicU64 = AtomicU64::new(0);
+
+#[tokio::main]
+async fn main() {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body = match route(&path).await {
+                Ok(body) => body,
+                Err(e) => format!("error: {e:?}"),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+    }
+}
+
+/// The pool the quick requests share.
+async fn pool() -> Result<&'static PgPool, sqlx::Error> {
+    static POOL: tokio::sync::OnceCell<PgPool> = tokio::sync::OnceCell::const_new();
+    POOL.get_or_try_init(|| PgPoolOptions::new().max_connections(5).connect(URL))
+        .await
+}
+
+/// A connection kept for as long as the program runs, outside the pool,
+/// with a setting of its own.
+async fn kept() -> Result<tokio::sync::MutexGuard<'static, PgConnection>, sqlx::Error> {
+    static DB: tokio::sync::OnceCell<tokio::sync::Mutex<PgConnection>> =
+        tokio::sync::OnceCell::const_new();
+    let db = DB
+        .get_or_try_init(|| async {
+            Ok::<_, sqlx::Error>(tokio::sync::Mutex::new(PgConnection::connect(URL).await?))
+        })
+        .await?;
+    Ok(db.lock().await)
+}
+
+async fn mark(db: &mut PgConnection) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar("SELECT coalesce(current_setting('lacho.mark', true), '')")
+        .fetch_one(db)
+        .await
+}
+
+async fn count(db: &PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM notes").fetch_one(db).await
+}
+
+async fn route(path: &str) -> Result<String, sqlx::Error> {
+    Ok(match path {
+        "/setup" => {
+            let db = pool().await?;
+            sqlx::query("DROP TABLE IF EXISTS notes").execute(db).await?;
+            sqlx::query(
+                "CREATE TABLE notes (id bigserial PRIMARY KEY, body text NOT NULL, ok boolean NOT NULL DEFAULT true, note text)",
+            )
+            .execute(db)
+            .await?;
+            "ok".into()
+        }
+        "/fast" => {
+            let n: i32 = sqlx::query_scalar("SELECT 1").fetch_one(pool().await?).await?;
+            n.to_string()
+        }
+        "/write" => {
+            let id: i64 = sqlx::query_scalar("INSERT INTO notes (body) VALUES ($1) RETURNING id")
+                .bind("row")
+                .fetch_one(pool().await?)
+                .await?;
+            id.to_string()
+        }
+        "/count" => count(pool().await?).await?.to_string(),
+        "/rows" => {
+            let rows = sqlx::query("SELECT id, body, ok, note FROM notes WHERE id <= $1 ORDER BY id")
+                .bind(2i64)
+                .fetch_all(pool().await?)
+                .await?;
+            rows.iter()
+                .map(|r| {
+                    let note: Option<String> = r.get(3);
+                    format!(
+                        "{}:{}:{}:{}",
+                        r.get::<i64, _>(0),
+                        r.get::<String, _>(1),
+                        r.get::<bool, _>(2),
+                        note.unwrap_or_else(|| "none".into())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+        "/rollback" => {
+            let db = pool().await?;
+            let mut tx = db.begin().await?;
+            sqlx::query("INSERT INTO notes (body) VALUES ($1)").bind("gone").execute(&mut *tx).await?;
+            tx.rollback().await?;
+            count(db).await?.to_string()
+        }
+        "/commit" => {
+            let db = pool().await?;
+            let mut tx = db.begin().await?;
+            sqlx::query("INSERT INTO notes (body) VALUES ($1)").bind("kept").execute(&mut *tx).await?;
+            tx.commit().await?;
+            count(db).await?.to_string()
+        }
+        "/error" => {
+            let db = pool().await?;
+            let code = match sqlx::query("SELECT * FROM no_such_table").fetch_all(db).await {
+                Ok(_) => "no error".to_string(),
+                Err(e) => e
+                    .as_database_error()
+                    .and_then(|d| d.code().map(|c| c.into_owned()))
+                    .unwrap_or_else(|| format!("{e:?}")),
+            };
+            let n: i32 = sqlx::query_scalar("SELECT 1").fetch_one(db).await?;
+            format!("{code} then {n}")
+        }
+        "/many" => {
+            let db = pool().await?;
+            let tasks: Vec<_> = (1..=8i32)
+                .map(|i| {
+                    tokio::spawn(async move {
+                        sqlx::query_scalar::<_, i32>("SELECT $1::int4").bind(i).fetch_one(db).await
+                    })
+                })
+                .collect();
+            let mut got = Vec::new();
+            for task in tasks {
+                got.push(task.await.unwrap()?.to_string());
+            }
+            got.join(",")
+        }
+        "/slow" => {
+            let mut db = PgConnection::connect(URL).await?;
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM generate_series(1, 10000000)")
+                .fetch_one(&mut db)
+                .await?;
+            db.close().await?;
+            n.to_string()
+        }
+        "/nap1" => nap(1.0).await?,
+        "/nap6" => nap(6.0).await?,
+        "/pid" => {
+            let mut db = PgConnection::connect(URL).await?;
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut db).await?;
+            pid.to_string()
+        }
+        "/hits" => (HITS.fetch_add(1, Ordering::Relaxed) + 1).to_string(),
+        "/mark" => {
+            sqlx::query("SET lacho.mark = 'kept'").execute(&mut *kept().await?).await?;
+            "ok".into()
+        }
+        "/marked" => mark(&mut *kept().await?).await?,
+        "/fresh" => {
+            let mut db = PgConnection::connect(URL).await?;
+            let found = mark(&mut db).await?;
+            db.close().await?;
+            found
+        }
+        "/deadline" => {
+            let mut db = PgConnection::connect(URL).await?;
+            let slept = sqlx::query("SELECT pg_sleep(30)").execute(&mut db);
+            match tokio::time::timeout(Duration::from_millis(500), slept).await {
+                Ok(_) => "finished".into(),
+                Err(_) => "timed out".into(),
+            }
+        }
+        _ => "hello".into(),
+    })
+}
+
+async fn nap(seconds: f64) -> Result<String, sqlx::Error> {
+    let mut db = PgConnection::connect(URL).await?;
+    sqlx::query("SELECT pg_sleep($1)").bind(seconds).execute(&mut db).await?;
+    Ok("slept".into())
+}
+"#;
+
 async fn build_guest(root: &Path, app_id: &str) -> PathBuf {
     let stage = tmp(&format!("{app_id}-stage"));
     let env = HashMap::new();
@@ -2387,6 +3262,215 @@ fn run_idle_rust(stage: &Path) {
     rt.shutdown();
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Tokio's timers keep time, and keep it across a sleep. `interval` ticks
+/// on its period; a sleep counts from when it was made. A program with a
+/// ticker and a long timer waiting still goes to sleep with its memory; when
+/// it wakes, its clock has not gone back, the ticker ticks on, and the time
+/// it was asleep was not counted.
+#[tokio::test]
+async fn tokio_timers_keep_time_and_go_on_after_a_wake() {
+    let root = tmp("timers-app");
+    write(&root, &[("Cargo.toml", TIMERS_CARGO), ("src/main.rs", TIMERS_MAIN)]);
+    let stage = build_guest(&root, "timers").await;
+    let stage2 = stage.clone();
+    tokio::task::spawn_blocking(move || run_timers(&stage2)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+}
+
+fn run_timers(stage: &Path) {
+    let app = "timers";
+    let root = tmp("timers-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 4,
+        warm_max: 4,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap();
+    rt.bind_app(app, "org").unwrap();
+    rt.deploy(app, "d1", stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    let get = |path: &str| {
+        let (status, body) = hit(&rt, app, "GET", path, &[], b"");
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    };
+    let numbers = |path: &str| -> Vec<u64> {
+        let body = get(path);
+        body.split(' ')
+            .map(|n| n.parse().unwrap_or_else(|_| panic!("{path}: {body}")))
+            .collect()
+    };
+    // Never early; the upper bounds leave room for a busy machine.
+    let timers_keep_time = |when: &str| {
+        let t = numbers("/ticks");
+        assert!(t[0] < 80, "{when}: the first tick is at once, not after {} ms", t[0]);
+        assert!((500..1200).contains(&t[1]), "{when}: five 100 ms ticks took {} ms", t[1]);
+        let late = numbers("/late")[0];
+        assert!((300..480).contains(&late), "{when}: a 300 ms sleep made 200 ms before it was awaited ended at {late} ms");
+        let at = numbers("/at")[0];
+        assert!((200..500).contains(&at), "{when}: an interval starting in 200 ms first ticked at {at} ms");
+        let skip = numbers("/skip");
+        assert!((250..320).contains(&skip[0]), "{when}: a missed tick came at {} ms, not at once", skip[0]);
+        assert!((300..500).contains(&skip[1]), "{when}: the tick after a missed one came at {} ms, not on the period", skip[1]);
+        let out = numbers("/timeout")[0];
+        assert!((100..400).contains(&out), "{when}: a 100 ms timeout fired at {out} ms");
+    };
+    timers_keep_time("at first");
+
+    for wake in 1..=3 {
+        // Up for a while, so that a clock starting again from zero shows.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let before = numbers("/state");
+        let asked = std::time::Instant::now();
+        rt.sleep(app);
+        let going = asked.elapsed();
+        // Asleep: none of this time is the program's.
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        let after = numbers("/state");
+        assert_eq!(
+            after[0],
+            before[0] + 1,
+            "wake {wake}: the program started again instead of waking with its memory"
+        );
+        assert!(
+            after[2] >= before[2],
+            "wake {wake}: the program's clock went back, from {} to {} ms",
+            before[2],
+            after[2]
+        );
+        let passed = after[2] - before[2];
+        let most = going.as_millis() as u64 + 1000;
+        assert!(passed < most, "wake {wake}: {passed} ms passed on the program's clock across a sleep; the time asleep was counted");
+        assert!(
+            after[1] <= before[1] + most / 100 + 2,
+            "wake {wake}: the ticker made up for the time asleep, {} ticks at once",
+            after[1] - before[1]
+        );
+        // Awake again: the ticker ticks on.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let later = numbers("/state");
+        let ticks = later[1] - after[1];
+        assert!((4..=12).contains(&ticks), "wake {wake}: {ticks} ticks in 700 ms after the wake");
+        timers_keep_time(&format!("after wake {wake}"));
+    }
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const TIMERS_CARGO: &str = r#"
+[package]
+name = "timers-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util", "sync", "time"] }
+"#;
+
+const TIMERS_MAIN: &str = r#"
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::MissedTickBehavior;
+
+static HITS: AtomicU64 = AtomicU64::new(0);
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
+#[tokio::main]
+async fn main() {
+    STARTED.get_or_init(Instant::now);
+    // The program's own ticker.
+    tokio::spawn(async {
+        let mut every = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            every.tick().await;
+            TICKS.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    // A long timer, still waiting whenever the app goes to sleep.
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    loop {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body = route(&path).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+    }
+}
+
+async fn route(path: &str) -> String {
+    let t = Instant::now();
+    let ms = |t: Instant| t.elapsed().as_millis();
+    match path {
+        // Requests so far, ticks so far, milliseconds since the start.
+        "/state" => format!(
+            "{} {} {}",
+            HITS.fetch_add(1, Ordering::Relaxed) + 1,
+            TICKS.load(Ordering::Relaxed),
+            ms(*STARTED.get().unwrap())
+        ),
+        "/ticks" => {
+            let mut every = tokio::time::interval(Duration::from_millis(100));
+            every.tick().await;
+            let first = ms(t);
+            for _ in 0..5 {
+                every.tick().await;
+            }
+            format!("{first} {}", ms(t))
+        }
+        "/late" => {
+            let nap = tokio::time::sleep(Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            nap.await;
+            ms(t).to_string()
+        }
+        "/at" => {
+            let start = tokio::time::Instant::now() + Duration::from_millis(200);
+            let mut every = tokio::time::interval_at(start, Duration::from_millis(100));
+            every.tick().await;
+            ms(t).to_string()
+        }
+        "/skip" => {
+            let mut every = tokio::time::interval(Duration::from_millis(100));
+            every.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            every.tick().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            every.tick().await;
+            let missed = ms(t);
+            every.tick().await;
+            format!("{missed} {}", ms(t))
+        }
+        "/timeout" => {
+            let waited = tokio::time::timeout(Duration::from_millis(100), std::future::pending::<()>()).await;
+            assert!(waited.is_err());
+            ms(t).to_string()
+        }
+        _ => "hello".into(),
+    }
+}
+"#;
 
 /// A Rust program's own thread sleeps and wakes with it. The worker counts
 /// in a local, so only its frames hold the count: it goes on across memory

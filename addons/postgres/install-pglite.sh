@@ -11,6 +11,30 @@ TC="$(cd "$ROOT/.toolchain" && pwd -P)"
 OUT="$TC/pglite-build-out"
 [ -f "$OUT/pglite.wasi" ] || { echo "missing $OUT/pglite.wasi (run build-pglite.sh)" >&2; exit 1; }
 [ -f "$OUT/pglite-wasi.tar.xz" ] || { echo "missing $OUT/pglite-wasi.tar.xz" >&2; exit 1; }
+# A build the pool cannot place backends of is not installed (.toolchain is
+# shared: the engine there stays as it is).
+python3 - "$OUT/pglite.wasi" <<'PY' || { echo "[pglite] $OUT/pglite.wasi lacks the backend exports; not installed" >&2; exit 1; }
+import sys
+d = open(sys.argv[1], "rb").read()
+def leb(p):
+    r = s = 0
+    while True:
+        b = d[p]; p += 1; r |= (b & 0x7f) << s; s += 7
+        if not b & 0x80:
+            return r, p
+names, p = set(), 8
+while p < len(d):
+    sid = d[p]; size, q = leb(p + 1); end = q + size
+    if sid == 7:
+        n, q = leb(q)
+        for _ in range(n):
+            ln, q = leb(q); names.add(d[q:q + ln].decode()); q += ln + 1; _, q = leb(q)
+    p = end
+need = {"pgl_attach", "pgl_idle_signals", "pgl_backend_exit", "__stack_pointer", "pgl_stack_rebase"}
+missing = sorted(need - names)
+if missing:
+    print("missing exports:", ", ".join(missing)); sys.exit(1)
+PY
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 tar -xJf "$OUT/pglite-wasi.tar.xz" -C "$tmp"

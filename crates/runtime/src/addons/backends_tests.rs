@@ -599,6 +599,122 @@ fn connect(conn: &Conn, settings: &[(&str, &str)]) -> Answer {
     conn.wire(message(b'p', b"md5a4f1e2b3c4d5e6f708192a3b4c5d6e7f\0"))
 }
 
+/// The `BackendKeyData` (pid, secret key) in a startup reply.
+fn backend_key(reply: &[u8]) -> Option<(u32, u32)> {
+    let mut rest = reply;
+    while rest.len() >= 5 {
+        let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+        if rest[0] == b'K' && len == 12 {
+            return Some((u32::from_be_bytes(rest[5..9].try_into().unwrap()), u32::from_be_bytes(rest[9..13].try_into().unwrap())));
+        }
+        rest = &rest[1 + len..];
+    }
+    None
+}
+
+/// A connection from the app is in without a password: the reply to its
+/// startup packet is the whole welcome, down to ReadyForQuery. (A client
+/// with no password configured, such as a default `tokio-postgres` or
+/// `sqlx` setup, gives up when it is asked for one.)
+#[test]
+fn a_connection_is_in_without_a_password() {
+    let Some(app) = App::cold("no-password") else { return };
+    let a = app.conn(1);
+    let mut body = 196608u32.to_be_bytes().to_vec();
+    for (name, value) in [("user", "postgres"), ("database", "postgres")] {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(value.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    let mut packet = (body.len() as u32 + 4).to_be_bytes().to_vec();
+    packet.extend_from_slice(&body);
+    let reply = call(&app.bundle, "wire", vec![("bytes".into(), Value::Bytes(packet)), ("conn".into(), Value::Integer(1))]).unwrap();
+    // AuthenticationOk first; no request for a password anywhere.
+    assert_eq!(&reply[..9], &[b'R', 0, 0, 0, 8, 0, 0, 0, 0], "the reply starts with AuthenticationOk");
+    let mut kinds = Vec::new();
+    let mut rest = &reply[..];
+    while rest.len() >= 5 {
+        let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+        kinds.push(rest[0]);
+        rest = &rest[1 + len..];
+    }
+    assert_eq!(kinds.iter().filter(|k| **k == b'R').count(), 1, "one authentication message");
+    assert!(backend_key(&reply).is_some(), "the welcome has the backend's key");
+    assert_eq!(parse(&reply).status, Some('I'), "and ends ready for a query");
+    assert_eq!(a.rows("SELECT current_user"), s(&["postgres"]));
+}
+
+/// A client that prefers TLS asks for it before its startup packet (libpq
+/// and `sqlx` with a TLS feature do by default). It is told no, as a
+/// Postgres without TLS tells it, and goes on in the clear on that connection.
+#[test]
+fn a_request_for_tls_is_declined_and_the_connection_goes_on() {
+    let Some(app) = App::cold("tls-request") else { return };
+    let a = app.conn(1);
+    for request in [80877103u32, 80877104] {
+        let mut packet = 8u32.to_be_bytes().to_vec();
+        packet.extend_from_slice(&request.to_be_bytes());
+        let reply = call(&app.bundle, "wire", vec![("bytes".into(), Value::Bytes(packet)), ("conn".into(), Value::Integer(1))]).unwrap();
+        assert_eq!(reply, b"N", "request {request}");
+    }
+    let answer = connect(&a, &[]);
+    assert_eq!((answer.error, answer.status), (None, Some('I')));
+    assert_eq!(a.rows("SELECT 1"), s(&["1"]));
+}
+
+/// A client's cancel request, on a connection of its own as libpq, pgx and
+/// psycopg send it, stops the statement of the backend it names, and only
+/// with that backend's secret key.
+#[test]
+fn a_cancel_request_stops_the_statement_it_names() {
+    let Some(app) = App::cold("cancel-request") else { return };
+    let a = app.conn(1);
+    let mut body = 196608u32.to_be_bytes().to_vec();
+    for (name, value) in [("user", "postgres"), ("database", "template1")] {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(value.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    let mut packet = (body.len() as u32 + 4).to_be_bytes().to_vec();
+    packet.extend_from_slice(&body);
+    let first = call(&app.bundle, "wire", vec![("bytes".into(), Value::Bytes(packet)), ("conn".into(), Value::Integer(1))]).unwrap();
+    let mut startup = first.clone();
+    if parse(&first).status.is_none() {
+        startup.extend(call(&app.bundle, "wire", vec![("bytes".into(), Value::Bytes(message(b'p', b"md5a4f1e2b3c4d5e6f708192a3b4c5d6e7f\0"))), ("conn".into(), Value::Integer(1))]).unwrap());
+    }
+    let (pid, key) = backend_key(&startup).expect("the startup reply has the backend's key");
+    assert_eq!(a.rows("SELECT pg_backend_pid()"), s(&[&pid.to_string()]));
+    let cancel = |conn: u32, key: u32| {
+        let mut packet = vec![0, 0, 0, 16, 0x04, 0xd2, 0x16, 0x2e];
+        packet.extend_from_slice(&pid.to_be_bytes());
+        packet.extend_from_slice(&key.to_be_bytes());
+        let reply = call(&app.bundle, "wire", vec![("bytes".into(), Value::Bytes(packet)), ("conn".into(), Value::Integer(conn as i64))]).unwrap();
+        // The server answers a cancel request with nothing and closes.
+        assert!(reply.is_empty(), "a cancel request got an answer: {:?}", String::from_utf8_lossy(&reply));
+        app.conn(conn).hang_up();
+    };
+    // A wrong key does nothing.
+    let sleeping = a.spawn("SELECT pg_sleep(3)");
+    std::thread::sleep(Duration::from_millis(300));
+    cancel(2, key ^ 1);
+    let answer = sleeping.recv_timeout(Duration::from_secs(20)).expect("the sleep ended");
+    assert_eq!(answer.error, None, "cancelled with a wrong key");
+    // The right one stops it.
+    let started = Instant::now();
+    let sleeping = a.spawn("SELECT pg_sleep(30)");
+    std::thread::sleep(Duration::from_millis(300));
+    cancel(3, key);
+    let answer = sleeping.recv_timeout(Duration::from_secs(20)).expect("the cancelled sleep ended");
+    assert_eq!(answer.error.as_deref(), Some("57014"), "the statement was cancelled");
+    assert!(started.elapsed() < Duration::from_secs(10), "cancelled late: {:?}", started.elapsed());
+    // The connection goes on.
+    assert_eq!(a.rows("SELECT 1"), s(&["1"]));
+}
+
 #[test]
 fn startup_settings_apply_and_stay_with_their_connection() {
     let Some(app) = App::cold("startup-settings") else { return };
@@ -914,18 +1030,222 @@ fn concurrent_transfers_keep_the_books_balanced() {
     assert!(checks > 0);
 }
 
+/// Past the last backend a connection waits for one, as a client of a
+/// connection pool waits, instead of failing: it is served as soon as
+/// another connection closes.
 #[test]
-fn connections_past_the_last_backend_are_refused() {
+fn a_connection_past_the_last_backend_waits_for_one() {
     let Some(app) = App::cold("full") else { return };
     let conns: Vec<_> = (1..=super::backends::MAX_BACKENDS as u32).map(|id| app.conn(id)).collect();
     for conn in &conns {
         // Inside a transaction a connection keeps its backend.
         conn.rows("BEGIN");
     }
-    let extra = app.conn(100);
-    assert_eq!(extra.fails("SELECT 1"), "53300");
+    let waiting = app.conn(100).spawn("SELECT 1");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(waiting.try_recv().is_err(), "answered while every backend served another connection");
     conns[0].terminate();
-    assert_eq!(extra.rows("SELECT 1"), s(&["1"]));
+    let answer = waiting.recv_timeout(Duration::from_secs(10)).expect("served once a backend was free");
+    assert_eq!((answer.error, answer.rows), (None, s(&["1"])));
+}
+
+/// A normal close, with or without a Terminate, inside a transaction or
+/// not, resets the session without a notice or warning (Postgres would log
+/// each one: a log line per connection), and what was left open is rolled
+/// back.
+#[test]
+fn closing_a_connection_draws_no_warning() {
+    let Some(app) = App::cold("quiet-close") else { return };
+    let pool = app.bundle.pg.as_ref().expect("postgres backends");
+    app.conn(1).rows("CREATE TABLE t (v int)");
+    let before = pool.reset_notices();
+    let mut id = 2;
+    let mut next = || {
+        id += 1;
+        app.conn(id)
+    };
+    // Idle, then hung up / terminated.
+    let c = next();
+    c.rows("SELECT 1");
+    c.hang_up();
+    let c = next();
+    c.rows("SELECT 1");
+    c.terminate();
+    // Inside a transaction.
+    let c = next();
+    c.rows("BEGIN");
+    c.rows("INSERT INTO t VALUES (1)");
+    c.hang_up();
+    let c = next();
+    c.rows("BEGIN");
+    c.rows("INSERT INTO t VALUES (2)");
+    c.terminate();
+    // Inside a failed transaction.
+    let c = next();
+    c.rows("BEGIN");
+    c.fails("SELECT * FROM missing");
+    c.hang_up();
+    // A transaction opened in the same packet as the Terminate.
+    let c = next();
+    let mut bytes = super::pgwire::encode_query("BEGIN; INSERT INTO t VALUES (3)");
+    bytes.extend_from_slice(&[b'X', 0, 0, 0, 4]);
+    c.wire(bytes);
+    // Never used.
+    let c = next();
+    c.hang_up();
+    assert_eq!(pool.reset_notices() - before, 0, "a session reset drew a notice or warning");
+    let c = next();
+    assert_eq!(c.rows("SELECT count(*) FROM t"), s(&["0"]), "what a closed connection left open is rolled back");
+    assert_eq!(c.sql("SELECT 1").status, Some('I'));
+}
+
+/// initdb's SQL runs with initdb's settings: the system views and the SQL
+/// functions of `system_functions.sql` are in `pg_catalog`, nothing is in
+/// `public` (on the engine before: every view and 80 functions were in
+/// `public`, and `round(numeric)` had initdb's placeholder body).
+#[test]
+fn a_new_cluster_has_its_catalog_in_pg_catalog() {
+    let Some(app) = App::cold("catalog") else { return };
+    let a = app.conn(1);
+    assert_eq!(a.rows("SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace"), s(&["0"]));
+    assert_eq!(a.rows("SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace"), s(&["0"]));
+    assert_eq!(a.rows("SELECT to_regclass('pg_catalog.pg_roles') IS NOT NULL"), s(&["t"]));
+    assert_eq!(a.rows("SELECT to_regclass('pg_catalog.pg_stat_activity') IS NOT NULL"), s(&["t"]));
+    // Every SQL function of the catalog has its body.
+    assert_eq!(
+        a.rows("SELECT count(*) FROM pg_proc WHERE prosrc = 'see system_functions.sql' AND prosqlbody IS NULL"),
+        s(&["0"])
+    );
+    assert_eq!(a.rows("SELECT round(1.5::numeric)"), s(&["2"]));
+    assert_eq!(a.rows("SELECT lpad('a', 3)"), s(&["  a"]));
+    a.rows("CREATE TABLE sized (v int)");
+    assert_eq!(a.rows("SELECT pg_relation_size('sized')"), s(&["0"]));
+    // The leader sees the same catalog, with a backend's search path.
+    assert_eq!(rows_on_leader(&app, "SELECT round(2.5::numeric)"), s(&["3"]));
+}
+
+/// Going idle, a backend reports its state to `pg_stat_activity` and its
+/// statistics to shared memory, as `PostgresMain` does before
+/// ReadyForQuery: another connection sees them (on the engine before: never;
+/// function calls stayed 0 and an idle session showed `active`).
+#[test]
+fn an_idle_backend_reports_its_state_and_statistics() {
+    let Some(app) = App::cold("idle-report") else { return };
+    let (a, b) = (app.conn(1), app.conn(2));
+    a.rows("CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$BEGIN END;$$");
+    a.rows("CREATE TABLE counted (v int)");
+    a.rows("SET track_functions = 'all'");
+    a.rows("SELECT f()");
+    a.rows("SELECT f()");
+    a.rows("INSERT INTO counted VALUES (1), (2), (3)");
+    let pid = a.rows("SELECT pg_backend_pid()");
+    // A flush on demand, then the next time it goes idle.
+    a.rows("SELECT pg_stat_force_next_flush()");
+    b.rows("SET stats_fetch_consistency = 'none'");
+    assert_eq!(b.rows("SELECT calls FROM pg_stat_user_functions WHERE funcname = 'f'"), s(&["2"]));
+    assert_eq!(b.rows("SELECT n_tup_ins FROM pg_stat_user_tables WHERE relname = 'counted'"), s(&["3"]));
+    assert_eq!(b.rows(&format!("SELECT state FROM pg_stat_activity WHERE pid = {}", pid[0])), s(&["idle"]));
+    a.rows("BEGIN");
+    assert_eq!(b.rows(&format!("SELECT state FROM pg_stat_activity WHERE pid = {}", pid[0])), s(&["idle in transaction"]));
+    a.rows("ROLLBACK");
+}
+
+/// Backends run with a backend's settings, not initdb's or a debug run's:
+/// the planner may use every plan, system tables are protected, an error
+/// is an error, the log has no DEBUG or connection lines (on the engine
+/// before: `enable_seqscan` off, `allow_system_table_mods` on,
+/// `log_min_messages` debug1, `log_connections` on).
+#[test]
+fn backends_run_with_a_backends_settings() {
+    let Some(app) = App::cold("backend-settings") else { return };
+    let a = app.conn(1);
+    let expect = [
+        ("enable_seqscan", "on"),
+        ("enable_hashjoin", "on"),
+        ("allow_system_table_mods", "off"),
+        ("exit_on_error", "off"),
+        ("log_min_messages", "warning"),
+        ("log_connections", "off"),
+        ("log_disconnections", "off"),
+    ];
+    for (name, value) in expect {
+        assert_eq!(a.rows(&format!("SHOW {name}")), s(&[value]), "connection: {name}");
+        assert_eq!(rows_on_leader(&app, &format!("SHOW {name}")), s(&[value]), "leader: {name}");
+    }
+    a.rows("CREATE TABLE small (id int PRIMARY KEY, v int)");
+    a.rows("INSERT INTO small SELECT x, x FROM generate_series(1, 3) x");
+    a.rows("ANALYZE small");
+    let plan = a.rows("EXPLAIN (COSTS OFF) SELECT * FROM small");
+    assert_eq!(plan, s(&["Seq Scan on small"]));
+    // System catalogs take no DDL (a superuser may still UPDATE them, as in
+    // Postgres since 12: that is not what the switch guards).
+    assert_eq!(a.fails("ALTER TABLE pg_catalog.pg_class ADD COLUMN lacho_probe int"), "42501");
+    assert_eq!(a.rows("SELECT count(*) FROM pg_attribute WHERE attname = 'lacho_probe'"), s(&["0"]));
+}
+
+/// Reading the system's locales (what initdb does at an app's first start)
+/// draws no warning: there are no pipes, and the list is a plain file.
+#[test]
+fn reading_the_system_locales_draws_no_warning() {
+    let Some(app) = App::cold("locales") else { return };
+    let c = app.conn(1);
+    let reply = call(
+        &app.bundle,
+        "wire",
+        vec![
+            ("bytes".into(), Value::Bytes(super::pgwire::encode_query("SELECT pg_import_system_collations('pg_catalog') >= 0"))),
+            ("conn".into(), Value::Integer(c.id as i64)),
+        ],
+    )
+    .unwrap();
+    let answer = parse(&reply);
+    assert_eq!((answer.error, answer.rows), (None, s(&["t"])));
+    let mut rest = &reply[..];
+    while rest.len() >= 5 {
+        let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+        assert_ne!(rest[0], b'N', "a notice: {}", String::from_utf8_lossy(&rest[5..1 + len]));
+        rest = &rest[1 + len..];
+    }
+}
+
+/// A connection that hangs up while it waits for a backend leaves the
+/// line: the one after it gets the next free backend.
+#[test]
+fn a_waiting_connection_that_hangs_up_leaves_the_line() {
+    let Some(app) = App::cold("waitline") else { return };
+    let conns: Vec<_> = (1..=super::backends::MAX_BACKENDS as u32).map(|id| app.conn(id)).collect();
+    for conn in &conns {
+        conn.rows("BEGIN");
+    }
+    let first = app.conn(100).spawn("SELECT 1");
+    std::thread::sleep(Duration::from_millis(300));
+    let second = app.conn(101).spawn("SELECT 2");
+    std::thread::sleep(Duration::from_millis(300));
+    app.conn(100).hang_up();
+    let gave_up = first.recv_timeout(Duration::from_secs(10)).expect("the hung-up connection stopped waiting");
+    assert_eq!(gave_up.error.as_deref(), Some("08006"));
+    conns[0].terminate();
+    let answer = second.recv_timeout(Duration::from_secs(10)).expect("the next in line was served");
+    assert_eq!((answer.error, answer.rows), (None, s(&["2"])));
+}
+
+/// Ten connections in a transaction at once, as a Node `pg` pool opens by
+/// default under load: every one has a backend of its own.
+#[test]
+fn ten_connections_in_transactions_at_once_have_a_backend_each() {
+    let Some(app) = App::cold("ten") else { return };
+    let conns: Vec<_> = (1..=10u32).map(|id| app.conn(id)).collect();
+    let mut pids = Vec::new();
+    for conn in &conns {
+        conn.rows("BEGIN");
+        pids.push(conn.rows("SELECT pg_backend_pid()").remove(0));
+    }
+    pids.sort();
+    pids.dedup();
+    assert_eq!(pids.len(), 10, "{pids:?}");
+    for conn in &conns {
+        conn.rows("COMMIT");
+    }
 }
 
 #[test]
@@ -1183,6 +1503,28 @@ fn postgres_isolation_suite() {
         (at, started)
     }
 
+    /// An ErrorResponse with severity FATAL or PANIC among the replies.
+    fn fatal_in(bytes: &[u8]) -> bool {
+        let mut at = 0;
+        while at + 5 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[at + 1..at + 5].try_into().unwrap()) as usize;
+            let end = (at + 1 + len).min(bytes.len());
+            if bytes[at] == b'E' {
+                let mut f = at + 5;
+                while f < end && bytes[f] != 0 {
+                    let kind = bytes[f];
+                    let stop = bytes[f + 1..end].iter().position(|&b| b == 0).map_or(end, |p| f + 1 + p);
+                    if kind == b'V' && matches!(&bytes[f + 1..stop], b"FATAL" | b"PANIC") {
+                        return true;
+                    }
+                    f = stop + 1;
+                }
+            }
+            at = end;
+        }
+        false
+    }
+
     fn serve(mut tcp: TcpStream, bundle: Arc<AddonBundle>, conn: u32) {
         let c = Conn { bundle: Arc::clone(&bundle), id: conn };
         let (mut buf, mut started, mut chunk) = (Vec::new(), false, [0u8; 65536]);
@@ -1209,6 +1551,12 @@ fn postgres_isolation_suite() {
             match reply {
                 Ok(bytes) => {
                     if tcp.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    // Postgres closes the connection after a FATAL error; a
+                    // guest's socket reads end of stream there (it does after
+                    // every reply), a TCP client only when it is closed.
+                    if fatal_in(&bytes) {
                         break;
                     }
                 }
@@ -1253,4 +1601,99 @@ fn postgres_isolation_suite() {
         eprintln!("{line}");
     }
     eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Times of the installed engine, for comparing builds on one machine:
+/// `cargo test -p lacho-runtime --lib postgres_engine_timings -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn postgres_engine_timings() {
+    fn median(mut v: Vec<Duration>) -> Duration {
+        v.sort();
+        v[v.len() / 2]
+    }
+    fn timed(f: impl FnOnce()) -> Duration {
+        let began = Instant::now();
+        f();
+        began.elapsed()
+    }
+    let Some(app) = App::cold("timings") else { return };
+    let size = std::fs::metadata(crate::merge::find_toolchain().unwrap().join(crate::merge::POSTGRES_OWN_WASM)).unwrap().len();
+    eprintln!("TIMING engine size {size} bytes");
+
+    // A backend's start: a new connection's first statement.
+    app.conn(50).rows("SELECT 1");
+    let before = app.memory.memory.data_size();
+    let starts: Vec<Duration> = (1..=5u32).map(|id| timed(|| assert_eq!(app.conn(id).rows("SELECT 1"), s(&["1"])))).collect();
+    eprintln!("TIMING connection start (attach + first statement) median {:?} all {starts:?}", median(starts.clone()));
+    // What one more backend adds to the app's memory: its parked static
+    // range, its C stack (reserved; pages it never touched stay unbacked)
+    // and its heap.
+    let grown = app.memory.memory.data_size() - before;
+    eprintln!("TIMING memory per backend {} KiB (of which C stack reserved {} KiB)", grown / 5 / 1024, super::backends::STACK_BYTES / 1024);
+    for id in 1..=5u32 {
+        app.conn(id).terminate();
+    }
+
+    let a = app.conn(10);
+    a.rows("SELECT 1");
+    let trips: Vec<Duration> = (0..2000).map(|_| timed(|| assert_eq!(a.rows("SELECT 1"), s(&["1"])))).collect();
+    let mean = trips.iter().sum::<Duration>() / trips.len() as u32;
+    eprintln!("TIMING SELECT 1 round trip median {:?} mean {mean:?}", median(trips));
+
+    let counts: Vec<Duration> = (0..3)
+        .map(|_| timed(|| assert_eq!(a.rows("SELECT count(*) FROM generate_series(1, 30000000)"), s(&["30000000"]))))
+        .collect();
+    eprintln!("TIMING count of 30M generate_series median {:?} all {counts:?}", median(counts.clone()));
+
+    a.rows("CREATE TABLE w (id int PRIMARY KEY, v text)");
+    let commits = timed(|| {
+        for i in 0..2000 {
+            a.rows(&format!("INSERT INTO w VALUES ({i}, 'row {i}')"));
+        }
+    });
+    eprintln!("TIMING 2000 inserts, a commit each: {commits:?} ({:?} per commit)", commits / 2000);
+    let batch = timed(|| {
+        a.rows("INSERT INTO w SELECT g, 'row ' || g FROM generate_series(10000, 209999) g");
+    });
+    eprintln!("TIMING 200000 rows in one insert: {batch:?}");
+    let update = timed(|| {
+        a.rows("UPDATE w SET v = v || '!'");
+    });
+    eprintln!("TIMING update of 202000 rows: {update:?}");
+}
+
+/// The messages between the host and Postgres never touch the disk: a
+/// statement waits for no file call there, however busy the disk is.
+#[test]
+fn statements_pass_through_memory_not_files() {
+    let Some(app) = App::cold("wiremem") else { return };
+    let (a, b) = (app.conn(1), app.conn(2));
+    a.rows("CREATE TABLE w (id int)");
+    b.rows("INSERT INTO w VALUES (1)");
+    assert_eq!(rows_on_leader(&app, "SELECT count(*) FROM w"), s(&["1"]));
+    let wire_files_on_disk = |dir: &std::path::Path| -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in walk(dir) {
+            let name = entry.file_name().unwrap().to_string_lossy().to_string();
+            if name.starts_with(".s.PGSQL.5432") && !name.ends_with(".lock") && !name.ends_with(".opts") {
+                found.push(name);
+            }
+        }
+        found
+    };
+    assert_eq!(wire_files_on_disk(&app.dir), Vec::<String>::new());
+}
+
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
 }

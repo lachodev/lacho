@@ -1474,6 +1474,138 @@ func main() {
     assert!(cold, "sleep must drop the warm slot");
 }
 
+/// Go's timers go on across a sleep. A program with a ticker and a long
+/// timer waiting still goes to sleep with its memory; when it wakes, its
+/// clock has not gone back, the ticker ticks on, a sleep takes as long as it
+/// says, and the time the app was asleep was not counted.
+#[tokio::test]
+async fn go_timers_go_on_after_a_wake() {
+    let root = tmp("go-timers");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/timers\n\ngo 1.24\n"),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"fmt"
+	"net/http"
+	"sync/atomic"
+	"time"
+)
+
+var hits, ticks atomic.Int64
+var started = time.Now()
+
+func main() {
+	// The program's own ticker.
+	go func() {
+		for range time.Tick(100 * time.Millisecond) {
+			ticks.Add(1)
+		}
+	}()
+	// A long timer, still waiting whenever the app goes to sleep.
+	go func() {
+		for {
+			time.Sleep(10 * time.Minute)
+		}
+	}()
+	// Requests so far, ticks so far, milliseconds since the start.
+	http.HandleFunc("/state", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%d %d %d", hits.Add(1), ticks.Load(), time.Since(started).Milliseconds())
+	})
+	http.HandleFunc("/nap", func(w http.ResponseWriter, r *http.Request) {
+		t := time.Now()
+		time.Sleep(200 * time.Millisecond)
+		fmt.Fprintf(w, "%d", time.Since(t).Milliseconds())
+	})
+	http.ListenAndServe(":8080", nil)
+}
+"#,
+            ),
+        ],
+    );
+    let (stage, log) = build_go("go-timers", &root, None).await;
+    assert!(log.contains("go: guest.wasm"), "{log}");
+    std::thread::spawn(move || {
+        const APP: &str = "go-timers";
+        let run = tmp("go-timers-run");
+        let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+            data_root: run.join("data"),
+            max_instances: 2,
+            warm_max: 2,
+            host_memory_bytes: None,
+            defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+            egress: lacho_runtime::EgressConfig::default(),
+            addon_wasm: HashMap::new(),
+            module_cache: None,
+        })
+        .unwrap();
+        rt.bind_app(APP, "org").unwrap();
+        rt.deploy(APP, "d1", &stage, &lacho_runtime::DeployOptions::default())
+            .unwrap();
+        let numbers = |path: &str| -> Vec<u64> {
+            let reply = rt
+                .serve(
+                    APP,
+                    lacho_runtime::Request {
+                        method: "GET".into(),
+                        path: path.into(),
+                        query: String::new(),
+                        headers: vec![("host".into(), "go-timers.test".into())],
+                        body: vec![],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+            let body = String::from_utf8_lossy(&reply.body).into_owned();
+            assert_eq!(reply.status, 200, "{path}: {body}");
+            body.split(' ')
+                .map(|n| n.parse().unwrap_or_else(|_| panic!("{path}: {body}")))
+                .collect()
+        };
+        let nap = numbers("/nap")[0];
+        assert!((200..600).contains(&nap), "a 200 ms sleep took {nap} ms");
+        for wake in 1..=3 {
+            // Up for a while, so that a clock starting again from zero shows.
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            let before = numbers("/state");
+            let asked = std::time::Instant::now();
+            rt.sleep(APP);
+            let going = asked.elapsed();
+            // Asleep: none of this time is the program's.
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+            let after = numbers("/state");
+            assert_eq!(
+                after[0],
+                before[0] + 1,
+                "wake {wake}: the program started again instead of waking with its memory"
+            );
+            assert!(
+                after[2] >= before[2],
+                "wake {wake}: the program's clock went back, from {} to {} ms",
+                before[2],
+                after[2]
+            );
+            let passed = after[2] - before[2];
+            let most = going.as_millis() as u64 + 1000;
+            assert!(passed < most, "wake {wake}: {passed} ms passed on the program's clock across a sleep; the time asleep was counted");
+            // Awake again: the ticker ticks on and a sleep keeps its time.
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let later = numbers("/state");
+            let ticks = later[1] - after[1];
+            assert!((4..=12).contains(&ticks), "wake {wake}: {ticks} ticks in 700 ms after the wake");
+            let nap = numbers("/nap")[0];
+            assert!((200..600).contains(&nap), "wake {wake}: a 200 ms sleep took {nap} ms");
+        }
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(run);
+    })
+    .join()
+    .unwrap();
+}
+
 /// One wasm, full idle cycle: a Go app with SQLite, Valkey and Postgres linked
 /// into its module writes to all three, sleeps (memory image), wakes hot with
 /// its data, keeps writing, then reloads (no image) and boots cold from files.

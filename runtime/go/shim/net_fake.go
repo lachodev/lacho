@@ -35,6 +35,20 @@ func lachoWait() int32
 //go:linkname lachoIdlePause runtime.lachoIdlePause
 func lachoIdlePause()
 
+// Nanoseconds until Go's next timer is due: 0 when one is due now, -1 when
+// no timer is waiting.
+//
+//go:linkname lachoTimerWait runtime.lachoTimerWait
+func lachoTimerWait() int64
+
+// A host timer: the wait ends when it does.
+//
+//go:wasmimport lacho_host timer
+func lachoTimer(ms int64, idOut *int32) int32
+
+//go:wasmimport lacho_host job_drop
+func lachoJobDrop(id int32)
+
 //go:wasmimport lacho_host try_accept
 func lachoTryAccept(ptr *byte, cap int32, idOut *int32, nOut *int32) int32
 
@@ -81,7 +95,30 @@ func init() {
 }
 
 func ioPoller() {
+	// The host timer that ends the wait when Go's next timer is due.
+	var alarm int32
 	for {
+		// Go runs its timers (time.Sleep, tickers, deadlines) when it
+		// schedules goroutines, and it schedules none while this goroutine
+		// is inside the host. So the wait is told when the next timer is
+		// due. After an idle sleep the host no longer knows the alarm; it
+		// is set again here from Go's timers, on a clock that stood still
+		// while the app slept.
+		if alarm != 0 {
+			lachoJobDrop(alarm)
+			alarm = 0
+		}
+		if wait := lachoTimerWait(); wait == 0 {
+			// A timer is due: let the scheduler run it.
+			wakeWaiters()
+			runtime.Gosched()
+			continue
+		} else if wait > 0 {
+			var id int32
+			if lachoTimer((wait+999_999)/1_000_000, &id) >= 0 {
+				alarm = id
+			}
+		}
 		switch lachoWait() {
 		case 1:
 			wakeWaiters()

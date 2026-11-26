@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -37,8 +37,9 @@ use crate::memory_budget::AppMemoryBudget;
 use crate::shared_wasi::SharedWasi;
 use crate::snapshot;
 
-/// Attached backends an app can have; a connection past this is refused.
-pub(crate) const MAX_BACKENDS: usize = 8;
+/// Attached backends an app can have (Postgres has 16 PGPROCs, the leader
+/// has one); a connection past this waits for one ([`CONNECTION_WAIT`]).
+pub(crate) const MAX_BACKENDS: usize = 15;
 
 /// How long a backend runs before a waiting one gets the turn.
 pub(crate) const QUANTUM: Duration = Duration::from_millis(2);
@@ -46,6 +47,11 @@ pub(crate) const QUANTUM: Duration = Duration::from_millis(2);
 /// A connection idle this long, outside a transaction, may lose its backend
 /// to a new connection when every slot is taken.
 const RECLAIM_AFTER: Duration = Duration::from_secs(30);
+
+/// How long a connection waits for a backend when every one serves another
+/// connection; then it is refused (`53300`), as Postgres refuses one past
+/// `max_connections`.
+const CONNECTION_WAIT: Duration = Duration::from_secs(60);
 
 const PAGE: usize = 65536;
 
@@ -435,7 +441,8 @@ struct Slot {
     conn: Option<u32>,
     /// A backend runs in this slot (its `PGPROC` is taken).
     attached: bool,
-    /// Its last reply left a transaction open.
+    /// Its last reply left a transaction open, or did not end with a
+    /// `ReadyForQuery` (the state is not known: it may be in one).
     in_transaction: bool,
     last_used: Instant,
     /// The guest hung up while the backend was inside a call.
@@ -445,6 +452,13 @@ struct Slot {
     /// reset: a cancel landing after the call would hit the next connection.
     cancelling: bool,
     cancelled: bool,
+    /// The secret key its connection was given in `BackendKeyData`, for a
+    /// cancel request. Ours, not the backend's: a backend outlives its
+    /// connections, and a key an earlier client saw must not reach a later one.
+    cancel_key: Option<u32>,
+    /// A client's cancel request is on its way to this backend: it is not
+    /// given to another connection before it is there.
+    signalling: bool,
 }
 
 impl Slot {
@@ -457,6 +471,8 @@ impl Slot {
             hung_up: false,
             cancelling: false,
             cancelled: false,
+            cancel_key: None,
+            signalling: false,
         }
     }
 }
@@ -468,6 +484,8 @@ struct Conns {
     /// Connections whose backend was given to another or terminated: their
     /// next message is answered with this error, once.
     evicted: Vec<(u32, Vec<u8>)>,
+    /// Connections waiting for a backend, first come first served.
+    waiting: std::collections::VecDeque<u32>,
 }
 
 /// What it takes to start one more backend.
@@ -505,6 +523,10 @@ mod label {
     pub(super) fn in_transaction(slot: usize) -> String {
         format!("pg.intx.{slot}")
     }
+    /// The cancel key of a slot's connection, plus one (0: none).
+    pub(super) fn cancel_key(slot: usize) -> String {
+        format!("pg.ckey.{slot}")
+    }
     /// Heap runs: lists 0.. are slots 1.., the last one the free runs. Each
     /// run is (first page << 32) | pages.
     pub(super) fn heap_count(list: usize) -> String {
@@ -530,6 +552,8 @@ pub(crate) struct PgPool {
     conns: Mutex<Conns>,
     /// A slot's cancel was sent (`Slot::cancelling` went false).
     cancel_sent: Condvar,
+    /// A slot stopped serving its connection, or a waiting one left.
+    slot_freed: Condvar,
     spawn: Spawn,
     /// The process image a backend starts from (the range, never run).
     pristine_at: usize,
@@ -545,17 +569,25 @@ pub(crate) struct PgPool {
     imaged: AtomicBool,
     /// The leader moves to a stack of its own before its next statement.
     leader_needs_stack: AtomicBool,
+    /// Notices and warnings session resets drew: a normal close draws none.
+    reset_notices: AtomicU64,
 }
 
 /// Leave the session of a connection that is over: no open transaction, no
 /// prepared statements, settings, temp tables or advisory locks. `false`
 /// when the backend could not be brought back to that.
-fn reset_session(inst: &mut AddonInstance) -> (bool, u64) {
+/// `open`: the session may be inside a transaction (its last reply said so,
+/// or did not say). Only then is it rolled back: ROLLBACK outside one logs
+/// a warning, and a normal close logs nothing.
+fn reset_session(inst: &mut AddonInstance, open: bool, notices: &AtomicU64) -> (bool, u64) {
     let mut ran = 0;
-    // ROLLBACK outside a transaction is a warning, not an error.
-    for sql in ["ROLLBACK", "DISCARD ALL"] {
+    let rollback: &[&str] = if open { &["ROLLBACK", "DISCARD ALL"] } else { &["DISCARD ALL"] };
+    for &sql in rollback {
         let (reply, spent, after) = inst.pg_wire(&super::pgwire::encode_query(sql));
         ran += spent;
+        if let Ok(reply) = &reply {
+            notices.fetch_add(count_notices(reply), Ordering::Relaxed);
+        }
         let idle = reply.is_ok_and(|r| ready_status(&r) == Some(b'I'));
         if matches!(after, After::Gone) || !idle {
             return (false, ran);
@@ -563,6 +595,36 @@ fn reset_session(inst: &mut AddonInstance) -> (bool, u64) {
     }
     // What the client set in its startup packet: RESET went back to that.
     (inst.pg_client_reset(), ran)
+}
+
+/// `NoticeResponse` messages in `reply`.
+fn count_notices(mut reply: &[u8]) -> u64 {
+    let mut n = 0;
+    while reply.len() >= 5 {
+        let len = u32::from_be_bytes(reply[1..5].try_into().expect("4 bytes")) as usize;
+        n += (reply[0] == b'N') as u64;
+        reply = reply.get(1 + len..).unwrap_or_default();
+    }
+    n
+}
+
+/// A `CancelRequest` packet: the pid and secret key it names.
+fn cancel_request(bytes: &[u8]) -> Option<(u32, u32)> {
+    let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+    (bytes.len() == 16 && word(0) == 16 && word(4) == 80877102).then(|| (word(8), word(12)))
+}
+
+/// Where the secret key of a `BackendKeyData` message in `reply` is.
+fn backend_key_at(reply: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while at + 5 <= reply.len() {
+        let len = u32::from_be_bytes(reply[at + 1..at + 5].try_into().expect("4 bytes")) as usize;
+        if reply[at] == b'K' && len == 12 && at + 13 <= reply.len() {
+            return Some(at + 9);
+        }
+        at += 1 + len;
+    }
+    None
 }
 
 /// A Postgres `ErrorResponse` that ends the connection.
@@ -638,6 +700,7 @@ impl PgPool {
             s.attached = get(&label::attached(slot)) == Some(1);
             s.conn = get(&label::conn(slot)).filter(|c| *c > 0).map(|c| (c - 1) as u32);
             s.in_transaction = get(&label::in_transaction(slot)) == Some(1);
+            s.cancel_key = get(&label::cancel_key(slot)).filter(|k| *k > 0).map(|k| (k - 1) as u32);
         }
         let leader_needs_stack = stacks[0] == 0;
         let shared = PgShared::new(app_memory.memory.clone(), start as usize, end as usize, current as usize, parks, stacks);
@@ -684,7 +747,8 @@ impl PgPool {
             leader,
             shared,
             backends: (0..MAX_BACKENDS).map(|_| Mutex::new(None)).collect(),
-            conns: Mutex::new(Conns { by_conn, slots: seed.slots, evicted: Vec::new() }),
+            conns: Mutex::new(Conns { by_conn, slots: seed.slots, evicted: Vec::new(), waiting: Default::default() }),
+            slot_freed: Condvar::new(),
             cancel_sent: Condvar::new(),
             spawn: Spawn {
                 engine: engine.clone(),
@@ -699,6 +763,7 @@ impl PgPool {
             params_at: seed.params_at,
             durable_dir: durable_dir.to_path_buf(),
             leader_in_transaction: AtomicBool::new(false),
+            reset_notices: AtomicU64::new(0),
             borrowed: std::sync::atomic::AtomicU32::new(0),
             imaged: AtomicBool::new(false),
             leader_needs_stack: AtomicBool::new(seed.leader_needs_stack),
@@ -830,7 +895,9 @@ impl PgPool {
     }
 
     /// The slot of `conn`, taking one for a connection seen for the first
-    /// time. `Err` is the reply for a connection that gets none.
+    /// time. When every slot serves a connection it waits, behind the
+    /// connections that came before it, until one is free. `Err` is the reply
+    /// for a connection that gets none.
     fn slot_of(&self, conn: u32) -> Result<usize, Vec<u8>> {
         let mut conns = self.conns();
         if let Some(at) = conns.evicted.iter().position(|(c, _)| *c == conn) {
@@ -839,8 +906,54 @@ impl PgPool {
         if let Some(slot) = conns.by_conn.get(&conn) {
             return Ok(*slot);
         }
-        // A backend that is already running first, then an empty slot.
-        let free = |attached: bool| move |(_, s): &(usize, &Slot)| s.conn.is_none() && s.attached == attached;
+        let deadline = Instant::now() + CONNECTION_WAIT;
+        let mut queued = false;
+        loop {
+            if queued && !conns.waiting.contains(&conn) {
+                // It hung up while it waited.
+                return Err(fatal("08006", "the connection closed while it waited for a backend"));
+            }
+            let first = conns.waiting.front().is_none_or(|c| *c == conn);
+            if first {
+                if let Some(i) = self.free_slot(&mut conns, conn) {
+                    if queued {
+                        conns.waiting.pop_front();
+                    }
+                    conns.slots[i].conn = Some(conn);
+                    conns.slots[i].last_used = Instant::now();
+                    conns.by_conn.insert(conn, i + 1);
+                    // The next in line may find a slot too.
+                    if !conns.waiting.is_empty() {
+                        self.slot_freed.notify_all();
+                    }
+                    return Ok(i + 1);
+                }
+            }
+            if !queued {
+                conns.waiting.push_back(conn);
+                queued = true;
+                tracing::info!("{}: postgres connection {conn} waits for a backend", self.app_id);
+            }
+            let now = Instant::now();
+            if now >= deadline || self.shared.closing() {
+                conns.waiting.retain(|c| *c != conn);
+                self.slot_freed.notify_all();
+                return Err(fatal("53300", "sorry, too many clients already"));
+            }
+            // A slot is freed with a notify; an idle connection becomes
+            // reclaimable with time, and the app may be closing: look again
+            // at least this often.
+            let wait = (deadline - now).min(Duration::from_millis(250));
+            conns = self.slot_freed.wait_timeout(conns, wait).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// A slot for `conn` when there is one: a backend that is already
+    /// running first, then an empty slot, then the backend of a connection
+    /// that has been idle outside a transaction for a while (it is told so
+    /// at its next message, and the session is reset first).
+    fn free_slot(&self, conns: &mut Conns, conn: u32) -> Option<usize> {
+        let free = |attached: bool| move |(_, s): &(usize, &Slot)| s.conn.is_none() && !s.signalling && s.attached == attached;
         let taken = conns
             .slots
             .iter()
@@ -848,44 +961,37 @@ impl PgPool {
             .find(free(true))
             .or_else(|| conns.slots.iter().enumerate().find(free(false)))
             .map(|(i, _)| i);
-        let i = match taken {
-            Some(i) => i,
-            None => {
-                // Every slot serves a connection. One that has been idle
-                // outside a transaction for a while gives its backend up.
-                let idle = conns
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, s)| {
-                        !s.in_transaction
-                            && !s.hung_up
-                            && s.last_used.elapsed() >= RECLAIM_AFTER
-                            && self.backends[*i].try_lock().is_ok()
-                    })
-                    .min_by_key(|(_, s)| s.last_used)
-                    .map(|(i, _)| i);
-                let Some(i) = idle else {
-                    return Err(fatal("53300", "sorry, too many clients already"));
-                };
-                let old = conns.slots[i].conn.take().expect("a taken slot has a connection");
-                conns.by_conn.remove(&old);
-                conns.evicted.push((old, fatal("57P05", "terminating connection due to idle-session timeout")));
-                // The session is reset before the new connection uses it.
-                conns.slots[i].hung_up = true;
-                tracing::info!("{}: postgres connection {old} idle; its backend goes to connection {conn}", self.app_id);
-                i
-            }
-        };
-        conns.slots[i].conn = Some(conn);
-        conns.slots[i].last_used = Instant::now();
-        conns.by_conn.insert(conn, i + 1);
-        Ok(i + 1)
+        if taken.is_some() {
+            return taken;
+        }
+        let i = conns
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| {
+                !s.in_transaction && !s.hung_up && !s.signalling && s.last_used.elapsed() >= RECLAIM_AFTER && self.backends[*i].try_lock().is_ok()
+            })
+            .min_by_key(|(_, s)| s.last_used)
+            .map(|(i, _)| i)?;
+        let old = conns.slots[i].conn.take().expect("a taken slot has a connection");
+        conns.by_conn.remove(&old);
+        conns.evicted.push((old, fatal("57P05", "terminating connection due to idle-session timeout")));
+        conns.slots[i].hung_up = true;
+        tracing::info!("{}: postgres connection {old} idle; its backend goes to connection {conn}", self.app_id);
+        Some(i)
     }
 
     /// Wire bytes from `conn` to its backend. The reply is wire bytes too,
     /// also when the connection gets no backend.
     fn wire(&self, conn: u32, bytes: &[u8]) -> (Result<Vec<u8>, String>, u64) {
+        // A cancel request is a connection of its own: it gets no backend,
+        // and no answer (the client closes it).
+        if let Some((pid, key)) = cancel_request(bytes) {
+            if !self.conns().by_conn.contains_key(&conn) {
+                self.cancel(pid, key);
+                return (Ok(Vec::new()), 0);
+            }
+        }
         let slot = match self.slot_of(conn) {
             Ok(slot) => slot,
             Err(reply) => return (Ok(reply), 0),
@@ -893,9 +999,14 @@ impl PgPool {
         let mut backend = self.backends[slot - 1].lock().unwrap_or_else(|e| e.into_inner());
         let mut ran = 0;
         // A session left by an earlier connection is reset first.
-        if std::mem::take(&mut self.conns().slots[slot - 1].hung_up) {
+        let left = {
+            let mut conns = self.conns();
+            let s = &mut conns.slots[slot - 1];
+            std::mem::take(&mut s.hung_up).then_some(std::mem::take(&mut s.in_transaction))
+        };
+        if let Some(open) = left {
             if let Some(inst) = backend.as_mut() {
-                let (ok, spent) = reset_session(inst);
+                let (ok, spent) = reset_session(inst, open, &self.reset_notices);
                 ran += spent;
                 if !ok {
                     self.retire(slot, &mut backend);
@@ -915,7 +1026,7 @@ impl PgPool {
             }
         }
         let inst = backend.as_mut().expect("backend started");
-        let (result, spent, after) = inst.pg_wire(bytes);
+        let (mut result, spent, after) = inst.pg_wire(bytes);
         ran += spent;
         let terminating = inst.take_terminating();
         if terminating != 0 {
@@ -937,10 +1048,15 @@ impl PgPool {
                 let mut conns = self.conns();
                 let s = &mut conns.slots[slot - 1];
                 s.last_used = Instant::now();
-                if let Ok(reply) = &result {
-                    if let Some(status) = ready_status(reply) {
-                        s.in_transaction = status != b'I';
+                if let Ok(reply) = result.as_mut() {
+                    if let Some(at) = backend_key_at(reply) {
+                        let key = rand::random::<u32>();
+                        reply[at..at + 4].copy_from_slice(&key.to_be_bytes());
+                        s.cancel_key = Some(key);
                     }
+                }
+                if let Ok(reply) = &result {
+                    s.in_transaction = ready_status(reply).is_none_or(|status| status != b'I');
                 }
                 if s.hung_up {
                     // The guest hung up while this call ran. A cancel sent to
@@ -959,7 +1075,15 @@ impl PgPool {
                 }
             }
             // The client said goodbye: the backend stays for the next one.
-            After::Closed => self.release(slot, &mut backend),
+            // Messages before its Terminate may have left a transaction.
+            After::Closed => {
+                if let Ok(reply) = &result {
+                    if !reply.is_empty() {
+                        self.conns().slots[slot - 1].in_transaction = ready_status(reply).is_none_or(|status| status != b'I');
+                    }
+                }
+                self.release(slot, &mut backend)
+            }
             // FATAL, or it trapped: its PGPROC is released, the instance is
             // of no more use.
             After::Gone => {
@@ -1022,9 +1146,10 @@ impl PgPool {
     /// The connection of `slot` is over: reset the session and free the
     /// slot. The backend stays attached for the next connection.
     fn release(&self, slot: usize, backend: &mut MutexGuard<'_, Option<AddonInstance>>) {
+        let open = self.conns().slots[slot - 1].in_transaction;
         self.forget(slot);
         if let Some(inst) = backend.as_mut() {
-            let (ok, _) = reset_session(inst);
+            let (ok, _) = reset_session(inst, open, &self.reset_notices);
             if !ok {
                 self.retire(slot, backend);
             }
@@ -1048,6 +1173,44 @@ impl PgPool {
         }
         conns.slots[slot - 1].in_transaction = false;
         conns.slots[slot - 1].hung_up = false;
+        conns.slots[slot - 1].cancel_key = None;
+        self.slot_freed.notify_all();
+    }
+
+    /// Notices and warnings the session resets drew so far.
+    #[cfg(test)]
+    pub(super) fn reset_notices(&self) -> u64 {
+        self.reset_notices.load(Ordering::Relaxed)
+    }
+
+    /// A client's cancel request for backend `pid`: its statement is
+    /// cancelled, as Postgres' `pg_cancel_backend` does, when `key` is the
+    /// one its connection was given. A wrong one does nothing (Postgres says
+    /// nothing to the client either). A backend that is not inside a
+    /// statement drops it when it runs next, as Postgres ignores a cancel
+    /// between statements.
+    fn cancel(&self, pid: u32, key: u32) {
+        // Attached backend in slot N has pid N + 1.
+        let Some(slot) = (pid as usize).checked_sub(1).filter(|s| (1..=MAX_BACKENDS).contains(s)) else {
+            return;
+        };
+        {
+            let mut conns = self.conns();
+            let s = &mut conns.slots[slot - 1];
+            if s.conn.is_none() || s.cancel_key != Some(key) || s.signalling {
+                return;
+            }
+            s.signalling = true;
+        }
+        let sent = match self.leader.lock() {
+            Ok(mut leader) => leader.pg_signal(pid as i32, SIGINT),
+            Err(_) => Err(anyhow::anyhow!("addon lock poisoned")),
+        };
+        if let Err(e) = &sent {
+            tracing::warn!("{}: cancel request for postgres backend {slot}: {e:#}", self.app_id);
+        }
+        self.conns().slots[slot - 1].signalling = false;
+        self.slot_freed.notify_all();
     }
 
     /// The guest closed `conn` without a Terminate message.
@@ -1060,6 +1223,12 @@ impl PgPool {
         let slot = {
             let mut conns = self.conns();
             conns.evicted.retain(|(c, _)| *c != conn);
+            if conns.waiting.contains(&conn) {
+                // It waited for a backend: it leaves the line.
+                conns.waiting.retain(|c| *c != conn);
+                self.slot_freed.notify_all();
+                return;
+            }
             let Some(slot) = conns.by_conn.get(&conn).copied() else {
                 return;
             };
@@ -1196,6 +1365,7 @@ impl PgPool {
                 labels.push((label::attached(i + 1), s.attached as i64));
                 labels.push((label::conn(i + 1), s.conn.map(|c| c as i64 + 1).unwrap_or(0)));
                 labels.push((label::in_transaction(i + 1), s.in_transaction as i64));
+                labels.push((label::cancel_key(i + 1), s.cancel_key.map(|k| k as i64 + 1).unwrap_or(0)));
             }
         }
         self.leader.lock().map_err(|_| anyhow::anyhow!("addon lock poisoned"))?.set_image_labels(labels);

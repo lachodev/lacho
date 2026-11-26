@@ -869,6 +869,13 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
     )?;
     linker.func_wrap(
         "lacho_host",
+        "job_drop",
+        |c: Caller<'_, HostState>, id: i32| {
+            c.data().hub.drop_job(id as u32);
+        },
+    )?;
+    linker.func_wrap(
+        "lacho_host",
         "timer",
         |mut c: Caller<'_, HostState>, ms: i64, n_out: i32| -> wasmtime::Result<i32> {
             let hub = c.data().hub.clone();
@@ -931,6 +938,7 @@ fn dump_socket_store(
     };
     meta.set_label(LABEL_XFER_PTR, store.data().cabi_xfer_ptr as i64);
     meta.set_label(LABEL_XFER_CAP, store.data().cabi_xfer_cap as i64);
+    store.data().hub.write_labels(&mut meta);
     if let Some(threads) = store.data().threads.clone() {
         threads.write_labels(&mut meta);
     }
@@ -1630,6 +1638,7 @@ impl Warm {
                 };
                 meta.set_label(LABEL_XFER_PTR, sdk.store.data().cabi_xfer_ptr as i64);
                 meta.set_label(LABEL_XFER_CAP, sdk.store.data().cabi_xfer_cap as i64);
+                sdk.store.data().hub.write_labels(&mut meta);
                 match snapshot::dump(&mut sdk.store, &sdk.instance, &meta, cancel)? {
                     snapshot::DumpResult::Cancelled => return Ok(None),
                     snapshot::DumpResult::Bytes(bytes) => {
@@ -1722,10 +1731,18 @@ fn new_app_memory(
 }
 
 /// The app's own files, mounted where a normal program opens them.
-fn app_wasi(durable_dir: &Path, logs: LogCapture, blocking: bool) -> Result<WasiP1Ctx> {
+fn app_wasi(
+    durable_dir: &Path,
+    logs: LogCapture,
+    blocking: bool,
+    clock: crate::clock::AppClock,
+) -> Result<WasiP1Ctx> {
     let files = durable_dir.join("files");
     std::fs::create_dir_all(&files).with_context(|| format!("create {}", files.display()))?;
     let mut builder = WasiCtxBuilder::new();
+    // The app's clock goes on across a sleep; the default one would start
+    // again from zero in every woken instance.
+    builder.monotonic_clock(clock);
     // Turn-style guests run on the caller thread, so a blocking WASI call
     // stays there. Socket guests are polled; blocking the executor would
     // stall every other guest on that lane.
@@ -1789,7 +1806,8 @@ impl GuestInstance {
             );
         }
         let logs = LogCapture::default();
-        let wasi = app_wasi(durable_dir, logs.clone(), true)?;
+        let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files"));
+        let wasi = app_wasi(durable_dir, logs.clone(), true, hub.clock())?;
         let mut store = Store::new(
             pre.module().engine(),
             HostState {
@@ -1800,7 +1818,7 @@ impl GuestInstance {
                 next_op: 0,
                 max_output: 16 * 1024 * 1024,
                 turn: Turn::default(),
-                hub: crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files")),
+                hub,
                 logs: logs.clone(),
                 app_id: app_id.to_string(),
                 durable_dir: durable_dir.to_path_buf(),
@@ -1877,6 +1895,7 @@ impl GuestInstance {
         let data = sdk.store.data_mut();
         data.cabi_xfer_ptr = meta.label(LABEL_XFER_PTR).unwrap_or(0) as i32;
         data.cabi_xfer_cap = meta.label(LABEL_XFER_CAP).unwrap_or(0) as i32;
+        data.hub.read_labels(&meta);
         Ok(true)
     }
 
@@ -2393,7 +2412,7 @@ async fn run_socket_guest(
     restore_images: bool,
 ) -> Result<()> {
     hub.enable_core_snapshot();
-    let wasi = app_wasi(&durable, logs.clone(), false)?;
+    let wasi = app_wasi(&durable, logs.clone(), false, hub.clock())?;
     let engine = pre.module().engine().clone();
     let mut store = Store::new(
         &engine,
@@ -2621,6 +2640,7 @@ fn restore_socket_guest(
     data.cabi_xfer_ptr = meta.label(LABEL_XFER_PTR).unwrap_or(0) as i32;
     data.cabi_xfer_cap = meta.label(LABEL_XFER_CAP).unwrap_or(0) as i32;
     data.resume_sp = meta.label(LABEL_RESUME_SP).map(|v| v as i32);
+    data.hub.read_labels(&meta);
     Ok(true)
 }
 

@@ -193,7 +193,12 @@ impl Npm {
             if owned {
                 std::fs::remove_file(&nm).with_context(|| format!("replace {}", nm.display()))?;
             }
-            symlink_dir(&target, &nm)?;
+            if let Err(e) = symlink_dir(&target, &nm) {
+                // Another build of this folder linked the same tree meanwhile.
+                if !std::fs::read_link(&nm).is_ok_and(|to| to == target) {
+                    return Err(e);
+                }
+            }
         } else {
             let r = root.to_path_buf();
             tokio::task::spawn_blocking(move || -> anyhow::Result<()> {

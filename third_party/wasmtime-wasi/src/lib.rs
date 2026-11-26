@@ -35,6 +35,7 @@ pub mod clocks;
 mod ctx;
 mod error;
 pub mod filesystem;
+pub mod mem_files;
 #[cfg(feature = "p1")]
 pub mod p0;
 #[cfg(feature = "p1")]

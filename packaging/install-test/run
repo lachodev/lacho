@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Build the package for this machine's architecture in Docker, install it in a
+# clean container, and check a server from it: it starts as its service user,
+# builds a Rust app on the box, links Postgres into it, gives a closed
+# connection's backend back, and answers other requests while a slow query runs.
+#
+#   ./packaging/install-test/run            build, install, check
+#   CARGO_BUILD_JOBS=4 ./packaging/install-test/run   on a Docker VM short of memory
+#   ./packaging/install-test/run --installed   (inside the container) check only
+set -euo pipefail
+
+if [[ "${1:-}" != --installed ]]; then
+  ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+  TOOLCHAIN="$(cd "$ROOT/.toolchain" && pwd -P)"
+  IMAGE="${LACHO_INSTALL_TEST_IMAGE:-rust:bookworm}"
+  OUT="$(mktemp -d)"
+  trap 'rm -rf "$OUT"' EXIT
+  # The checkout is copied: its .toolchain may be a link out of the mount.
+  docker run --rm \
+    -v "$ROOT":/repo:ro -v "$TOOLCHAIN":/toolchain:ro -v "$OUT":/out \
+    -v lacho-install-test-src:/src -v lacho-install-test-cargo:/usr/local/cargo/registry \
+    -e CARGO_BUILD_JOBS \
+    "$IMAGE" bash -euc '
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq && apt-get install -y -qq cmake perl make pkg-config clang rsync dpkg-dev >/dev/null
+      git config --global --add safe.directory "*"
+      rsync -a --delete --exclude /target --exclude /.toolchain --exclude node_modules --exclude /dist /repo/ /src/
+      rm -rf /src/.toolchain && ln -s /toolchain /src/.toolchain
+      cd /src && ./packaging/build --release --native
+      cp dist/*.deb /out/'
+  docker run --rm \
+    -v "$OUT":/deb:ro -v "$ROOT/packaging/install-test":/install-test:ro \
+    -v lacho-install-test-rustup:/usr/local/rustup \
+    "$IMAGE" bash /install-test/run --installed
+  exit
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq && apt-get install -y -qq curl /deb/*.deb >/dev/null
+rustup component add rust-src >/dev/null 2>&1
+rustup target add wasm32-wasip1-threads >/dev/null 2>&1
+mkdir -p /var/lib/lacho/.cargo && chown -R lacho:lacho /var/lib/lacho /var/backups/lacho
+LOG=/tmp/serve.log
+as_lacho() {
+  runuser -u lacho -- env HOME=/var/lib/lacho CARGO_HOME=/var/lib/lacho/.cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin "$@"
+}
+lacho() { as_lacho /opt/lacho/bin/lacho --config /install-test/lacho.toml "$@"; }
+fail() { echo "FAIL: $*" >&2; echo "--- server log" >&2; tail -30 "$LOG" >&2; exit 1; }
+get() { curl -s -m 120 -H "Host: app.localhost" "http://127.0.0.1:8080$1"; }
+ms() { curl -s -m 120 -o /dev/null -w '%{time_total}' -H "Host: app.localhost" "http://127.0.0.1:8080$1" | awk '{printf "%d", $1 * 1000}'; }
+
+lacho serve >"$LOG" 2>&1 &
+for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:3001/v1/ops && break; sleep 1; done
+curl -s -o /dev/null http://127.0.0.1:3001/v1/ops || fail "the server did not start"
+lacho call orgs.create name=install-test >/dev/null
+org=$(lacho call orgs.list | grep -m1 '"id"' | cut -d'"' -f4)
+lacho call apps.create org="$org" id=app name=App >/dev/null
+lacho call addons.add app=app kind=postgres >/dev/null
+lacho deploy app /install-test/app | tail -2
+[[ "$(get /)" == hello ]] || fail "the app does not answer"
+get /setup | grep -q "CREATE TABLE" || fail "postgres does not answer: $(get /setup)"
+grep -q "engines keep their own memories" "$LOG" && fail "the engines were not linked into the app"
+grep -q "postgres backend 1 attached" "$LOG" || fail "postgres did not run on backends of the app's module"
+
+# Each /pid opens a connection and drops it: more than an app has backends.
+for i in $(seq 40); do
+  get /pid | grep -q pg_backend_pid || fail "connection $i: $(get /pid)"
+done
+
+# While a slow query runs, the rest of the app answers.
+(get /slow >/tmp/slow) &
+slow=$!
+sleep 0.3
+worst=0
+for i in $(seq 20); do
+  for path in / /fast; do
+    t=$(ms "$path")
+    (( t > worst )) && worst=$t
+  done
+done
+kill -0 "$slow" 2>/dev/null || fail "the slow query ended before the quick requests did; nothing was measured"
+(( worst < 1000 )) || fail "a quick request took ${worst} ms while a slow query ran"
+wait "$slow"
+grep -q 30000000 /tmp/slow || fail "the slow query's answer: $(cat /tmp/slow)"
+echo "ok: installed server, app built on it, postgres linked in; worst quick request beside a slow query ${worst} ms"

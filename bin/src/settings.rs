@@ -436,7 +436,7 @@ impl Settings {
         static_hosts.push(core.public_base.clone());
         let runtime = RuntimeConfig {
             data_root: data_dir.join("apps"),
-            max_instances: file.runtime.max_instances.unwrap_or(10_000),
+            max_instances: file.runtime.max_instances.unwrap_or(lacho_runtime::DEFAULT_MAX_INSTANCES),
             warm_max: file.runtime.warm_max.unwrap_or(2_000),
             host_memory_bytes: file
                 .runtime

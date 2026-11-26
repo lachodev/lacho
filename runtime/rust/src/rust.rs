@@ -20,6 +20,31 @@ const TARGET: &str = "wasm32-wasip1";
 /// Socket guests are built with threads: `std::thread::spawn` starts another
 /// thread of the app's one module on its shared memory (`wasi.thread-spawn`).
 const SOCKET_TARGET: &str = "wasm32-wasip1-threads";
+// The shim sources are compiled into the server: an installed server has no
+// checkout to copy them from.
+const HOST_API_RS: &str = include_str!("../shims/src/host_api.rs");
+const CLASSIFY_RS: &str = include_str!("../shims/src/lib.rs");
+const SOCKET2_SHIM_RS: &str = include_str!("../shims/socket2-shim/src/lib.rs");
+const WASITE_SHIM_RS: &str = include_str!("../shims/wasite-shim/src/lib.rs");
+/// What `tokio-postgres` puts in front of everything its socket connect
+/// needs, in its manifest and its sources: on wasm32 the crate assumes there
+/// are no sockets and leaves the code out, and its default feature set
+/// (`runtime`) then does not compile.
+const NOT_WASM32: &str = r#"cfg(not(target_arch = "wasm32"))"#;
+const LIBSQLITE3_SHIM: &[(&str, &str)] = &[
+    ("lib.rs", include_str!("../shims/libsqlite3-sys/src/lib.rs")),
+    ("error.rs", include_str!("../shims/libsqlite3-sys/src/error.rs")),
+];
+const TOKIO_SHIM: &[(&str, &str)] = &[
+    ("builder.rs", include_str!("../shims/tokio-shim/src/builder.rs")),
+    ("exec.rs", include_str!("../shims/tokio-shim/src/exec.rs")),
+    ("file_host.rs", include_str!("../shims/tokio-shim/src/file_host.rs")),
+    ("host.rs", include_str!("../shims/tokio-shim/src/host.rs")),
+    ("lib.rs", include_str!("../shims/tokio-shim/src/lib.rs")),
+    ("park.rs", include_str!("../shims/tokio-shim/src/park.rs")),
+    ("tcp.rs", include_str!("../shims/tokio-shim/src/tcp.rs")),
+    ("time.rs", include_str!("../shims/tokio-shim/src/time.rs")),
+];
 const KEEP_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -82,11 +107,38 @@ pub async fn build(
         None
     };
     let socket2 = meta.as_ref().and_then(|meta| resolved_pkg(meta, "socket2"));
+    // `tokio-postgres` connects through socket2, behind a gate that hides
+    // it on wasm32: the gate is taken off, and socket2 is the shim.
+    let tokio_postgres = meta
+        .as_ref()
+        .and_then(|meta| resolved_pkg(meta, "tokio-postgres"))
+        .filter(|(_, src)| gated_off_wasm32(src));
+    // (Its socket2 is then no dependency of the program's target yet: the
+    // one Cargo has for the build machine's side names the version.)
+    let socket2_real = meta
+        .as_ref()
+        .and_then(|meta| any_pkg(meta, "socket2", socket2.as_ref().map(|(v, _)| v.as_str())));
+    let socket2 = socket2.or_else(|| {
+        tokio_postgres.as_ref().map(|_| {
+            let version = socket2_real.as_ref().map_or("0.6.0", |(v, _)| v.as_str());
+            (version.to_string(), PathBuf::new())
+        })
+    });
+    let home = meta
+        .as_ref()
+        .and_then(|meta| resolved_pkg(meta, "home"))
+        .filter(|(_, src)| home_is_unix_only(src));
+    // wasite 1 reads the environment through WASI preview 2.
+    let wasite = meta
+        .as_ref()
+        .and_then(|meta| resolved_pkg(meta, "wasite"))
+        .filter(|(version, _)| !version.starts_with("0."));
     let sqlite = meta
         .as_ref()
         .and_then(|meta| resolved_pkg(meta, "libsqlite3-sys"));
     // The shims are `[patch]`ed in, which rewrites Cargo.lock: put it back.
-    let host_api = socket || socket2.is_some() || sqlite.is_some();
+    let host_api =
+        socket || socket2.is_some() || sqlite.is_some() || wasite.is_some() || home.is_some();
     let _lock = host_api.then(|| LockRestore::capture(&root.join("Cargo.lock")));
     if !host_api && root.join("Cargo.lock").is_file() {
         cmd.arg("--locked");
@@ -106,9 +158,34 @@ pub async fn build(
         ));
     }
     if let Some((version, _)) = socket2 {
-        let shim = prepare_socket2_shim(target_dir, &version).await?;
+        let real = socket2_real
+            .as_ref()
+            .filter(|(v, _)| *v == version)
+            .map(|(_, src)| src.as_path());
+        let shim = prepare_socket2_shim(target_dir, &version, real).await?;
         cmd.arg("--config").arg(format!(
             "patch.crates-io.socket2.path={}",
+            serde_json::to_string(&shim.to_string_lossy())?
+        ));
+        if let Some((version, src)) = &tokio_postgres {
+            let patched = prepare_tokio_postgres(target_dir, version, src, &shim)?;
+            cmd.arg("--config").arg(format!(
+                "patch.crates-io.tokio-postgres.path={}",
+                serde_json::to_string(&patched.to_string_lossy())?
+            ));
+        }
+    }
+    if let Some((version, src)) = &home {
+        let patched = prepare_home(target_dir, version, src)?;
+        cmd.arg("--config").arg(format!(
+            "patch.crates-io.home.path={}",
+            serde_json::to_string(&patched.to_string_lossy())?
+        ));
+    }
+    if let Some((version, _)) = wasite {
+        let shim = prepare_wasite_shim(target_dir, &version).await?;
+        cmd.arg("--config").arg(format!(
+            "patch.crates-io.wasite.path={}",
             serde_json::to_string(&shim.to_string_lossy())?
         ));
     }
@@ -339,11 +416,7 @@ impl Drop for LockRestore {
 async fn prepare_host_api(target_dir: &Path) -> anyhow::Result<()> {
     let dest = target_dir.join("lacho-platform-host");
     tokio::fs::create_dir_all(dest.join("src")).await?;
-    tokio::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/src/host_api.rs"),
-        dest.join("src/lib.rs"),
-    )
-    .await?;
+    tokio::fs::write(dest.join("src/lib.rs"), HOST_API_RS).await?;
     tokio::fs::write(
         dest.join("Cargo.toml"),
         r#"[package]
@@ -366,34 +439,32 @@ async fn prepare_tokio_shim(
     version: &str,
     tokio_src: &Path,
 ) -> anyhow::Result<PathBuf> {
-    let upstream = target_dir.join(format!("tokio-real-{version}"));
-    if !upstream.join("src/lib.rs").is_file() {
-        copy_dir(&tokio_src, &upstream)?;
-        let manifest_path = upstream.join("Cargo.toml");
-        let manifest = std::fs::read_to_string(&manifest_path)?;
-        let manifest = manifest.replacen("name = \"tokio\"", "name = \"tokio_real\"", 2);
-        std::fs::write(&manifest_path, manifest)?;
-    }
+    // Tokio under two more names: `tokio_real` beneath the shim in the
+    // program, `tokio_host` whole on the build machine's side. (Cargo takes
+    // one package under two names in one crate for a mistake, so two copies.)
+    let copy = |name: &str, dir: &str| -> anyhow::Result<PathBuf> {
+        let upstream = target_dir.join(format!("{dir}-{version}"));
+        if !upstream.join("src/lib.rs").is_file() {
+            copy_dir(tokio_src, &upstream)?;
+            let manifest_path = upstream.join("Cargo.toml");
+            let manifest = std::fs::read_to_string(&manifest_path)?;
+            let manifest = manifest.replacen("name = \"tokio\"", &format!("name = \"{name}\""), 2);
+            std::fs::write(&manifest_path, manifest)?;
+        }
+        Ok(upstream)
+    };
+    let upstream = copy("tokio_real", "tokio-real")?;
+    let host = copy("tokio_host", "tokio-host")?;
     let dest = target_dir.join("lacho-tokio");
     if dest.exists() {
         tokio::fs::remove_dir_all(&dest).await.ok();
     }
     let src = dest.join("src");
     tokio::fs::create_dir_all(&src).await?;
-    let shim_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/tokio-shim/src");
-    for entry in
-        std::fs::read_dir(&shim_src).with_context(|| format!("read {}", shim_src.display()))?
-    {
-        let entry = entry?;
-        if entry.path().extension().is_some_and(|ext| ext == "rs") {
-            tokio::fs::copy(entry.path(), src.join(entry.file_name())).await?;
-        }
+    for (name, text) in TOKIO_SHIM {
+        tokio::fs::write(src.join(name), text).await?;
     }
-    tokio::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/src/lib.rs"),
-        src.join("classify.rs"),
-    )
-    .await?;
+    tokio::fs::write(src.join("classify.rs"), CLASSIFY_RS).await?;
     let manifest = format!(
         r#"[package]
 name = "tokio"
@@ -403,32 +474,41 @@ publish = false
 
 [workspace]
 
+# `tokio_real` is Tokio under the shim, in the program (wasi). `tokio_host`
+# is the same Tokio, whole, in what Cargo builds for the build machine.
 [features]
 default = []
-fs = []
+fs = ["tokio_host/fs"]
 full = ["fs", "io-std", "io-util", "macros", "net", "parking_lot", "process", "rt", "rt-multi-thread", "signal", "sync", "time"]
-io-std = []
+io-std = ["tokio_host/io-std"]
 io-uring = []
-io-util = ["tokio_real/io-util"]
-macros = ["tokio_real/macros", "dep:tokio-macros"]
-net = ["tokio_real/io-util"]
-parking_lot = []
-process = []
-rt = ["tokio_real/rt"]
-rt-multi-thread = ["rt"]
+io-util = ["tokio_real/io-util", "tokio_host/io-util"]
+macros = ["tokio_real/macros", "dep:tokio-macros", "tokio_host/macros"]
+net = ["tokio_real/io-util", "tokio_host/net"]
+parking_lot = ["tokio_host/parking_lot"]
+process = ["tokio_host/process"]
+rt = ["tokio_real/rt", "tokio_host/rt"]
+rt-multi-thread = ["rt", "tokio_host/rt-multi-thread"]
 schedule-latency = []
-signal = []
-sync = ["tokio_real/sync"]
+signal = ["tokio_host/signal"]
+sync = ["tokio_real/sync", "tokio_host/sync"]
 taskdump = []
-test-util = ["rt", "sync", "time"]
-time = ["tokio_real/time"]
+test-util = ["rt", "sync", "time", "tokio_host/test-util"]
+time = ["tokio_real/time", "tokio_host/time"]
 
 [dependencies]
-tokio_real = {{ path = {}, default-features = false }}
 tokio-macros = {{ version = "2", optional = true }}
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+tokio_real = {{ path = {path}, default-features = false }}
+bytes = "1"
 lacho-platform-host = {{ path = "../lacho-platform-host" }}
+
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+tokio_host = {{ path = {host}, default-features = false }}
 "#,
-        serde_json::to_string(&upstream.to_string_lossy())?
+        path = serde_json::to_string(&upstream.to_string_lossy())?,
+        host = serde_json::to_string(&host.to_string_lossy())?
     );
     tokio::fs::write(dest.join("Cargo.toml"), manifest).await?;
     Ok(dest)
@@ -441,9 +521,8 @@ async fn prepare_libsqlite3_shim(target_dir: &Path, version: &str) -> anyhow::Re
     }
     let src = dest.join("src");
     tokio::fs::create_dir_all(&src).await?;
-    let shim_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/libsqlite3-sys/src");
-    for name in ["lib.rs", "error.rs"] {
-        tokio::fs::copy(shim_src.join(name), src.join(name)).await?;
+    for (name, text) in LIBSQLITE3_SHIM {
+        tokio::fs::write(src.join(name), text).await?;
     }
     let manifest = format!(
         r#"[package]
@@ -484,18 +563,47 @@ lacho-platform-host = {{ path = "../lacho-platform-host" }}
     Ok(dest)
 }
 
-async fn prepare_socket2_shim(target_dir: &Path, version: &str) -> anyhow::Result<PathBuf> {
+/// `real`: the crate's own source, when Cargo has it. The program (wasi) is
+/// built against the shim; what Cargo builds for the build machine itself (a
+/// proc macro's dependencies: Tokio's sockets there use socket2) gets the
+/// crate as it is.
+async fn prepare_socket2_shim(
+    target_dir: &Path,
+    version: &str,
+    real: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
     let dest = target_dir.join("lacho-socket2");
     if dest.exists() {
         tokio::fs::remove_dir_all(&dest).await.ok();
     }
     let src = dest.join("src");
     tokio::fs::create_dir_all(&src).await?;
-    let shim_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/socket2-shim/src/lib.rs");
-    tokio::fs::copy(&shim_src, src.join("lib.rs")).await?;
-    tokio::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/src/lib.rs"),
-        src.join("classify.rs"),
+    tokio::fs::write(src.join("wasi.rs"), SOCKET2_SHIM_RS).await?;
+    tokio::fs::write(src.join("classify.rs"), CLASSIFY_RS).await?;
+    let (host_use, host_feature, host_dep) = match real {
+        Some(real) => {
+            let upstream = target_dir.join(format!("socket2-real-{version}"));
+            if !upstream.join("src/lib.rs").is_file() {
+                copy_dir(real, &upstream)?;
+                let manifest_path = upstream.join("Cargo.toml");
+                let manifest = std::fs::read_to_string(&manifest_path)?;
+                let manifest = manifest.replacen("name = \"socket2\"", "name = \"socket2_real\"", 2);
+                std::fs::write(&manifest_path, manifest)?;
+            }
+            (
+                "#[cfg(not(target_os = \"wasi\"))]\npub use socket2_real::*;\n",
+                "\"socket2_real/all\"",
+                format!(
+                    "\n[target.'cfg(not(target_os = \"wasi\"))'.dependencies]\nsocket2_real = {{ path = {} }}\n",
+                    serde_json::to_string(&upstream.to_string_lossy())?
+                ),
+            )
+        }
+        None => ("", "", String::new()),
+    };
+    tokio::fs::write(
+        src.join("lib.rs"),
+        format!("#[cfg(target_os = \"wasi\")]\nmod wasi;\n#[cfg(target_os = \"wasi\")]\npub use wasi::*;\n{host_use}"),
     )
     .await?;
     let manifest = format!(
@@ -508,14 +616,171 @@ publish = false
 [workspace]
 
 [features]
-all = []
+all = [{host_feature}]
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+lacho-platform-host = {{ path = "../lacho-platform-host" }}
+{host_dep}"#
+    );
+    tokio::fs::write(dest.join("Cargo.toml"), manifest).await?;
+    Ok(dest)
+}
+
+/// The source of package `name` wherever Cargo has it for this program, the
+/// newest when there are several: also one no dependency of the program's
+/// own target uses (it is then a dependency of the build machine's side).
+fn any_pkg(meta: &serde_json::Value, name: &str, version: Option<&str>) -> Option<(String, PathBuf)> {
+    let mut found: Vec<(String, PathBuf)> = meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["name"].as_str() == Some(name) && p["source"].as_str().is_some_and(|s| s.starts_with("registry+")))
+        .filter_map(|p| {
+            let manifest = PathBuf::from(p["manifest_path"].as_str()?);
+            Some((p["version"].as_str()?.to_string(), manifest.parent()?.to_path_buf()))
+        })
+        .collect();
+    if let Some(version) = version {
+        if let Some(exact) = found.iter().find(|(v, _)| v == version) {
+            return Some(exact.clone());
+        }
+    }
+    let key = |v: &str| -> Vec<u64> { v.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect() };
+    found.sort_by_key(|(v, _)| key(v));
+    found.pop()
+}
+
+async fn prepare_wasite_shim(target_dir: &Path, version: &str) -> anyhow::Result<PathBuf> {
+    let dest = target_dir.join("lacho-wasite");
+    if dest.exists() {
+        tokio::fs::remove_dir_all(&dest).await.ok();
+    }
+    let src = dest.join("src");
+    tokio::fs::create_dir_all(&src).await?;
+    tokio::fs::write(src.join("lib.rs"), WASITE_SHIM_RS).await?;
+    let manifest = format!(
+        r#"[package]
+name = "wasite"
+version = "{version}"
+edition = "2021"
+publish = false
+
+[workspace]
 
 [dependencies]
-lacho-platform-host = {{ path = "../lacho-platform-host" }}
 "#
     );
     tokio::fs::write(dest.join("Cargo.toml"), manifest).await?;
     Ok(dest)
+}
+
+/// This `tokio-postgres` leaves its socket connect out on wasm32.
+fn gated_off_wasm32(src: &Path) -> bool {
+    std::fs::read_to_string(src.join("Cargo.toml")).is_ok_and(|manifest| manifest.contains(NOT_WASM32))
+}
+
+/// A copy of `tokio-postgres` whose socket connect is compiled on wasm32
+/// too, against the socket2 shim. Nothing else in the crate changes: it
+/// dials with `tokio::net::TcpStream`, as it does everywhere.
+fn prepare_tokio_postgres(
+    target_dir: &Path,
+    version: &str,
+    src: &Path,
+    socket2: &Path,
+) -> anyhow::Result<PathBuf> {
+    let dest = target_dir.join(format!("lacho-tokio-postgres-{version}"));
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).ok();
+    }
+    copy_dir(src, &dest)?;
+    let manifest_path = dest.join("Cargo.toml");
+    let manifest = std::fs::read_to_string(&manifest_path)?;
+    std::fs::write(
+        &manifest_path,
+        ungate_tokio_postgres_manifest(&manifest, socket2)?,
+    )?;
+    replace_in_sources(&dest, NOT_WASM32, "cfg(all())")?;
+    Ok(dest)
+}
+
+/// Replace `from` with `to` in every Rust source of the crate at `dest`.
+fn replace_in_sources(dest: &Path, from: &str, to: &str) -> anyhow::Result<()> {
+    let mut sources = vec![dest.join("src")];
+    while let Some(dir) = sources.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                sources.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path)?;
+                if text.contains(from) {
+                    std::fs::write(&path, text.replace(from, to))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `home` finds the home folder on Unix and Windows and does not compile
+/// anywhere else. `sqlx` calls it to look for `~/.pgpass`. Its Unix answer
+/// (`std::env::home_dir`) is right here too: the folder, or none.
+const HOME_UNIX_ONLY: &str = "#[cfg(unix)]\nfn home_dir_inner()";
+const HOME_HERE_TOO: &str = "#[cfg(any(unix, target_os = \"wasi\"))]\nfn home_dir_inner()";
+
+fn home_is_unix_only(src: &Path) -> bool {
+    std::fs::read_to_string(src.join("src/lib.rs")).is_ok_and(|lib| lib.contains(HOME_UNIX_ONLY))
+}
+
+/// A copy of `home` that compiles for the program too.
+fn prepare_home(target_dir: &Path, version: &str, src: &Path) -> anyhow::Result<PathBuf> {
+    let dest = target_dir.join(format!("lacho-home-{version}"));
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).ok();
+    }
+    copy_dir(src, &dest)?;
+    replace_in_sources(&dest, HOME_UNIX_ONLY, HOME_HERE_TOO)?;
+    Ok(dest)
+}
+
+/// The manifest with its not-on-wasm32 dependencies (socket2) as plain
+/// dependencies, and socket2 taken from `socket2` (the shim's folder).
+fn ungate_tokio_postgres_manifest(manifest: &str, socket2: &Path) -> anyhow::Result<String> {
+    let header = format!("[target.'{NOT_WASM32}'.dependencies");
+    if !manifest.contains(&header) {
+        bail!("tokio-postgres: its manifest gates wasm32 in a way this build does not know");
+    }
+    let mut out = String::new();
+    let mut in_socket2 = false;
+    for line in manifest.lines() {
+        if line.starts_with('[') {
+            in_socket2 = false;
+        }
+        if let Some(rest) = line.strip_prefix(&header) {
+            // `[target.'cfg(..)'.dependencies.socket2]` or
+            // `[target.'cfg(..)'.dependencies]` with `socket2 = ..` under it.
+            in_socket2 = rest == ".socket2]";
+            out.push_str(&format!("[dependencies{rest}\n"));
+            continue;
+        }
+        if in_socket2 && line.trim_start().starts_with("version") {
+            out.push_str(&format!(
+                "path = {}\n",
+                serde_json::to_string(&socket2.to_string_lossy())?
+            ));
+            continue;
+        }
+        if line.trim_start().starts_with("socket2 =") || line.trim_start().starts_with("socket2=") {
+            out.push_str(&format!(
+                "socket2 = {{ path = {}, features = [\"all\"] }}\n",
+                serde_json::to_string(&socket2.to_string_lossy())?
+            ));
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 fn resolved_pkg(meta: &serde_json::Value, name: &str) -> Option<(String, PathBuf)> {
@@ -664,7 +929,15 @@ async fn rustc_sysroot() -> anyhow::Result<PathBuf> {
     let path = PathBuf::from(String::from_utf8(out.stdout)?.trim());
     if !path.join("lib/rustlib/src/rust/library/std/src/sys/fd/unix.rs").is_file() {
         bail!(
-            "rust-src is not installed for {}",
+            "rust-src is not installed for {} (rustup component add rust-src)",
+            path.display()
+        );
+    }
+    // std is built from source, but the link takes wasi-libc from the
+    // target's own files. Without them the link fails with no word why.
+    if !path.join("lib/rustlib").join(SOCKET_TARGET).join("lib/self-contained").is_dir() {
+        bail!(
+            "the {SOCKET_TARGET} target is not installed for {} (rustup target add {SOCKET_TARGET})",
             path.display()
         );
     }
@@ -1334,3 +1607,57 @@ pub fn lacho_seek(fd: i32, pos: crate::io::SeekFrom) -> Option<io::Result<u64>> 
     lacho_file::seek(fd, pos)
 }
 "#;
+
+#[cfg(test)]
+mod shim_tests {
+    /// Every file of the tokio shim is compiled into the server: a file added
+    /// to the folder and not to the list would be missing from app builds.
+    #[test]
+    fn tokio_postgres_gets_its_socket_connect_back() {
+        let manifest = r#"[package]
+name = "tokio-postgres"
+version = "0.7.18"
+
+[dependencies.whoami]
+version = "2.0.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.socket2]
+version = "0.6"
+features = ["all"]
+"#;
+        let out =
+            super::ungate_tokio_postgres_manifest(manifest, std::path::Path::new("/shims/socket2")).unwrap();
+        assert!(
+            out.contains("[dependencies.socket2]\npath = \"/shims/socket2\"\nfeatures = [\"all\"]\n"),
+            "{out}"
+        );
+        assert!(!out.contains("wasm32"), "{out}");
+        assert!(out.contains("[dependencies.whoami]\nversion = \"2.0.1\"\n"), "{out}");
+        // A manifest that gates wasm32 some other way is not guessed at.
+        assert!(super::ungate_tokio_postgres_manifest("[package]\nname = \"tokio-postgres\"\n", std::path::Path::new("/s")).is_err());
+    }
+
+    #[test]
+    fn home_compiles_for_the_program() {
+        let lib = "pub fn home_dir() {}\n\n#[cfg(windows)]\nuse windows::home_dir_inner;\n\n#[cfg(unix)]\nfn home_dir_inner() -> Option<PathBuf> {\n    std::env::home_dir()\n}\n";
+        assert!(lib.contains(super::HOME_UNIX_ONLY));
+        let patched = lib.replace(super::HOME_UNIX_ONLY, super::HOME_HERE_TOO);
+        assert!(patched.contains("#[cfg(any(unix, target_os = \"wasi\"))]\nfn home_dir_inner()"));
+        assert!(patched.contains("#[cfg(windows)]\nuse windows::home_dir_inner;"));
+    }
+
+    #[test]
+    fn every_tokio_shim_file_is_in_the_server() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/tokio-shim/src");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".rs"))
+            .collect();
+        on_disk.sort();
+        let mut listed: Vec<&str> = super::TOKIO_SHIM.iter().map(|(name, _)| *name).collect();
+        listed.sort();
+        assert_eq!(listed, on_disk);
+    }
+}
+

@@ -103,7 +103,7 @@
  SUBDIRS += win32
 --- a/src/backend/port/pgl_backend.c
 +++ b/src/backend/port/pgl_backend.c
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,403 @@
 +/*-------------------------------------------------------------------------
 + *
 + * pgl_backend.c
@@ -159,6 +159,40 @@
 +bool		pgl_settings_from_leader = false;
 +int			pgl_slot = 0;
 +void		(*pgl_exit_hook) (void) = NULL;
++
++/*
++ * The host's call into this backend, while one runs: an attached backend
++ * that exits (proc_exit) ends that call, as a process that exits ends. The
++ * code that called proc_exit never goes on.
++ */
++static sigjmp_buf *pgl_call_frame = NULL;
++
++int
++pgl_host_call(int (*fn) (void *), void *arg)
++{
++	sigjmp_buf	frame;
++	int			result;
++
++	/* Inside a call already: an exit ends the outermost one. */
++	if (pgl_call_frame != NULL)
++		return fn(arg);
++	if (sigsetjmp(frame, 0) != 0)
++	{
++		pgl_call_frame = NULL;
++		return -1;
++	}
++	pgl_call_frame = &frame;
++	result = fn(arg);
++	pgl_call_frame = NULL;
++	return result;
++}
++
++void
++pgl_end_host_call(void)
++{
++	if (pgl_call_frame != NULL)
++		siglongjmp(*pgl_call_frame, 1);
++}
 +
 +/* Waited on before this backend has a PGPROC; nobody else can wake it. */
 +static volatile int pgl_local_wakeups = 0;
@@ -861,7 +895,32 @@
  
  
  /*
-@@ -139,6 +140,16 @@
+@@ -105,6 +106,15 @@
+ {
+ #if defined(__EMSCRIPTEN__) || defined(__wasi__)
+ 	if (code==66) {
++		/*
++		 * Lacho: the process goes on after this (initdb's first boot, a
++		 * shutdown checkpoint): what is set for the exit callbacks is put
++		 * back after them, or every later ERROR would be FATAL
++		 * (proc_exit_inprogress) and interrupts held for good.
++		 */
++		bool		save_exit_inprogress = proc_exit_inprogress;
++		uint32		save_holdoff = InterruptHoldoffCount;
++
+ 		fprintf(stderr,"# 108:fake shutdown\n");
+ 		proc_exit_inprogress = true;
+ 		InterruptPending = false;
+@@ -130,6 +140,8 @@
+ 		puts("# dsm_backend_shutdown ?");
+ 		// dsm_backend_shutdown();
+ 		shmem_exit_inprogress = false;
++		proc_exit_inprogress = save_exit_inprogress;
++		InterruptHoldoffCount = save_holdoff;
+ 		/*
+ 
+ 		int save_on_proc_exit_index = on_proc_exit_index;
+@@ -139,6 +151,18 @@
  		}
  		on_proc_exit_index = save_on_proc_exit_index;
  		*/
@@ -875,10 +934,12 @@
 +		proc_exit_prepare(code);
 +		if (pgl_exit_hook)
 +			pgl_exit_hook();
++		/* As exit(): nothing after the caller's proc_exit runs. */
++		pgl_end_host_call();
  	} else {
  		proc_exit_inprogress = true;
  		fprintf(stderr,"# proc_exit(%d) ignored at 118:%s\n",code, __FILE__);
-@@ -411,7 +422,8 @@
+@@ -411,7 +435,8 @@
          if (on_shmem_exit_index >= MAX_ON_EXITS) {
              PDEBUG("# 412:" __FILE__ " on_shmem_exit(pg_on_exit_callback function, Datum arg) OVERFLOW");
          }
@@ -1057,16 +1118,60 @@
  /* If we are waiting for a lock, this points to the associated LOCALLOCK */
 --- a/src/backend/utils/error/elog.c
 +++ b/src/backend/utils/error/elog.c
-@@ -598,7 +598,8 @@
+@@ -348,16 +348,16 @@
+ 	ErrorData  *edata;
+ 	bool		output_to_server;
+ 	bool		output_to_client = false;
+-#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+-#   warning "FIXME: error levels"
+-#else
+ 	int			i;
+ 
+ 	/*
+ 	 * Check some cases in which we want to promote an error into a more
+ 	 * severe error.  None of this logic applies for non-error messages.
++	 *
++	 * Lacho: the wasm build had this switched off, so an ERROR inside a
++	 * critical section did not PANIC (a half-done change to shared buffers
++	 * or WAL went on) and an ERROR after exit began did not end it.
+ 	 */
+-
+ 	if (elevel >= ERROR)
+ 	{
+ 		/*
+@@ -398,7 +398,7 @@
+ 		for (i = 0; i <= errordata_stack_depth; i++)
+ 			elevel = Max(elevel, errordata[i].elevel);
+ 	}
+-#endif
++
+ 	/*
+ 	 * Now decide whether we need to process this report at all; if it's
+ 	 * warning or less and not enabled for logging, just return false without
+@@ -598,7 +598,14 @@
  		 * worthy of panic, depending on which subprocess returns it.
  		 */
  #if defined(__EMSCRIPTEN__) || defined(__wasi__)
 -        puts("# 600: proc_exit(FATAL) ignored\r\n");
-+        /* Lacho: releases an attached backend's PGPROC; a no-op otherwise. */
++        /*
++         * Lacho: an attached backend's proc_exit releases its PGPROC and
++         * ends the host's call into it. It returns only where no call can
++         * end that way; the code after a FATAL report must not run, so the
++         * instance stops here (the host takes the trap).
++         */
 +        proc_exit(1);
++        abort();
  #else
  		proc_exit(1);
  #endif
+@@ -711,7 +718,6 @@
+ 	 */
+ 	if (edata->elevel >= ERROR)
+ 	{
+-puts("#712");
+ 		errfinish(filename, lineno, funcname);
+ 		pg_unreachable();
+ 	}
 --- a/src/backend/utils/init/postinit.c
 +++ b/src/backend/utils/init/postinit.c
 @@ -66,6 +66,7 @@
@@ -1332,7 +1437,7 @@
  #else
 --- a/src/include/port/pgl_backend.h
 +++ b/src/include/port/pgl_backend.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,100 @@
 +/*-------------------------------------------------------------------------
 + *
 + * pgl_backend.h
@@ -1405,6 +1510,15 @@
 +extern Size PglSharedSize(void);
 +extern void PglSharedInit(void);
 +
++/*
++ * Run fn(arg) as one call from the host. An attached backend that exits
++ * during it ends the call: pgl_host_call returns -1, and proc_exit never
++ * returns into the code that called it. Otherwise fn's result.
++ */
++extern int	pgl_host_call(int (*fn) (void *), void *arg);
++/* From proc_exit: end the host's call. Returns only outside one. */
++extern void pgl_end_host_call(void);
++
 +extern void pgl_backend_register(void);
 +extern void pgl_dispatch_signals(void);
 +extern void pgl_wait(struct Latch *latch, long timeout_ms);
@@ -1454,7 +1568,80 @@
  
  // we want client and server in the same lib for now.
  #if defined(PG_INITDB) && defined(PG_MAIN)
-@@ -208,7 +212,12 @@
+@@ -136,38 +140,55 @@
+ #include <string.h>  // strlen
+ #include <unistd.h> // access+F_OK
+ #include <stdio.h> // FILE+fprintf
++#include <errno.h>
+ 
+ FILE *wasm_OpenPipeStream(const char *command, const char *mode);
++int wasm_ClosePipeStream(FILE *file);
++/*
++ * Lacho: there are no processes. "locale -a" (collationcmds.c) reads a
++ * list of the locales there are, written once; any other command fails as
++ * a command that cannot run does. The stream is a plain file: it is closed
++ * with fclose (ClosePipeStream knows only the pipes fd.c opened, and warns).
++ */
+ FILE *
+ wasm_OpenPipeStream(const char *command, const char *mode) {
+-
+-    FILE *result = NULL;
+     const char *prefix = getenv("PGSYSCONFDIR");
+-    const char *locale = "/locale";
+-    char *localefile = malloc( strlen(prefix) + strlen(locale) + 1 );
+-    localefile = strcat(prefix,locale);
++    char localefile[1024];
++    FILE *result;
++
++    if (strcmp(command, "locale -a") != 0 || mode[0] != 'r' || prefix == NULL) {
++        errno = ENOEXEC;
++        return NULL;
++    }
++    if (snprintf(localefile, sizeof(localefile), "%s/locale", prefix) >= (int) sizeof(localefile)) {
++        errno = ENAMETOOLONG;
++        return NULL;
++    }
+ #if PGDEBUG
+     fprintf(stderr, "# 232:%s: OpenPipeStream(command=%s, mode=%s)\n#\tredirected to %s\n", __FILE__, command, mode, localefile);
+ #endif
+-    if (localefile) {
+-        if (access(localefile, F_OK) != 0) {
+-            FILE *fakeloc = fopen(localefile, "w");
+-            {
+-                const char* encoding = getenv("PGCLIENTENCODING");
+-                fprintf(fakeloc, "C\nC.%s\nPOSIX\n%s\n", encoding, encoding);
+-            }
+-            if (fakeloc)
+-                fclose(fakeloc);
++    if (access(localefile, F_OK) != 0) {
++        FILE *fakeloc = fopen(localefile, "w");
++        if (fakeloc) {
++            const char* encoding = getenv("PGCLIENTENCODING");
++            if (encoding == NULL)
++                encoding = "UTF8";
++            fprintf(fakeloc, "C\nC.%s\nPOSIX\n%s\n", encoding, encoding);
++            fclose(fakeloc);
+         }
+-        result = fopen(localefile, "r");
+-        free(localefile);
+     }
+-
++    result = fopen(localefile, "r");
+     return result;
+ }
+ 
++int
++wasm_ClosePipeStream(FILE *file) {
++    return fclose(file) == 0 ? 0 : -1;
++}
++
+ #else
+ #   define OpenPipeStream(cmd, mode) wasm_OpenPipeStream(cmd, mode)
++#   define ClosePipeStream(file) wasm_ClosePipeStream(file)
+ #endif
+ 
+ 
+@@ -208,7 +229,12 @@
  shmget (key_t __key, size_t __size, int __shmflg) {
  	printf("# FIXING: int shmget (key_t __key=%d, size_t __size=%zu, int __shmflg=%d) pagesize default=%d\n", __key, __size, __shmflg, getpagesize());
      if (!FAKE_KEY) {

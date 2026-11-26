@@ -59,21 +59,25 @@ index de209db..b81dd07 100755
  fi
  
 diff --git a/wasm-build/build-pgcore.sh b/wasm-build/build-pgcore.sh
-index 702f481..4c76f94 100755
+index 702f481..4b3d6f5 100755
 --- a/wasm-build/build-pgcore.sh
 +++ b/wasm-build/build-pgcore.sh
-@@ -112,7 +112,9 @@ else
+@@ -112,8 +112,12 @@ else
          UUID=""
  
   # -lwasi-emulated-signal -D_WASI_EMULATED_SIGNAL -lwasi-emulated-getpid -D_WASI_EMULATED_GETPID
 -        WASM_LDFLAGS="-lwasi-emulated-mman -lwasi-emulated-pthread -lwasi-emulated-process-clocks"
+-        WASM_CFLAGS="-I${WASISDK}/hotfix -DSDK_PORT=${PREFIX}/include/sdk_port-wasi.c ${COMMON_CFLAGS} -D_WASI_EMULATED_PTHREAD -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS"
 +        # Lacho: wasm sjlj runtime (__c_longjmp tag, __wasm_setjmp) at the end of every link.
 +        WASM_LIBS="-lsetjmp"
 +        WASM_LDFLAGS="-lwasi-emulated-mman -lwasi-emulated-pthread -lwasi-emulated-process-clocks -lsetjmp"
-         WASM_CFLAGS="-I${WASISDK}/hotfix -DSDK_PORT=${PREFIX}/include/sdk_port-wasi.c ${COMMON_CFLAGS} -D_WASI_EMULATED_PTHREAD -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS"
++        # Lacho: wasi-c does not read COPTS (emcc does): optimize here, or
++        # Postgres is compiled at -O0.
++        WASM_CFLAGS="-I${WASISDK}/hotfix -DSDK_PORT=${PREFIX}/include/sdk_port-wasi.c ${COMMON_CFLAGS} -D_WASI_EMULATED_PTHREAD -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_PROCESS_CLOCKS ${COPTS}"
          export MAIN_MODULE=""
  
-@@ -210,6 +212,7 @@ END
+     else
+@@ -210,6 +214,7 @@ END
       CONFIG_SITE="${PGROOT}/config.site" \
       CFLAGS="$WASM_CFLAGS" \
       LDFLAGS="$WASM_LDFLAGS" \

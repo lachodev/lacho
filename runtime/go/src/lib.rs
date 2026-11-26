@@ -24,6 +24,11 @@ use lacho_core::builder::{CompileRequest, Language};
 mod embed;
 
 const SHIM: &str = include_str!("../shim/net_fake.go");
+/// The `mattn/go-sqlite3` replacement that calls the host's SQLite.
+const SQLITE_SHIM: &[(&str, &str)] = &[
+    ("go.mod", include_str!("../shim/sqlite3/go.mod")),
+    ("driver.go", include_str!("../shim/sqlite3/driver.go")),
+];
 /// sbrk that skips pages an addon engine grew in the shared memory.
 const MEM_WASM: &str = include_str!("../shim/mem_wasm.go");
 const KEEP_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
@@ -95,6 +100,8 @@ impl Language for GoLanguage {
         write_os_wasm_overlay(&goroot, &os_wasm)?;
         write_poll_overlay(&goroot, &fd_unix, &fd_wasi, &fs_wasi)?;
         write_stubs_overlay(&goroot, &stubs_wasm)?;
+        let http_server = shim_dir.join("http_server.go");
+        write_http_server_overlay(&goroot, &http_server)?;
         let overlay = shim_dir.join("overlay.json");
         let body = serde_json::json!({
             "Replace": {
@@ -105,6 +112,7 @@ impl Language for GoLanguage {
                 goroot.join("src/runtime/stubs_wasm.go").display().to_string(): stubs_wasm.display().to_string(),
                 goroot.join("src/runtime/mem_wasm.go").display().to_string(): mem_wasm.display().to_string(),
                 goroot.join("src/runtime/mem_sbrk.go").display().to_string(): mem_sbrk.display().to_string(),
+                goroot.join("src/net/http/server.go").display().to_string(): http_server.display().to_string(),
                 goroot.join("src/runtime/os_wasm.go").display().to_string(): os_wasm.display().to_string(),
             }
         });
@@ -190,9 +198,17 @@ fn sqlite_modfile(module: &Path, cache: &Path, app_id: &str) -> anyhow::Result<O
     if !gomod.contains(marker) && !gosum.contains(marker) {
         return Ok(None);
     }
-    let shim = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shim/sqlite3");
     let dir = cache.join("go");
-    std::fs::create_dir_all(&dir)?;
+    // The driver is compiled into the server and written beside the build:
+    // an installed server has no checkout to point the module at.
+    let shim = dir.join("lacho-sqlite3");
+    std::fs::create_dir_all(&shim)?;
+    for (name, text) in SQLITE_SHIM {
+        let path = shim.join(name);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(*text) {
+            std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+        }
+    }
     let mut body = gomod;
     if !body.ends_with('\n') {
         body.push('\n');
@@ -463,14 +479,100 @@ fn patch_mem_sbrk(src: &str) -> anyhow::Result<String> {
     if sites == 0 && !src.contains("lachoSyncBloc()") {
         bail!("mem_sbrk.go has no memlock sites to patch");
     }
+    if !out.contains("lachoAddonEnd") {
+        if !out.contains(INIT_BLOC_STOCK) {
+            bail!("mem_sbrk.go: initBloc is not the expected stock code");
+        }
+        out = out.replacen(INIT_BLOC_STOCK, INIT_BLOC_LACHO, 1);
+    }
     Ok(out)
 }
+
+/// Stock `initBloc` starts the Go heap at the end of Go's own data. With
+/// engines linked into the same memory their data comes after it, and the
+/// deployer writes where they end into `lachoAddonEnd`
+/// (`merge::patch_addon_end` finds the variable by its initial value).
+const INIT_BLOC_STOCK: &str = "func initBloc() {
+\tbloc = memRound(firstmoduledata.end)
+\tblocMax = bloc
+}
+";
+const INIT_BLOC_LACHO: &str = "// lachoAddonEnd is the first byte the Go heap may use. The deployer
+// overwrites this magic when an addon engine is linked into the same
+// memory. Left as the magic, the heap starts at the end of Go's own data.
+var lachoAddonEnd uint64 = 0x4C4143484F524553
+
+func initBloc() {
+\tbloc = memRound(firstmoduledata.end)
+\tconst lachoMagic = uint64(0x4C4143484F524553)
+\tif lachoAddonEnd != lachoMagic && uintptr(lachoAddonEnd) > bloc {
+\t\tbloc = memRound(uintptr(lachoAddonEnd))
+\t}
+\tblocMax = bloc
+}
+";
+
+/// `net/http` sleeps 500 ms before it closes a connection it answered with
+/// an error, so the client's TCP stack reads the reply before a reset. There
+/// is no TCP stack on wasip1, and the sleep runs on the program's one thread:
+/// the next request would wait it out.
+const RST_DELAY_STOCK: &str = "var rstAvoidanceDelay = 500 * time.Millisecond\n";
+const RST_SLEEP_STOCK: &str = "\ttime.Sleep(rstAvoidanceDelay)\n";
+const RST_SLEEP_LACHO: &str = "\t// Lacho: no TCP stack on wasip1, and the sleep would hold the next request.
+\tif runtime.GOOS != \"wasip1\" {
+\t\ttime.Sleep(rstAvoidanceDelay)
+\t}
+";
+
+fn patch_http_server(src: &str) -> anyhow::Result<String> {
+    if src.contains("if runtime.GOOS != \"wasip1\" {\n\t\ttime.Sleep(rstAvoidanceDelay)") {
+        return Ok(src.to_string());
+    }
+    if src.matches(RST_SLEEP_STOCK).count() != 1 || src.matches(RST_DELAY_STOCK).count() != 1 {
+        bail!("net/http/server.go: the sleep before a close is not the expected stock code");
+    }
+    // The net shim reaches the delay by name (`net_fake.go` sets it to 0).
+    let named = format!("//go:linkname rstAvoidanceDelay\n{RST_DELAY_STOCK}");
+    Ok(src
+        .replacen(RST_DELAY_STOCK, &named, 1)
+        .replacen(RST_SLEEP_STOCK, RST_SLEEP_LACHO, 1))
+}
+
+fn write_http_server_overlay(goroot: &Path, dest: &Path) -> anyhow::Result<()> {
+    let src_path = goroot.join("src/net/http/server.go");
+    let src = std::fs::read_to_string(&src_path)
+        .with_context(|| format!("read {}", src_path.display()))?;
+    let patched = patch_http_server(&src)?;
+    if std::fs::read_to_string(dest).ok().as_deref() != Some(patched.as_str()) {
+        std::fs::write(dest, patched).with_context(|| format!("write {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// The net shim's poller asks the runtime when Go's next timer is due, so
+/// its wait in the host ends then: Go runs timers only while it schedules.
+const TIMER_WAIT_GO: &str = r#"
+// Nanoseconds until the next timer is due: 0 when one is due now, -1 when
+// no timer is waiting.
+//
+//go:linkname lachoTimerWait
+func lachoTimerWait() int64 {
+	next := timeSleepUntil()
+	if next == maxWhen {
+		return -1
+	}
+	if wait := next - nanotime(); wait > 0 {
+		return wait
+	}
+	return 0
+}
+"#;
 
 fn write_stubs_overlay(goroot: &Path, dest: &Path) -> anyhow::Result<()> {
     let src_path = goroot.join("src/runtime/stubs_wasm.go");
     let src = std::fs::read_to_string(&src_path)
         .with_context(|| format!("read {}", src_path.display()))?;
-    let patched = if src.contains("func lachoIdlePause()") {
+    let mut patched = if src.contains("func lachoIdlePause()") {
         src
     } else {
         let with_import = if src.contains("import \"internal/runtime/sys\"") {
@@ -486,6 +588,9 @@ fn write_stubs_overlay(goroot: &Path, dest: &Path) -> anyhow::Result<()> {
             "{with_import}\n//go:linkname lachoIdlePause\nfunc lachoIdlePause() {{\n\tpause(sys.GetCallerSP() - 16)\n}}\n"
         )
     };
+    if !patched.contains("func lachoTimerWait()") {
+        patched.push_str(TIMER_WAIT_GO);
+    }
     if std::fs::read_to_string(dest).ok().as_deref() != Some(patched.as_str()) {
         std::fs::write(dest, patched).with_context(|| format!("write {}", dest.display()))?;
     }
@@ -1086,3 +1191,30 @@ fn elapsed(t: Instant) -> String {
         format!("{ms}ms")
     }
 }
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    /// A stock Go tree gets what the engines need: where the Go heap may
+    /// start, and no sleep before a close. A tree that already has them is
+    /// left as it is; one that looks different is refused.
+    #[test]
+    fn a_stock_go_runtime_is_patched() {
+        let stock = format!("package runtime\n{ALIGNED_SBRK_STOCK}\tlock(&memlock)\n{INIT_BLOC_STOCK}");
+        let patched = patch_mem_sbrk(&stock).unwrap();
+        assert!(patched.contains("var lachoAddonEnd uint64 = 0x4C4143484F524553"));
+        assert!(patched.contains("bloc = memRound(uintptr(lachoAddonEnd))"));
+        assert!(patched.contains("\tlock(&memlock)\n\tlachoSyncBloc()\n"));
+        assert_eq!(patched.matches("func initBloc()").count(), 1);
+        assert!(patch_mem_sbrk(&stock.replace("blocMax = bloc", "blocMax = 0")).is_err());
+
+        let stock = "package http\n\nvar rstAvoidanceDelay = 500 * time.Millisecond\n\nfunc f() {\n\ttime.Sleep(rstAvoidanceDelay)\n}\n";
+        let patched = patch_http_server(stock).unwrap();
+        assert!(patched.contains("//go:linkname rstAvoidanceDelay\nvar rstAvoidanceDelay = 500 * time.Millisecond\n"));
+        assert!(patched.contains("\tif runtime.GOOS != \"wasip1\" {\n\t\ttime.Sleep(rstAvoidanceDelay)\n\t}\n"));
+        assert_eq!(patch_http_server(&patched).unwrap(), patched);
+        assert!(patch_http_server("package http\n").is_err());
+    }
+}
+

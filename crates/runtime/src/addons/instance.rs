@@ -653,13 +653,11 @@ impl AddonInstance {
                 }
                 Ok(())
             }
-            AddonAbi::Pglite(_) => pglite::open_prefixed(
-                &mut self.store,
-                &self.instance,
-                &self.data_dir,
-                after_restore,
-                self.prefix,
-            ),
+            AddonAbi::Pglite(_) => {
+                let wire = self.store.data_mut().wasi.get().memory_files();
+                self.store.data_mut().wasi.release();
+                pglite::open_prefixed(&mut self.store, &self.instance, &self.data_dir, after_restore, self.prefix, wire)
+            }
         }
     }
 
@@ -1416,6 +1414,10 @@ fn slow_file_call(
     // The call has its own handle on the file: the other threads may use
     // the engine's files while it runs.
     caller.data_mut().wasi.release();
+    // A file kept in memory: done already, nothing to wait for.
+    if let Some(errno) = call.done() {
+        return errno;
+    }
     let Some(pg) = caller.data().pg.clone() else {
         return call.run();
     };

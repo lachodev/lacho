@@ -56,6 +56,8 @@ extern "C" {
     ) -> i32;
     #[link_name = "timer"]
     fn host_timer(ms: i64, n_out: *mut i32) -> i32;
+    #[link_name = "job_drop"]
+    fn host_job_drop(id: i32);
     #[link_name = "pause"]
     fn host_pause();
     #[link_name = "job_wait"]
@@ -260,6 +262,12 @@ pub fn file_io(
     } else {
         Ok((rc, id, Vec::new()))
     }
+}
+
+/// Nobody waits for host job `id` any more (a timer whose future was
+/// dropped before it fired): the host forgets it.
+pub fn job_drop(id: i32) {
+    unsafe { host_job_drop(id) }
 }
 
 /// Starts a host timer. `Ok(id)` is polled with `io_poll` until it is ready.

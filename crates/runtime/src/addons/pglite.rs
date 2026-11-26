@@ -51,6 +51,9 @@ pub fn module_is_pglite(module: &Module) -> bool {
 pub struct PgliteAbi {
     /// The wire files of this backend: `{io_base}.in`, `.out`, `.lock.in`.
     pub io_base: PathBuf,
+    /// Set when those files are kept in memory ([`wire_files`]); else they
+    /// are on disk at `io_base`.
+    pub wire: Option<WireMem>,
     /// 0 not started, 1 running, 2 exited. Our own build only.
     pub state: Option<TypedFunc<(), i32>>,
     pub interactive_one: TypedFunc<(), ()>,
@@ -164,7 +167,9 @@ pub(super) fn instantiate(
                 .preopened_dir(&data_dir, "/data", FsPerms::ReadWrite)
                 .wt()
                 .context("preopen /data")?;
-            builder.build_p1().into()
+            let mut ctx = builder.build_p1();
+            ctx.set_memory_files(wire_files());
+            ctx.into()
         }
     };
 
@@ -185,6 +190,11 @@ pub(super) fn instantiate(
     }
     store.set_fuel(u64::MAX).ok();
     store.set_epoch_deadline(crate::ADDON_EPOCH_DEADLINE);
+    // The wire files of this backend, in the memory of the file table it
+    // uses (its own, or the leader's).
+    let wire = store.data_mut().wasi.get().memory_files();
+    store.data_mut().wasi.release();
+    let wire = wire.and_then(|files| WireMem::of(files, slot));
 
     let mut linker: Linker<AddonStoreState> = Linker::new(engine);
     p1::add_to_linker_sync(&mut linker, |state| {
@@ -220,7 +230,8 @@ pub(super) fn instantiate(
 
     let pgdata = data_dir.join("pglite").join("base");
     if !prefix.is_empty() {
-        let abi = abi_of(&mut store, &instance, &pgdata, prefix, slot).context("threaded module has no postgres")?;
+        let mut abi = abi_of(&mut store, &instance, &pgdata, prefix, slot).context("threaded module has no postgres")?;
+        abi.wire = wire;
         return Ok((store, instance, memory, abi));
     }
     let interactive_one = instance
@@ -229,6 +240,7 @@ pub(super) fn instantiate(
 
     let abi = PgliteAbi {
         io_base: io_base(&pgdata, 0),
+        wire,
         state: None,
         interactive_one,
         interactive_write: instance
@@ -255,13 +267,15 @@ pub(super) fn instantiate(
 }
 
 #[cfg(test)]
-pub fn open<T>(
-    store: &mut Store<T>,
+pub fn open(
+    store: &mut Store<AddonStoreState>,
     instance: &Instance,
     data_dir: &Path,
     after_restore: bool,
 ) -> Result<()> {
-    open_prefixed(store, instance, data_dir, after_restore, "")
+    let wire = store.data_mut().wasi.get().memory_files();
+    store.data_mut().wasi.release();
+    open_prefixed(store, instance, data_dir, after_restore, "", wire)
 }
 
 /// [`open`] for Postgres merged into a guest: its exports carry `prefix`.
@@ -271,6 +285,7 @@ pub fn open_prefixed<T>(
     data_dir: &Path,
     after_restore: bool,
     prefix: &str,
+    wire: Option<wasmtime_wasi::mem_files::MemFiles>,
 ) -> Result<()> {
     // Fresh instance: wasm ctors must run. `_start` is WASI main
     // (`postgres --single`) — only use it when PGDATA is empty. Resume uses
@@ -297,7 +312,7 @@ pub fn open_prefixed<T>(
     }
     // First start inherits initdb's search_path (`public`). Resume does not;
     // unqualified names then 42P01 even though `pg_class` has the table.
-    set_public_search_path(store, instance, &pgdata, prefix)?;
+    set_public_search_path(store, instance, &pgdata, prefix, wire)?;
     tracing::info!(
         "[lacho-postgres] open status={status:#06x} cluster_exists={cluster_exists} in {:.1}ms",
         started.elapsed().as_secs_f64() * 1000.0
@@ -310,10 +325,13 @@ fn set_public_search_path<T>(
     instance: &Instance,
     pgdata: &Path,
     prefix: &str,
+    wire: Option<wasmtime_wasi::mem_files::MemFiles>,
 ) -> Result<()> {
     let Some(mut abi) = abi_of(store, instance, pgdata, prefix, 0) else {
         return Ok(());
     };
+    // The engine reads its wire files where its file table keeps them.
+    abi.wire = wire.and_then(|files| WireMem::of(files, 0));
     abi.shutdown = None;
     let req = encode_call(&Call {
         method: "sql".into(),
@@ -330,9 +348,134 @@ fn set_public_search_path<T>(
 /// The wire files of the backend in `slot`. Slot 0, the leader, keeps the
 /// plain names; the engine uses the same ones (`pgl_sock_path`).
 pub fn io_base(pgdata: &Path, slot: usize) -> PathBuf {
+    pgdata.join(wire_name(slot))
+}
+
+fn wire_name(slot: usize) -> String {
     match slot {
-        0 => pgdata.join(".s.PGSQL.5432"),
-        n => pgdata.join(format!(".s.PGSQL.5432-{n}")),
+        0 => ".s.PGSQL.5432".to_string(),
+        n => format!(".s.PGSQL.5432-{n}"),
+    }
+}
+
+/// The four wire files of a backend.
+const WIRE_TAILS: [&str; 4] = [".lock.in", ".in", ".lock.out", ".out"];
+
+/// Every backend's wire files, kept in memory.
+///
+/// The engine and the host pass each message through these files: one is
+/// written, renamed, read and deleted for every statement. On disk each of
+/// those steps can wait for the disk (a delete took 0.8 s beside heavy
+/// writes), so the fastest statement was as slow as the disk at that moment,
+/// whatever the app did. In memory none of them leaves the process.
+fn wire_files() -> wasmtime_wasi::mem_files::MemFiles {
+    wasmtime_wasi::mem_files::MemFiles::new(
+        (0..=super::backends::MAX_BACKENDS).flat_map(|slot| WIRE_TAILS.iter().map(move |tail| format!("{}{tail}", wire_name(slot)))),
+    )
+}
+
+/// One backend's wire files in memory.
+pub struct WireMem {
+    files: wasmtime_wasi::mem_files::MemFiles,
+    input: usize,
+    output: usize,
+    /// Until this backend's first reply came through memory, its reply may
+    /// be on disk: an engine woken from an image written before the files
+    /// were in memory still holds its reply file there, open.
+    disk: std::sync::atomic::AtomicBool,
+}
+
+impl WireMem {
+    fn of(files: wasmtime_wasi::mem_files::MemFiles, slot: usize) -> Option<Self> {
+        let at = |tail: &str| files.by_path(&format!("{}{tail}", wire_name(slot)));
+        Some(Self { input: at(".in")?, output: at(".out")?, files, disk: std::sync::atomic::AtomicBool::new(true) })
+    }
+}
+
+/// Where a backend's wire files are, for one message.
+enum WireIo<'a> {
+    Disk { lock_in: PathBuf, in_file: PathBuf, out_file: PathBuf },
+    Mem { mem: &'a WireMem, out_file: PathBuf },
+}
+
+impl<'a> WireIo<'a> {
+    fn of(abi: &'a PgliteAbi) -> Self {
+        let out_file = PathBuf::from(format!("{}.out", abi.io_base.display()));
+        match &abi.wire {
+            Some(mem) => WireIo::Mem { mem, out_file },
+            None => WireIo::Disk {
+                lock_in: PathBuf::from(format!("{}.lock.in", abi.io_base.display())),
+                in_file: PathBuf::from(format!("{}.in", abi.io_base.display())),
+                out_file,
+            },
+        }
+    }
+
+    /// Nothing is left of an earlier message.
+    fn clear(&self) {
+        match self {
+            WireIo::Disk { lock_in, in_file, out_file } => {
+                let _ = fs::remove_file(in_file);
+                let _ = fs::remove_file(out_file);
+                if let Some(parent) = lock_in.parent() {
+                    fs::create_dir_all(parent).ok();
+                }
+            }
+            WireIo::Mem { mem, .. } => {
+                mem.files.take(mem.input);
+                mem.files.take(mem.output);
+            }
+        }
+    }
+
+    /// `payload` is there for the engine to read, whole.
+    fn deliver(&self, payload: &[u8]) -> Result<()> {
+        match self {
+            WireIo::Disk { lock_in, in_file, .. } => {
+                fs::write(lock_in, payload).context("write pglite lock.in")?;
+                fs::rename(lock_in, in_file).context("deliver pglite .in")
+            }
+            WireIo::Mem { mem, .. } => {
+                mem.files.put(mem.input, payload.to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    /// The engine has not taken the message yet.
+    fn undelivered(&self) -> bool {
+        match self {
+            WireIo::Disk { in_file, .. } => in_file.exists(),
+            WireIo::Mem { mem, .. } => mem.files.size(mem.input).is_some(),
+        }
+    }
+
+    fn take_back(&self) {
+        match self {
+            WireIo::Disk { in_file, .. } => {
+                let _ = fs::remove_file(in_file);
+            }
+            WireIo::Mem { mem, .. } => {
+                mem.files.take(mem.input);
+            }
+        }
+    }
+
+    /// Move what the engine has written so far to `replies`. `true` when
+    /// there was something.
+    fn collect(&self, replies: &mut Vec<Vec<u8>>) -> bool {
+        match self {
+            WireIo::Disk { out_file, .. } => collect_out(out_file, replies),
+            WireIo::Mem { mem, out_file } => {
+                use std::sync::atomic::Ordering;
+                if mem.files.size(mem.output).is_some_and(|size| size > 0) {
+                    replies.extend(mem.files.take(mem.output));
+                    mem.disk.store(false, Ordering::Relaxed);
+                    return true;
+                }
+                mem.disk.load(Ordering::Relaxed) && collect_out(out_file, replies)
+            }
+        }
     }
 }
 
@@ -351,6 +494,7 @@ pub fn abi_of<T>(
         .ok()?;
     Some(PgliteAbi {
         io_base: io_base(pgdata, slot),
+        wire: None,
         state: instance.get_typed_func::<(), i32>(&mut *store, &n("pgl_state")).ok(),
         interactive_one,
         interactive_write: instance
@@ -594,6 +738,51 @@ pub(super) fn forward_wire_trapped<T>(
     payload: &[u8],
     recover: bool,
 ) -> Result<(Vec<u8>, Option<String>)> {
+    if is_encryption_request(payload) {
+        // A client that prefers TLS (or GSS encryption) asks for it before
+        // its startup packet. Nothing leaves the process on this
+        // connection: the answer is Postgres' "no" (`N`), and the client
+        // goes on in the clear, on the same connection. (The engine takes
+        // the request for a startup packet.)
+        return Ok((vec![b'N'], None));
+    }
+    let (reply, trap) = forward_wire_once(store, abi, payload, recover)?;
+    if trap.is_none() && is_password_request(&reply) {
+        // The engine asks every new connection for a password and takes
+        // whatever comes. A connection from the app's own code is trusted,
+        // as a local one is under Postgres' `trust`: the request is answered
+        // here, and the client hears that it is in. One with no password
+        // configured (a default `tokio-postgres` or `sqlx` setup) would
+        // otherwise give up at the request.
+        // (The engine refuses an empty one, so it gets a word.)
+        let word = b"trust\0";
+        let mut password = vec![b'p'];
+        password.extend_from_slice(&(4 + word.len() as u32).to_be_bytes());
+        password.extend_from_slice(word);
+        return forward_wire_once(store, abi, &password, recover);
+    }
+    Ok((reply, trap))
+}
+
+/// `payload` is an `SSLRequest` or a `GSSENCRequest`.
+fn is_encryption_request(payload: &[u8]) -> bool {
+    payload.len() == 8
+        && payload[..4] == 8u32.to_be_bytes()
+        && matches!(u32::from_be_bytes(payload[4..8].try_into().expect("4 bytes")), 80877103 | 80877104)
+}
+
+/// `reply` is exactly an `AuthenticationMD5Password` request: what the
+/// engine sends for a startup packet.
+fn is_password_request(reply: &[u8]) -> bool {
+    reply.len() == 13 && reply[0] == b'R' && reply[1..5] == 12u32.to_be_bytes() && reply[5..9] == 5u32.to_be_bytes()
+}
+
+fn forward_wire_once<T>(
+    store: &mut Store<T>,
+    abi: &PgliteAbi,
+    payload: &[u8],
+    recover: bool,
+) -> Result<(Vec<u8>, Option<String>)> {
     if payload.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -601,29 +790,29 @@ pub(super) fn forward_wire_trapped<T>(
         use_wire.call(&mut *store, (1,)).ok();
     }
 
-    let lock_in = PathBuf::from(format!("{}.lock.in", abi.io_base.display()));
-    let in_file = PathBuf::from(format!("{}.in", abi.io_base.display()));
-    let out_file = PathBuf::from(format!("{}.out", abi.io_base.display()));
-    let _ = fs::remove_file(&in_file);
-    let _ = fs::remove_file(&out_file);
-    if let Some(parent) = lock_in.parent() {
-        fs::create_dir_all(parent).ok();
-    }
-    fs::write(&lock_in, payload).context("write pglite lock.in")?;
-    fs::rename(&lock_in, &in_file).context("deliver pglite .in")?;
+    let io = WireIo::of(abi);
+    io.clear();
+    io.deliver(payload)?;
 
     let mut replies = Vec::new();
     let mut trap = None;
     for _ in 0..256 {
-        collect_out(&out_file, &mut replies);
+        io.collect(&mut replies);
         match abi.interactive_one.call(&mut *store, ()) {
+            // A backend that exited (FATAL, terminate) ended the call there
+            // with its last words in the reply file; nothing runs in it again.
+            Ok(()) if exited(store, abi) => {
+                io.collect(&mut replies);
+                io.take_back();
+                break;
+            }
             Ok(()) => {}
             Err(e) => {
-                collect_out(&out_file, &mut replies);
+                io.collect(&mut replies);
                 // A backend that exited (FATAL) left its last words in the
                 // reply file. Nothing runs in it again.
                 if exited(store, abi) {
-                    let _ = fs::remove_file(&in_file);
+                    io.take_back();
                     if replies.is_empty() {
                         return Err(e).wt().context("postgres backend exited");
                     }
@@ -631,13 +820,13 @@ pub(super) fn forward_wire_trapped<T>(
                 }
                 trap = Some(format!("{e:#}"));
                 if !recover {
-                    let _ = fs::remove_file(&in_file);
+                    io.take_back();
                     break;
                 }
                 if let Some(clear) = &abi.clear_error {
                     clear.call(&mut *store, ()).ok();
                 }
-                let _ = fs::remove_file(&in_file);
+                io.take_back();
                 if let Some(write) = &abi.interactive_write {
                     write.call(&mut *store, (-1,)).ok();
                 }
@@ -645,8 +834,7 @@ pub(super) fn forward_wire_trapped<T>(
                 // The original batch's Sync was lost when we deleted .in above.
                 // PG wire Sync = type 'S' (0x53), length 4.
                 let sync_msg: [u8; 5] = [b'S', 0, 0, 0, 4];
-                fs::write(&lock_in, sync_msg).ok();
-                fs::rename(&lock_in, &in_file).ok();
+                io.deliver(&sync_msg).ok();
                 if let Some(use_wire) = &abi.use_wire {
                     use_wire.call(&mut *store, (1,)).ok();
                 }
@@ -654,7 +842,7 @@ pub(super) fn forward_wire_trapped<T>(
                 let mut idle = 0u32;
                 for _ in 0..64 {
                     abi.interactive_one.call(&mut *store, ()).ok();
-                    if collect_out(&out_file, &mut replies) {
+                    if io.collect(&mut replies) {
                         idle = 0;
                     } else {
                         idle += 1;
@@ -669,15 +857,15 @@ pub(super) fn forward_wire_trapped<T>(
                 break;
             }
         }
-        let produced = collect_out(&out_file, &mut replies);
-        if !produced && !in_file.exists() {
+        let produced = io.collect(&mut replies);
+        if !produced && !io.undelivered() {
             break;
         }
         if !produced {
             let mut idle = 0;
             while idle < 4 {
                 abi.interactive_one.call(&mut *store, ()).ok();
-                if !collect_out(&out_file, &mut replies) {
+                if !io.collect(&mut replies) {
                     idle += 1;
                 } else {
                     idle = 0;

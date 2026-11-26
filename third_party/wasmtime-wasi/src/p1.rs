@@ -143,6 +143,8 @@ pub struct WasiP1Ctx {
     wasi: WasiCtx,
     adapter: WasiP1Adapter,
     hostcall_fuel: usize,
+    /// lacho: files of this guest that live in memory.
+    mem_files: Option<crate::mem_files::MemFiles>,
 }
 
 impl WasiP1Ctx {
@@ -152,7 +154,36 @@ impl WasiP1Ctx {
             wasi,
             adapter: WasiP1Adapter::new(),
             hostcall_fuel: 0,
+            mem_files: None,
         }
+    }
+
+    /// lacho: the files of `files` live in memory from here on: a call that
+    /// names one of them, or holds its descriptor, works on those bytes.
+    pub fn set_memory_files(&mut self, files: crate::mem_files::MemFiles) {
+        self.mem_files = Some(files);
+    }
+
+    /// lacho: the files of this guest that live in memory.
+    pub fn memory_files(&self) -> Option<crate::mem_files::MemFiles> {
+        self.mem_files.clone()
+    }
+
+    /// lacho: the memory file `fd` stands for.
+    fn mem_fd(&self, fd: types::Fd) -> Option<(&crate::mem_files::MemFiles, usize)> {
+        let files = self.mem_files.as_ref()?;
+        Some((files, files.by_fd(fd.into())?))
+    }
+
+    /// lacho: the memory file `path` names.
+    fn mem_path(&self, path: &str) -> Option<(&crate::mem_files::MemFiles, usize)> {
+        let files = self.mem_files.as_ref()?;
+        Some((files, files.by_path(path)?))
+    }
+
+    /// lacho: what `fstat` says of a memory file of `size` bytes.
+    fn mem_filestat(size: u64) -> types::Filestat {
+        types::Filestat { dev: 0, ino: 0, filetype: types::Filetype::RegularFile, nlink: 1, size, atim: 0, mtim: 0, ctim: 0 }
     }
 
     fn consume_fuel(&mut self, fuel: usize) -> Result<()> {
@@ -588,6 +619,8 @@ enum SlowFile {
     Sync(crate::filesystem::Descriptor),
     SyncData(crate::filesystem::Descriptor),
     Unlink(crate::filesystem::Dir, String),
+    /// A call on a file in memory: it is done already, with this errno.
+    Done(i32),
 }
 
 /// lacho: `EFAULT`, for an embedder that reads a call's path itself.
@@ -598,6 +631,15 @@ fn slow_errno(err: types::Error) -> i32 {
 }
 
 impl SlowFileCall {
+    /// The call was on a file in memory and is done: its errno. Nothing is
+    /// left that could take long.
+    pub fn done(&self) -> Option<i32> {
+        match self.0 {
+            SlowFile::Done(errno) => Some(errno),
+            _ => None,
+        }
+    }
+
     /// Make the call on this thread. Returns the WASI errno (0: done).
     pub fn run(self) -> i32 {
         let done = crate::runtime::in_tokio(async move {
@@ -605,11 +647,13 @@ impl SlowFileCall {
                 SlowFile::Sync(d) => d.sync().await,
                 SlowFile::SyncData(d) => d.sync_data().await,
                 SlowFile::Unlink(dir, path) => dir.unlink_file_at(path).await,
+                SlowFile::Done(errno) => return Err(errno),
             }
+            .map_err(|code| types::Errno::from(code) as i32)
         });
         match done {
             Ok(()) => types::Errno::Success as i32,
-            Err(code) => types::Errno::from(code) as i32,
+            Err(errno) => errno,
         }
     }
 }
@@ -618,6 +662,9 @@ impl WasiP1Ctx {
     /// lacho: `fd_sync` (`data_only`: `fd_datasync`) of `fd`, ready to run.
     /// `Err` is the errno when `fd` cannot be synced.
     pub fn slow_sync(&mut self, fd: u32, data_only: bool) -> Result<SlowFileCall, i32> {
+        if self.mem_fd(types::Fd::from(fd)).is_some() {
+            return Ok(SlowFileCall(SlowFile::Done(types::Errno::Success as i32)));
+        }
         let fd = self.get_file_fd(types::Fd::from(fd)).map_err(slow_errno)?;
         let descriptor = match self.filesystem().table.get(&fd) {
             Ok(d) => d.clone(),
@@ -629,6 +676,10 @@ impl WasiP1Ctx {
     /// lacho: `path_unlink_file` of `path` under `dirfd`, ready to run.
     pub fn slow_unlink(&mut self, dirfd: u32, path: Vec<u8>) -> Result<SlowFileCall, i32> {
         let path = String::from_utf8(path).map_err(|_| types::Errno::Ilseq as i32)?;
+        if let Some((files, i)) = self.mem_path(&path) {
+            let errno = if files.remove(i) { types::Errno::Success } else { types::Errno::Noent };
+            return Ok(SlowFileCall(SlowFile::Done(errno as i32)));
+        }
         let fd = self.get_dir_fd(types::Fd::from(dirfd)).map_err(slow_errno)?;
         let dir = match self.filesystem().table.get(&fd) {
             Ok(crate::filesystem::Descriptor::Dir(dir)) => dir.clone(),
@@ -694,6 +745,14 @@ impl WasiP1Ctx {
         write: FdWrite,
     ) -> Result<types::Size, types::Error> {
         let buf = self.first_non_empty_ciovec(memory, ciovs)?;
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let bytes = memory.as_cow(buf)?;
+            match write {
+                FdWrite::At(offset) => files.write_at(i, offset, &bytes),
+                FdWrite::AtCur => files.write(i, &bytes),
+            }
+            return Ok(bytes.len().try_into()?);
+        }
         let t = self.transact()?;
         let desc = t.get_descriptor(fd)?;
         match desc {
@@ -1448,6 +1507,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         len: types::Filesize,
         advice: types::Advice,
     ) -> Result<(), types::Error> {
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let fd = self.get_file_fd(fd)?;
         self.filesystem()
             .advise(fd, offset, len, advice.into())
@@ -1477,6 +1539,10 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<(), types::Error> {
+        // lacho: a memory file stays as it is; its name keeps it.
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let desc = {
             let fd = fd.into();
             let mut st = self.transact()?;
@@ -1511,6 +1577,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<(), types::Error> {
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let fd = self.get_file_fd(fd)?;
         self.filesystem().sync_data(fd).await?;
         Ok(())
@@ -1524,6 +1593,15 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<types::Fdstat, types::Error> {
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let fs_rights_base = types::Rights::all();
+            return Ok(types::Fdstat {
+                fs_filetype: types::Filetype::RegularFile,
+                fs_flags: if files.appends(i) { types::Fdflags::APPEND } else { types::Fdflags::empty() },
+                fs_rights_base,
+                fs_rights_inheriting: fs_rights_base,
+            });
+        }
         let (fd, blocking, append) = match self.transact()?.get_descriptor(fd)? {
             Descriptor::Stdin { isatty, .. } => {
                 let fs_rights_base = types::Rights::FD_READ;
@@ -1648,6 +1726,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         fd: types::Fd,
         flags: types::Fdflags,
     ) -> Result<(), types::Error> {
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let mut st = self.transact()?;
         let File {
             append,
@@ -1687,6 +1768,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<types::Filestat, types::Error> {
+        if let Some((files, i)) = self.mem_fd(fd) {
+            return Ok(Self::mem_filestat(files.size(i).unwrap_or(0)));
+        }
         let t = self.transact()?;
         let desc = t.get_descriptor(fd)?;
         match desc {
@@ -1787,6 +1871,12 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         iovs: types::IovecArray,
     ) -> Result<types::Size, types::Error> {
         let iov = self.first_non_empty_iovec(memory, iovs)?;
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let bytes = files.read(i, iov.len() as usize);
+            let iov = iov.get_range(0..u32::try_from(bytes.len())?).unwrap();
+            memory.copy_from_slice(&bytes, iov)?;
+            return Ok(bytes.len().try_into()?);
+        }
         let t = self.transact()?;
         let desc = t.get_descriptor(fd)?;
         match desc {
@@ -1868,6 +1958,12 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         offset: types::Filesize,
     ) -> Result<types::Size, types::Error> {
         let buf = self.first_non_empty_iovec(memory, iovs)?;
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let bytes = files.read_at(i, offset, buf.len() as usize);
+            let buf = buf.get_range(0..u32::try_from(bytes.len())?).unwrap();
+            memory.copy_from_slice(&bytes, buf)?;
+            return Ok(bytes.len().try_into()?);
+        }
         let t = self.transact()?;
         let desc = t.get_descriptor(fd)?;
         let (buf, read) = match desc {
@@ -2011,6 +2107,14 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         offset: types::Filedelta,
         whence: types::Whence,
     ) -> Result<types::Filesize, types::Error> {
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let whence = match whence {
+                types::Whence::Set => 0,
+                types::Whence::Cur => 1,
+                types::Whence::End => 2,
+            };
+            return Ok(files.seek(i, whence, offset).ok_or(types::Errno::Inval)?);
+        }
         let t = self.transact()?;
         let File { fd, position, .. } = t.get_seekable(fd)?;
         let fd = fd.borrowed();
@@ -2042,6 +2146,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<(), types::Error> {
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let fd = self.get_file_fd(fd)?;
         self.filesystem().sync(fd).await?;
         Ok(())
@@ -2055,6 +2162,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<types::Filesize, types::Error> {
+        if let Some((files, i)) = self.mem_fd(fd) {
+            return Ok(files.tell(i));
+        }
         let pos = self
             .transact()?
             .get_seekable(fd)
@@ -2179,6 +2289,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
     ) -> Result<types::Filestat, types::Error> {
         let dirfd = self.get_dir_fd(dirfd)?;
         let path = self.read_string(memory, path)?;
+        if let Some((files, i)) = self.mem_path(&path) {
+            return Ok(Self::mem_filestat(files.size(i).ok_or(types::Errno::Noent)?));
+        }
         let filesystem::DescriptorStat {
             type_,
             link_count: nlink,
@@ -2283,6 +2396,20 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         fdflags: types::Fdflags,
     ) -> Result<types::Fd, types::Error> {
         let path = self.read_string(memory, path)?;
+        if let Some((files, i)) = self.mem_path(&path) {
+            let opened = files.open(
+                i,
+                oflags.contains(types::Oflags::CREAT),
+                oflags.contains(types::Oflags::EXCL),
+                oflags.contains(types::Oflags::TRUNC),
+                fdflags.contains(types::Fdflags::APPEND),
+            );
+            return match opened {
+                Ok(fd) => Ok(fd.into()),
+                Err(crate::mem_files::OpenError::NotFound) => Err(types::Errno::Noent.into()),
+                Err(crate::mem_files::OpenError::Exists) => Err(types::Errno::Exist.into()),
+            };
+        }
 
         let mut flags = filesystem::DescriptorFlags::empty();
         if fs_rights_base.contains(types::Rights::FD_READ) {
@@ -2384,6 +2511,14 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         let dest_fd = self.get_dir_fd(dest_fd)?;
         let src_path = self.read_string(memory, src_path)?;
         let dest_path = self.read_string(memory, dest_path)?;
+        // lacho: between two memory files. When the first is not in memory
+        // (a guest woken with a descriptor from before these files were),
+        // the files on disk are renamed, as they were then.
+        if let (Some((files, from)), Some((_, to))) = (self.mem_path(&src_path), self.mem_path(&dest_path)) {
+            if files.rename(from, to) {
+                return Ok(());
+            }
+        }
         self.filesystem()
             .rename_at(src_fd, src_path, dest_fd, dest_path)
             .await?;
@@ -2416,6 +2551,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
     ) -> Result<(), types::Error> {
         let dirfd = self.get_dir_fd(dirfd)?;
         let path = memory.as_cow_str(path)?.into_owned();
+        if let Some((files, i)) = self.mem_path(&path) {
+            return if files.remove(i) { Ok(()) } else { Err(types::Errno::Noent.into()) };
+        }
         self.filesystem()
             .unlink_file_at(dirfd.borrowed(), path)
             .await?;
