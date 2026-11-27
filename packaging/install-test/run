@@ -26,7 +26,7 @@ if [[ "${1:-}" != --installed ]]; then
       git config --global --add safe.directory "*"
       rsync -a --delete --exclude /target --exclude /.toolchain --exclude node_modules --exclude /dist /repo/ /src/
       rm -rf /src/.toolchain && ln -s /toolchain /src/.toolchain
-      cd /src && ./packaging/build --release --native
+      cd /src && rm -rf dist && ./packaging/build --release --native
       cp dist/*.deb /out/'
   docker run --rm \
     -v "$OUT":/deb:ro -v "$ROOT/packaging/install-test":/install-test:ro \
@@ -51,8 +51,10 @@ get() { curl -s -m 120 -H "Host: app.localhost" "http://127.0.0.1:8080$1"; }
 ms() { curl -s -m 120 -o /dev/null -w '%{time_total}' -H "Host: app.localhost" "http://127.0.0.1:8080$1" | awk '{printf "%d", $1 * 1000}'; }
 
 lacho serve >"$LOG" 2>&1 &
-for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:3001/v1/ops && break; sleep 1; done
+for _ in $(seq 600); do curl -s -o /dev/null http://127.0.0.1:3001/v1/ops && break; sleep 1; done
 curl -s -o /dev/null http://127.0.0.1:3001/v1/ops || fail "the server did not start"
+dash=$(curl -s -m 30 -H "Host: localhost" http://127.0.0.1:8080/api/session)
+[[ "$dash" == *'"authenticated"'* ]] || fail "the dashboard does not answer: $dash"
 lacho call orgs.create name=install-test >/dev/null
 org=$(lacho call orgs.list | grep -m1 '"id"' | cut -d'"' -f4)
 lacho call apps.create org="$org" id=app name=App >/dev/null

@@ -113,7 +113,19 @@ async fn run_deploy(core: &Core, job: &DeployJob) -> anyhow::Result<()> {
     let stage = work.join(format!("stage-{}", job.deploy_id));
     let result = async {
         if let Some(root) = &job.prepared {
-            return deploy_project(core, job, root, &stage).await;
+            if !job.keep_prepared {
+                return deploy_project(core, job, root, &stage).await;
+            }
+            // An operator's source (the dashboard in /opt/lacho) belongs to
+            // root, and a build writes beside its files (node_modules,
+            // target): it is built from a copy in the app's work folder.
+            let copy = work.join("source");
+            let _ = tokio::fs::remove_dir_all(&copy).await;
+            copy_source(root, &copy)
+                .await
+                .with_context(|| format!("copy {}", root.display()))?;
+            let built = deploy_project(core, job, &copy, &stage).await;
+            return built;
         }
         let checkout_dest = work.join("checkout");
         let checkout = core
@@ -135,6 +147,30 @@ async fn run_deploy(core: &Core, job: &DeployJob) -> anyhow::Result<()> {
     .await;
     let _ = tokio::fs::remove_dir_all(&stage).await;
     result
+}
+
+/// `src` into `dst`, without what a build of it leaves behind.
+async fn copy_source(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
+    fn copy(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
+        std::fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
+        for entry in std::fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_str(), Some("node_modules" | "target" | "dist" | ".git")) {
+                continue;
+            }
+            let ty = entry.file_type()?;
+            let to = dst.join(&name);
+            if ty.is_dir() {
+                copy(&entry.path(), &to)?;
+            } else if ty.is_file() {
+                std::fs::copy(entry.path(), &to).with_context(|| format!("copy {}", entry.path().display()))?;
+            }
+        }
+        Ok(())
+    }
+    let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
+    tokio::task::spawn_blocking(move || copy(&src, &dst)).await.context("copy task panicked")?
 }
 
 /// Build `project_root` into a stage and make it the live release.

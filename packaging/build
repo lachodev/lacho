@@ -116,6 +116,9 @@ rsync -a \
   --exclude target \
   --exclude dist \
   dashboard/ "$r/opt/lacho/dashboard/"
+# Readable by `lacho` too, whatever the modes in the checkout are.
+find "$r/opt/lacho/dashboard" -type d -exec chmod 755 {} +
+find "$r/opt/lacho/dashboard" -type f -exec chmod 644 {} +
 
 install -m644 packaging/lacho.toml "$r/etc/lacho/lacho.toml"
 install -m644 packaging/lacho.service "$r/lib/systemd/system/lacho.service"
