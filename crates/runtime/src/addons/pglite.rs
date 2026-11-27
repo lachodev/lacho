@@ -267,7 +267,7 @@ pub(super) fn instantiate(
 }
 
 #[cfg(test)]
-pub fn open(
+pub(crate) fn open(
     store: &mut Store<AddonStoreState>,
     instance: &Instance,
     data_dir: &Path,
@@ -1442,7 +1442,7 @@ mod tests {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).expect("snap dir");
             }
-            fs::write(path, bytes).expect("write snap");
+            crate::snapshot::commit_image(path, bytes, crate::snapshot::never_cancel()).expect("write snap");
         }
         let drop_started = std::time::Instant::now();
         bundle.prepare_drop();

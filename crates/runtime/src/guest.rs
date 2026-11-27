@@ -900,8 +900,8 @@ fn dump_idle_if_wanted(
         return Ok(false);
     }
     match dump_socket_store(store, instance) {
-        Ok(Some(bytes)) => {
-            hub.finish_dump(bytes);
+        Ok(Some(image)) => {
+            hub.finish_dump(image);
             Ok(true)
         }
         Ok(None) => {
@@ -920,7 +920,7 @@ fn dump_idle_if_wanted(
 fn dump_socket_store(
     store: &mut Store<HostState>,
     instance: &Instance,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<snapshot::Image>> {
     // Engines linked into the guest hold open fds (SQLite db, Postgres
     // relations) in the image; the fd table must come back with it.
     let saved = store.data_mut().wasi.get().save_file_table();
@@ -945,10 +945,10 @@ fn dump_socket_store(
     if let Some(sp) = store.data().resume_sp {
         meta.set_label(LABEL_RESUME_SP, sp as i64);
     }
-    match snapshot::dump(store, instance, &meta, snapshot::never_cancel())? {
-        snapshot::DumpResult::Cancelled => Ok(None),
-        snapshot::DumpResult::Bytes(bytes) => Ok(Some(bytes)),
-    }
+    // The image goes straight to its file: the app's whole memory, not a
+    // copy of it, while the app goes to sleep.
+    let path = snapshot::image_path(&store.data().durable_dir, "guest");
+    snapshot::dump_to_file(store, instance, &meta, snapshot::never_cancel(), &path)
 }
 
 fn note_guest(caller: &mut Caller<'_, HostState>) {
@@ -1603,7 +1603,7 @@ impl Warm {
         &mut self,
         deploy_id: &str,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<Option<Vec<(PathBuf, Vec<u8>)>>> {
+    ) -> Result<Option<Vec<(PathBuf, snapshot::Image)>>> {
         off_tokio(|| self.dump_images_here(deploy_id, cancel))
     }
 
@@ -1611,7 +1611,7 @@ impl Warm {
         &mut self,
         deploy_id: &str,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<Option<Vec<(PathBuf, Vec<u8>)>>> {
+    ) -> Result<Option<Vec<(PathBuf, snapshot::Image)>>> {
         if self.closed || !self.is_quiet() {
             return Ok(None);
         }
@@ -1642,7 +1642,7 @@ impl Warm {
                 match snapshot::dump(&mut sdk.store, &sdk.instance, &meta, cancel)? {
                     snapshot::DumpResult::Cancelled => return Ok(None),
                     snapshot::DumpResult::Bytes(bytes) => {
-                        files.push((snapshot::image_path(&self.durable_dir, "guest"), bytes));
+                        files.push((snapshot::image_path(&self.durable_dir, "guest"), snapshot::Image::Bytes(bytes)));
                     }
                 }
             } else if let Some(hub) = g.socket.clone() {
@@ -1651,8 +1651,8 @@ impl Warm {
                 }
                 hub.request_dump();
                 match hub.recv_dump(cancel) {
-                    Some(bytes) => {
-                        files.push((snapshot::image_path(&self.durable_dir, "guest"), bytes));
+                    Some(image) => {
+                        files.push((snapshot::image_path(&self.durable_dir, "guest"), image));
                     }
                     None => return Ok(None),
                 }

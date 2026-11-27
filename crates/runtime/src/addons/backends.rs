@@ -1337,7 +1337,7 @@ impl PgPool {
         held: &mut [MutexGuard<'_, Option<AddonInstance>>],
         deploy_id: &str,
         cancel: &AtomicBool,
-    ) -> Result<Option<Vec<(PathBuf, Vec<u8>)>>> {
+    ) -> Result<Option<Vec<(PathBuf, crate::snapshot::Image)>>> {
         let mut labels = Vec::new();
         {
             let swap = self.shared.swap.lock().unwrap_or_else(|e| e.into_inner());
@@ -1375,7 +1375,7 @@ impl PgPool {
             match backend.as_mut() {
                 Some(inst) => match inst.dump_globals(deploy_id, cancel)? {
                     snapshot::DumpResult::Cancelled => return Ok(None),
-                    snapshot::DumpResult::Bytes(bytes) => out.push((path, bytes)),
+                    snapshot::DumpResult::Bytes(bytes) => out.push((path, snapshot::Image::Bytes(bytes))),
                 },
                 // Attached before this wake and not used since: its image
                 // from the last sleep still stands.

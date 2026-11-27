@@ -3015,6 +3015,7 @@ dependencies = [
  "lacho-edge",
  "lacho-go",
  "lacho-runtime",
+ "libc",
  "rand 0.8.8",
  "reqwest",
  "serde",

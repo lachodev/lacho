@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
@@ -545,6 +545,76 @@ pub enum DumpResult {
     Cancelled,
 }
 
+/// An image on its way to disk: bytes in memory, or already written to
+/// its staging file ([`staging_path`]) by [`dump_to_file`].
+pub enum Image {
+    Bytes(Vec<u8>),
+    Staged(PathBuf),
+}
+
+/// Where an image is written before it takes its name.
+pub fn staging_path(path: &Path) -> PathBuf {
+    path.with_extension("snap.tmp")
+}
+
+/// [`dump`], written straight to `path`'s staging file instead of a buffer:
+/// an app's memory image is tens of MB, and a buffer of it per app going to
+/// sleep at once is what a small server cannot hold. `None` when cancelled.
+pub fn dump_to_file<T: 'static>(
+    store: &mut impl AsContextMut<Data = T>,
+    instance: &Instance,
+    meta: &SnapshotMeta,
+    cancel: &AtomicBool,
+    path: &Path,
+) -> Result<Option<Image>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let tmp = staging_path(path);
+    let file = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let mut out = std::io::BufWriter::with_capacity(DUMP_CHUNK, file);
+    let written = dump_into(store, instance, meta, cancel, true, &mut out).and_then(|done| {
+        let file = out.into_inner().map_err(|e| anyhow::anyhow!("write {}: {}", tmp.display(), e.error()))?;
+        file.sync_data().ok();
+        Ok(done)
+    });
+    match written {
+        Ok(true) => Ok(Some(Image::Staged(tmp))),
+        Ok(false) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(None)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Give `image` its name at `path`. `false` when cancelled (nothing named).
+pub fn commit_image(path: &Path, image: &Image, cancel: &AtomicBool) -> Result<bool> {
+    match image {
+        Image::Bytes(bytes) => write_image(path, bytes, cancel),
+        Image::Staged(tmp) => {
+            if cancelled(cancel) {
+                let _ = fs::remove_file(tmp);
+                return Ok(false);
+            }
+            fs::rename(tmp, path).with_context(|| format!("rename into {}", path.display()))?;
+            Ok(true)
+        }
+    }
+}
+
+impl Image {
+    /// A staged image that will not be committed: its file goes.
+    pub fn discard(self) {
+        if let Image::Staged(tmp) = self {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
 pub fn never_cancel() -> &'static AtomicBool {
     static NEVER: AtomicBool = AtomicBool::new(false);
     &NEVER
@@ -575,15 +645,32 @@ pub fn dump_parts<T: 'static>(
     cancel: &AtomicBool,
     with_memory: bool,
 ) -> Result<DumpResult> {
-    if cancelled(cancel) {
-        return Ok(DumpResult::Cancelled);
-    }
     let mut out = Vec::new();
-    out.extend_from_slice(MAGIC);
+    Ok(match dump_into(store, instance, meta, cancel, with_memory, &mut out)? {
+        true => DumpResult::Bytes(out),
+        false => DumpResult::Cancelled,
+    })
+}
+
+/// The image of [`dump_parts`], written into `out` as it is read: the
+/// memory's pages go from the memory to `out` with no copy of the whole
+/// between. `false` when cancelled.
+fn dump_into<T: 'static, W: Write>(
+    store: &mut impl AsContextMut<Data = T>,
+    instance: &Instance,
+    meta: &SnapshotMeta,
+    cancel: &AtomicBool,
+    with_memory: bool,
+    out: &mut W,
+) -> Result<bool> {
+    if cancelled(cancel) {
+        return Ok(false);
+    }
+    out.write_all(MAGIC)?;
 
     let meta_bytes = serde_json::to_vec(meta).context("encode snapshot meta")?;
-    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&meta_bytes);
+    out.write_all(&(meta_bytes.len() as u32).to_le_bytes())?;
+    out.write_all(&meta_bytes)?;
 
     let mut memories: Vec<(String, Memory)> = Vec::new();
     let mut shared: Vec<(String, wasmtime::SharedMemory)> = Vec::new();
@@ -621,41 +708,41 @@ pub fn dump_parts<T: 'static>(
         func_raw.insert(f.to_raw(&mut *store) as usize, idx);
     }
 
-    out.extend_from_slice(&((memories.len() + shared.len()) as u32).to_le_bytes());
+    out.write_all(&((memories.len() + shared.len()) as u32).to_le_bytes())?;
     for (name, mem) in &memories {
         let ctx = store.as_context();
         let pages = mem.size(&ctx);
         let data = mem.data(&ctx);
-        if !append_memory(&mut out, name, pages, data, cancel) {
-            return Ok(DumpResult::Cancelled);
+        if !append_memory(out, name, pages, data, cancel)? {
+            return Ok(false);
         }
     }
     for (name, mem) in &shared {
         // SAFETY: every store on this memory is parked (idle dump), so
         // nothing writes while we read it.
         let data = unsafe { std::slice::from_raw_parts(mem.data().as_ptr() as *const u8, mem.data().len()) };
-        if !append_memory(&mut out, name, mem.size(), data, cancel) {
-            return Ok(DumpResult::Cancelled);
+        if !append_memory(out, name, mem.size(), data, cancel)? {
+            return Ok(false);
         }
     }
 
-    out.extend_from_slice(&(globals.len() as u32).to_le_bytes());
+    out.write_all(&(globals.len() as u32).to_le_bytes())?;
     for (name, g) in &globals {
         if cancelled(cancel) {
-            return Ok(DumpResult::Cancelled);
+            return Ok(false);
         }
-        append_str(&mut out, name);
-        append_val(&mut out, &g.get(&mut *store))?;
+        append_str(out, name)?;
+        append_val(out, &g.get(&mut *store))?;
     }
 
-    out.extend_from_slice(&(tables.len() as u32).to_le_bytes());
+    out.write_all(&(tables.len() as u32).to_le_bytes())?;
     for (name, table) in &tables {
         if cancelled(cancel) {
-            return Ok(DumpResult::Cancelled);
+            return Ok(false);
         }
-        append_str(&mut out, name);
+        append_str(out, name)?;
         let size = table.size(&store.as_context());
-        out.extend_from_slice(&size.to_le_bytes());
+        out.write_all(&size.to_le_bytes())?;
         for i in 0..size {
             let slot = match table.get(&mut *store, i) {
                 Some(Ref::Func(None)) | None => u32::MAX,
@@ -665,11 +752,11 @@ pub fn dump_parts<T: 'static>(
                     .unwrap_or(u32::MAX),
                 Some(_) => u32::MAX,
             };
-            out.extend_from_slice(&slot.to_le_bytes());
+            out.write_all(&slot.to_le_bytes())?;
         }
     }
 
-    Ok(DumpResult::Bytes(out))
+    Ok(true)
 }
 
 /// Every byte of `page` is zero.
@@ -697,29 +784,29 @@ fn nonzero_runs(data: &[u8]) -> Vec<(usize, usize)> {
 
 /// One memory of an image: its size, then only its runs of non-zero pages.
 /// `false` when cancelled.
-fn append_memory(out: &mut Vec<u8>, name: &str, pages: u64, data: &[u8], cancel: &AtomicBool) -> bool {
+fn append_memory<W: Write>(out: &mut W, name: &str, pages: u64, data: &[u8], cancel: &AtomicBool) -> Result<bool> {
     if cancelled(cancel) {
-        return false;
+        return Ok(false);
     }
-    append_str(out, name);
-    out.extend_from_slice(&pages.to_le_bytes());
-    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    append_str(out, name)?;
+    out.write_all(&pages.to_le_bytes())?;
+    out.write_all(&(data.len() as u64).to_le_bytes())?;
     let runs = nonzero_runs(data);
-    out.extend_from_slice(&(runs.len() as u64).to_le_bytes());
+    out.write_all(&(runs.len() as u64).to_le_bytes())?;
     for (at, len) in runs {
-        out.extend_from_slice(&(at as u64).to_le_bytes());
-        out.extend_from_slice(&(len as u64).to_le_bytes());
+        out.write_all(&(at as u64).to_le_bytes())?;
+        out.write_all(&(len as u64).to_le_bytes())?;
         let mut offset = at;
         while offset < at + len {
             if cancelled(cancel) {
-                return false;
+                return Ok(false);
             }
             let end = (offset + DUMP_CHUNK).min(at + len);
-            out.extend_from_slice(&data[offset..end]);
+            out.write_all(&data[offset..end])?;
             offset = end;
         }
     }
-    true
+    Ok(true)
 }
 
 /// Zero `dst`, writing only the pages that are not zero already.
@@ -1096,36 +1183,23 @@ fn read_leb128(data: &[u8]) -> Result<(u32, &[u8])> {
     }
 }
 
-fn append_str(out: &mut Vec<u8>, s: &str) {
+fn append_str<W: Write>(out: &mut W, s: &str) -> std::io::Result<()> {
     let b = s.as_bytes();
-    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    out.extend_from_slice(b);
+    out.write_all(&(b.len() as u32).to_le_bytes())?;
+    out.write_all(b)
 }
 
-fn append_val(out: &mut Vec<u8>, val: &Val) -> Result<()> {
-    match val {
-        Val::I32(v) => {
-            out.push(0);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Val::I64(v) => {
-            out.push(1);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Val::F32(v) => {
-            out.push(2);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Val::F64(v) => {
-            out.push(3);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        Val::V128(v) => {
-            out.push(4);
-            out.extend_from_slice(&v.as_u128().to_le_bytes());
-        }
+fn append_val<W: Write>(out: &mut W, val: &Val) -> Result<()> {
+    let (tag, bytes): (u8, Vec<u8>) = match val {
+        Val::I32(v) => (0, v.to_le_bytes().to_vec()),
+        Val::I64(v) => (1, v.to_le_bytes().to_vec()),
+        Val::F32(v) => (2, v.to_le_bytes().to_vec()),
+        Val::F64(v) => (3, v.to_le_bytes().to_vec()),
+        Val::V128(v) => (4, v.as_u128().to_le_bytes().to_vec()),
         other => bail!("cannot snapshot global value {other:?}"),
-    }
+    };
+    out.write_all(&[tag])?;
+    out.write_all(&bytes)?;
     Ok(())
 }
 
@@ -1234,12 +1308,12 @@ mod tests {
         out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
         out.extend_from_slice(&meta);
         out.extend_from_slice(&1u32.to_le_bytes());
-        append_str(&mut out, "memory");
+        append_str(&mut out, "memory").unwrap();
         out.extend_from_slice(&memory.size().to_le_bytes());
         out.extend_from_slice(&(memory.data().len() as u64).to_le_bytes());
         out.extend_from_slice(bytes_of(memory));
         out.extend_from_slice(&1u32.to_le_bytes());
-        append_str(&mut out, "g");
+        append_str(&mut out, "g").unwrap();
         let g = instance.get_global(&mut *store, "g").unwrap();
         append_val(&mut out, &g.get(&mut *store)).unwrap();
         out.extend_from_slice(&0u32.to_le_bytes());

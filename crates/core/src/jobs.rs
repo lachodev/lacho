@@ -149,14 +149,16 @@ async fn run_deploy(core: &Core, job: &DeployJob) -> anyhow::Result<()> {
     result
 }
 
-/// `src` into `dst`, without what a build of it leaves behind.
+/// `src` into `dst`, without its installed packages and git history (a
+/// build installs its own). `dist`, `target` and the like stay: an upload
+/// may bring its app already built there.
 async fn copy_source(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
     fn copy(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
         for entry in std::fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
             let entry = entry?;
             let name = entry.file_name();
-            if matches!(name.to_str(), Some("node_modules" | "target" | "dist" | ".git")) {
+            if matches!(name.to_str(), Some("node_modules" | ".git")) {
                 continue;
             }
             let ty = entry.file_type()?;

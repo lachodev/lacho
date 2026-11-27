@@ -486,7 +486,7 @@ impl AddonBundle {
         durable_dir: &Path,
         deploy_id: &str,
         cancel: &AtomicBool,
-    ) -> Result<Option<Vec<(PathBuf, Vec<u8>)>>> {
+    ) -> Result<Option<Vec<(PathBuf, snapshot::Image)>>> {
         let mut out = Vec::new();
         let _quiet: Vec<_> = self.pools.values().map(|p| p.hold_readers()).collect();
         // Postgres backends: none may be inside a call (one asleep on a lock
@@ -509,7 +509,7 @@ impl AddonBundle {
                 snapshot::DumpResult::Cancelled => return Ok(None),
                 snapshot::DumpResult::Bytes(bytes) if bytes.is_empty() => {}
                 snapshot::DumpResult::Bytes(bytes) => {
-                    out.push((snapshot::image_path(durable_dir, svc.kind()), bytes));
+                    out.push((snapshot::image_path(durable_dir, svc.kind()), snapshot::Image::Bytes(bytes)));
                 }
             }
         }

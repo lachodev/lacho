@@ -710,6 +710,9 @@ impl Runtime {
         if let Some(leaving) = leaving {
             self.drop_slot(leaving);
         }
+        // A sleeping app keeps nothing in memory: its compiled code is read
+        // again from its file at the next wake.
+        self.inner.guests.lock().expect("guests poisoned").remove(app_id);
         self.inner.metrics.evictions.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -922,12 +925,15 @@ impl Runtime {
 
 fn commit_images(
     app_id: &str,
-    files: Vec<(PathBuf, Vec<u8>)>,
+    files: Vec<(PathBuf, snapshot::Image)>,
     cancel: &AtomicBool,
 ) -> Result<bool> {
     let mut dirs = std::collections::BTreeSet::new();
-    for (path, bytes) in files {
-        if !snapshot::write_image(&path, &bytes, cancel)? {
+    let mut files = files.into_iter();
+    while let Some((path, image)) = files.next() {
+        if !snapshot::commit_image(&path, &image, cancel)? {
+            // The rest are not named: their staged files go.
+            files.for_each(|(_, image)| image.discard());
             return Ok(false);
         }
         let kind = path

@@ -58,7 +58,7 @@ impl HubInner {
 enum DumpState {
     Idle,
     Wanted,
-    Ready(Vec<u8>),
+    Ready(crate::snapshot::Image),
     Failed,
 }
 
@@ -304,7 +304,7 @@ impl SockHub {
         wake_guest_sleep();
     }
 
-    pub(crate) fn recv_dump(&self, cancel: &std::sync::atomic::AtomicBool) -> Option<Vec<u8>> {
+    pub(crate) fn recv_dump(&self, cancel: &std::sync::atomic::AtomicBool) -> Option<crate::snapshot::Image> {
         let mut g = self.inner.lock().expect("socket hub poisoned");
         let start = std::time::Instant::now();
         loop {
@@ -335,7 +335,7 @@ impl SockHub {
         }
     }
 
-    pub(crate) fn finish_dump(&self, bytes: Vec<u8>) {
+    pub(crate) fn finish_dump(&self, bytes: crate::snapshot::Image) {
         let mut g = self.inner.lock().expect("socket hub poisoned");
         g.dump = DumpState::Ready(bytes);
         drop(g);

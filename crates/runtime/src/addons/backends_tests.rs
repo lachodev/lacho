@@ -813,7 +813,7 @@ fn an_app_sleeps_and_wakes_after_a_backend_exited() {
         .expect("dump")
         .expect("no backend is inside a call");
     for (path, bytes) in &images {
-        crate::snapshot::write_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
+        crate::snapshot::commit_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
     }
     let memory = app.memory_image();
     let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());
@@ -889,7 +889,7 @@ fn exited_backends_leave_their_heap_to_the_next_ones() {
         .expect("dump")
         .expect("no backend is inside a call");
     for (path, bytes) in &images {
-        crate::snapshot::write_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
+        crate::snapshot::commit_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
     }
     let memory = app.memory_image();
     let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());
@@ -928,7 +928,7 @@ fn a_hung_up_waiter_lets_the_app_sleep() {
     app.bundle.flush_files().expect("flush");
     let images = dump(&app).expect("the app can be imaged now");
     for (path, bytes) in &images {
-        crate::snapshot::write_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
+        crate::snapshot::commit_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
     }
     let memory = app.memory_image();
     let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());
@@ -1277,7 +1277,7 @@ fn sessions_survive_sleep_and_wake() {
         .expect("dump")
         .expect("no backend is inside a call");
     for (path, bytes) in &images {
-        crate::snapshot::write_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
+        crate::snapshot::commit_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
     }
     let memory = app.memory_image();
     let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());
@@ -1358,7 +1358,7 @@ fn a_named_portal_survives_sleep_and_wake() {
         .expect("dump")
         .expect("no backend is inside a call");
     for (path, bytes) in &images {
-        crate::snapshot::write_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
+        crate::snapshot::commit_image(path, bytes, crate::snapshot::never_cancel()).unwrap();
     }
     let memory = app.memory_image();
     let (engine, module, dir) = (app.engine.clone(), app.module.clone(), app.dir.clone());

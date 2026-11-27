@@ -72,6 +72,9 @@ built, and not needed for it.
   has to be deployed again by hand.
 - `a_go_file_walk_does_not_park_per_stat` failed once in a full Linux run
   (73 ms, limit 20 ms) and passed 8 of 8 alone; cause not found.
+- `sqlx_reaches_the_postgres_addon` failed once in a full Mac builder run,
+  at eight queries at once beside a slow query; passed alone and in two
+  full runs after; cause not found.
 - Rewrite the runbook below for the one-binary setup.
 
 ---

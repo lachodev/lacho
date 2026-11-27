@@ -85,7 +85,24 @@ enum Command {
     },
 }
 
+/// Big blocks go back to the system when freed. glibc otherwise raises its
+/// mmap threshold after the first big free and keeps every later block of
+/// that size in its heaps: each app that slept left its memory image's
+/// buffer (tens of MB) behind, so a server's memory grew with every app ever
+/// woken, not with the apps awake. Measured with five Postgres apps asleep:
+/// 152 MB before, 42 MB after.
+fn return_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only sets allocator parameters; called before any
+    // other thread starts.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+}
+
 fn main() -> ExitCode {
+    return_freed_memory();
     let cli = Cli::parse();
     let server = matches!(
         cli.command,
