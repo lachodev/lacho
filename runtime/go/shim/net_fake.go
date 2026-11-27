@@ -32,6 +32,23 @@ const (
 //go:wasmimport lacho_host wait
 func lachoWait() int32
 
+//go:linkname lachoIdlePause runtime.lachoIdlePause
+func lachoIdlePause()
+
+// Nanoseconds until Go's next timer is due: 0 when one is due now, -1 when
+// no timer is waiting.
+//
+//go:linkname lachoTimerWait runtime.lachoTimerWait
+func lachoTimerWait() int64
+
+// A host timer: the wait ends when it does.
+//
+//go:wasmimport lacho_host timer
+func lachoTimer(ms int64, idOut *int32) int32
+
+//go:wasmimport lacho_host job_drop
+func lachoJobDrop(id int32)
+
 //go:wasmimport lacho_host try_accept
 func lachoTryAccept(ptr *byte, cap int32, idOut *int32, nOut *int32) int32
 
@@ -41,8 +58,20 @@ func lachoRespond(id int32, ptr *byte, n int32) int32
 //go:wasmimport lacho_host dial
 func lachoDial() int32
 
+// The guest closed outbound connection id. A database that keeps a session
+// per connection ends it.
+//
+//go:wasmimport lacho_host hangup
+func lachoHangup(id int32)
+
 //go:wasmimport lacho_host exchange
 func lachoExchange(id int32, class int32, ptr *byte, n int32, out *byte, outCap int32, nOut *int32) int32
+
+//go:wasmimport lacho_host valkey_wire
+func lachoValkey(id int32, ptr *byte, n int32, out *byte, outCap int32, nOut *int32) int32
+
+//go:wasmimport lacho_host postgres_wire
+func lachoPostgres(id int32, ptr *byte, n int32, out *byte, outCap int32, nOut *int32) int32
 
 // The poller is the only goroutine that blocks in the host. Every other
 // goroutine parks on a channel, so a dial in one handler leaves the rest running.
@@ -54,15 +83,49 @@ var (
 	pollOnce   sync.Once
 )
 
+//go:linkname rstAvoidanceDelay net/http.rstAvoidanceDelay
+var rstAvoidanceDelay time.Duration
+
 func init() {
+	// net/http sleeps this long after every close so a TCP stack can
+	// finish a FIN. There is no TCP stack here, and the sleep runs on
+	// the only wasm thread, so the next request waits it out.
+	rstAvoidanceDelay = 0
 	pollOnce.Do(func() { go ioPoller() })
 }
 
 func ioPoller() {
+	// The host timer that ends the wait when Go's next timer is due.
+	var alarm int32
 	for {
-		if lachoWait() != 0 {
+		// Go runs its timers (time.Sleep, tickers, deadlines) when it
+		// schedules goroutines, and it schedules none while this goroutine
+		// is inside the host. So the wait is told when the next timer is
+		// due. After an idle sleep the host no longer knows the alarm; it
+		// is set again here from Go's timers, on a clock that stood still
+		// while the app slept.
+		if alarm != 0 {
+			lachoJobDrop(alarm)
+			alarm = 0
+		}
+		if wait := lachoTimerWait(); wait == 0 {
+			// A timer is due: let the scheduler run it.
+			wakeWaiters()
+			runtime.Gosched()
+			continue
+		} else if wait > 0 {
+			var id int32
+			if lachoTimer((wait+999_999)/1_000_000, &id) >= 0 {
+				alarm = id
+			}
+		}
+		switch lachoWait() {
+		case 1:
 			wakeWaiters()
 			return
+		case 2:
+			lachoIdlePause()
+			continue
 		}
 		for range 128 {
 			wakeWaiters()
@@ -111,25 +174,21 @@ func lachoRegister(id int32) chan struct{} {
 	return registerDial(id)
 }
 
-func registerAccept() chan struct{} {
-	ch := make(chan struct{}, 1)
-	ioMu.Lock()
-	acceptWait = ch
-	ioMu.Unlock()
-	return ch
-}
-
 type fakeNetFD struct {
-	fd       *netFD
-	kind     int
-	id       int32
-	incoming []byte
-	readAt   int
-	outgoing []byte
-	sent     bool
-	started  bool
-	flushed  int
-	round    int
+	fd           *netFD
+	kind         int
+	id           int32
+	incoming     []byte
+	readAt       int
+	outgoing     []byte
+	sent         bool
+	started      bool
+	hungUp       bool // the host was told this dialed connection is closed
+	flushed      int
+	round        int
+	mu           sync.Mutex
+	readWait     chan struct{}
+	readDeadline time.Time
 }
 
 func socket(_ context.Context, network string, family, sotype, _ int, _ bool, laddr, raddr sockaddr, ctrl func(context.Context, string, string, syscall.RawConn) error) (*netFD, error) {
@@ -210,11 +269,9 @@ func takeRequest() (int32, []byte, error) {
 		if id, buf, err, ready := pollAccept(); ready {
 			return id, buf, err
 		}
-		ch := registerAccept()
-		if id, buf, err, ready := pollAccept(); ready {
-			return id, buf, err
-		}
-		<-ch
+		// Let the poller block in the host. A channel receive sleeps in
+		// poll_oneoff, and a queued request does not wake that sleep.
+		runtime.Gosched()
 	}
 }
 
@@ -248,12 +305,52 @@ func (ffd *fakeNetFD) Read(p []byte) (int, error) {
 			return 0, err
 		}
 	}
-	if ffd.readAt >= len(ffd.incoming) {
-		return 0, io.EOF
+	if ffd.readAt < len(ffd.incoming) {
+		n := copy(p, ffd.incoming[ffd.readAt:])
+		ffd.readAt += n
+		return n, nil
 	}
-	n := copy(p, ffd.incoming[ffd.readAt:])
-	ffd.readAt += n
-	return n, nil
+	// The request bytes are gone, and the client is still waiting for the
+	// response. EOF here is what net/http treats as "client gone", and it
+	// cancels the request while the handler is still running.
+	if ffd.kind == kindAccept && !ffd.sent {
+		return 0, ffd.waitForDeadline()
+	}
+	return 0, io.EOF
+}
+
+func (ffd *fakeNetFD) waitForDeadline() error {
+	for {
+		if ffd.readTimedOut() {
+			return os.ErrDeadlineExceeded
+		}
+		ffd.mu.Lock()
+		if ffd.readWait == nil {
+			ffd.readWait = make(chan struct{})
+		}
+		ch := ffd.readWait
+		ffd.mu.Unlock()
+		if ffd.readTimedOut() {
+			return os.ErrDeadlineExceeded
+		}
+		<-ch
+	}
+}
+
+func (ffd *fakeNetFD) readTimedOut() bool {
+	ffd.mu.Lock()
+	defer ffd.mu.Unlock()
+	t := ffd.readDeadline
+	return !t.IsZero() && !time.Now().Before(t)
+}
+
+func (ffd *fakeNetFD) wakeRead() {
+	ffd.mu.Lock()
+	defer ffd.mu.Unlock()
+	if ffd.readWait != nil {
+		close(ffd.readWait)
+		ffd.readWait = nil
+	}
 }
 
 func (ffd *fakeNetFD) Write(p []byte) (int, error) {
@@ -274,6 +371,10 @@ func (ffd *fakeNetFD) Close() error {
 		ffd.finish()
 	} else if ffd.kind == kindDial {
 		_ = ffd.exchange()
+		if !ffd.hungUp {
+			ffd.hungUp = true
+			lachoHangup(ffd.id)
+		}
 	}
 	return nil
 }
@@ -281,8 +382,16 @@ func (ffd *fakeNetFD) Close() error {
 func (ffd *fakeNetFD) closeRead() error  { return nil }
 func (ffd *fakeNetFD) closeWrite() error { return ffd.Close() }
 
-func (ffd *fakeNetFD) SetDeadline(time.Time) error      { return nil }
-func (ffd *fakeNetFD) SetReadDeadline(time.Time) error  { return nil }
+func (ffd *fakeNetFD) SetDeadline(t time.Time) error { return ffd.SetReadDeadline(t) }
+
+func (ffd *fakeNetFD) SetReadDeadline(t time.Time) error {
+	ffd.mu.Lock()
+	ffd.readDeadline = t
+	ffd.mu.Unlock()
+	ffd.wakeRead()
+	return nil
+}
+
 func (ffd *fakeNetFD) SetWriteDeadline(time.Time) error { return nil }
 
 func (ffd *fakeNetFD) setReadBuffer(int) error  { return nil }
@@ -378,13 +487,26 @@ func (ffd *fakeNetFD) exchange() error {
 	for {
 		out := make([]byte, size)
 		var n int32
-		rc := lachoExchange(ffd.id, class, &payload[0], int32(len(payload)), &out[0], int32(len(out)), &n)
-		if rc == 3 {
-			ch := registerDial(ffd.id)
+		var rc int32
+		switch class {
+		case classValkey:
+			rc = lachoValkey(ffd.id, &payload[0], int32(len(payload)), &out[0], int32(len(out)), &n)
+		case classPostgres:
+			rc = lachoPostgres(ffd.id, &payload[0], int32(len(payload)), &out[0], int32(len(out)), &n)
+		default:
 			rc = lachoExchange(ffd.id, class, &payload[0], int32(len(payload)), &out[0], int32(len(out)), &n)
-			if rc == 3 {
-				<-ch
-				continue
+		}
+		if rc == 3 {
+			for rc == 3 {
+				runtime.Gosched()
+				switch class {
+				case classValkey:
+					rc = lachoValkey(ffd.id, &payload[0], int32(len(payload)), &out[0], int32(len(out)), &n)
+				case classPostgres:
+					rc = lachoPostgres(ffd.id, &payload[0], int32(len(payload)), &out[0], int32(len(out)), &n)
+				default:
+					rc = lachoExchange(ffd.id, class, &payload[0], int32(len(payload)), &out[0], int32(len(out)), &n)
+				}
 			}
 		}
 		if rc == 2 {

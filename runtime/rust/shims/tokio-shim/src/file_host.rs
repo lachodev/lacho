@@ -49,7 +49,7 @@ pub unsafe extern "C" fn lacho_file_write(
     loop {
         match lacho_platform_host::io_poll(id) {
             Ok(HostBytes::Ready(_)) => return buf_len as isize,
-            Ok(HostBytes::Pending(_)) => crate::exec::lacho_drive(),
+            Ok(HostBytes::Pending(_)) => crate::exec::lacho_wait_job(id),
             Err(()) => return -1,
         }
     }
@@ -59,7 +59,7 @@ unsafe fn wait_bytes(id: i32, buf: *mut u8, buf_len: usize) -> isize {
     loop {
         match lacho_platform_host::io_poll(id) {
             Ok(HostBytes::Ready(bytes)) => return copy_out(&bytes, buf, buf_len),
-            Ok(HostBytes::Pending(_)) => crate::exec::lacho_drive(),
+            Ok(HostBytes::Pending(_)) => crate::exec::lacho_wait_job(id),
             Err(()) => return -1,
         }
     }

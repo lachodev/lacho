@@ -41,6 +41,12 @@ pub fn logs_path(durable_dir: &Path) -> PathBuf {
     durable_dir.join("logs.ndjson")
 }
 
+fn encoded_len(line: &LogLine) -> usize {
+    serde_json::to_string(line)
+        .map(|text| text.len() + 1)
+        .unwrap_or(line.msg.len().saturating_add(96))
+}
+
 fn trim_lines(mut lines: Vec<LogLine>) -> Vec<LogLine> {
     let cutoff = now_secs().saturating_sub(MAX_AGE_SECS);
     lines.retain(|l| l.ts >= cutoff);
@@ -48,12 +54,13 @@ fn trim_lines(mut lines: Vec<LogLine>) -> Vec<LogLine> {
         let skip = lines.len() - MAX_LINES;
         lines = lines.split_off(skip);
     }
-    // Enforce byte budget by dropping oldest.
-    loop {
-        let bytes: usize = lines.iter().map(|l| l.msg.len() + 64).sum();
-        if bytes <= MAX_BYTES as usize || lines.is_empty() {
-            break;
-        }
+    // Leave headroom under the cap. The old estimate (`msg.len() + 64`) was
+    // smaller than the JSON on disk, so a full file stayed over the cap and
+    // every later line rewrote it.
+    let target = (MAX_BYTES as usize) * 3 / 4;
+    let mut bytes: usize = lines.iter().map(encoded_len).sum();
+    while bytes > target && !lines.is_empty() {
+        bytes = bytes.saturating_sub(encoded_len(&lines[0]));
         lines.remove(0);
     }
     lines
@@ -129,11 +136,9 @@ fn append_locked(durable_dir: &Path, level: &str, source: &str, msg: &str) -> Re
             .with_context(|| format!("append {}", path.display()))?;
         serde_json::to_writer(&mut f, &entry)?;
         f.write_all(b"\n")?;
-        // Opportunistic age trim when file grows past half budget.
-        if size + 512 > MAX_BYTES / 2 {
-            let lines = read_all(&path)?;
-            rewrite(&path, &lines)?;
-        }
+        // Stay on this append until the cap. A rewrite here runs on the guest
+        // thread, before the next accept, and once the file is past half the
+        // cap it never gets back under it.
         return Ok(());
     }
 
@@ -163,6 +168,42 @@ fn is_runtime_noise(line: &str) -> bool {
 }
 
 /// Split multi-line guest stdout into individual log lines.
+/// Queue console text and return. File IO stays off the guest thread: a trim
+/// rewrite of the log is hundreds of milliseconds, and it used to run inside
+/// `respond` before the next accept.
+pub fn append_text_later(durable_dir: PathBuf, source: &str, text: String) {
+    let source = source.to_string();
+    let _ = log_worker().send(LogJob {
+        durable_dir,
+        source,
+        text,
+    });
+}
+
+struct LogJob {
+    durable_dir: PathBuf,
+    source: String,
+    text: String,
+}
+
+fn log_worker() -> &'static std::sync::mpsc::Sender<LogJob> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<LogJob>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<LogJob>();
+        std::thread::Builder::new()
+            .name("lacho-applog".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if let Err(e) = append_text(&job.durable_dir, &job.source, &job.text) {
+                        tracing::warn!("app log write failed: {e:#}");
+                    }
+                }
+            })
+            .expect("spawn app log worker");
+        tx
+    })
+}
+
 pub fn append_text(durable_dir: &Path, source: &str, text: &str) -> Result<()> {
     let _guard = LOG_IO_LOCK
         .lock()
@@ -260,6 +301,42 @@ mod tests {
         let lines = read_logs(&dir, 1).unwrap();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].msg.ends_with("…(truncated)"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn append_below_cap_does_not_rewrite() {
+        let dir = test_dir("norewrite");
+        let path = logs_path(&dir);
+        let line = format!(
+            "{{\"ts\": 1, \"level\": \"info\", \"source\": \"t\", \"msg\": \"{}\"}}\n",
+            "x".repeat(200)
+        );
+        let mut body = String::new();
+        while body.len() <= (MAX_BYTES / 2) as usize {
+            body.push_str(&line);
+        }
+        assert!(body.len() < MAX_BYTES as usize);
+        fs::write(&path, &body).unwrap();
+        append(&dir, "info", "test", "new").unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with(&body));
+        assert!(after.contains("\"msg\":\"new\""));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trim_leaves_room_under_the_cap() {
+        let dir = test_dir("cap");
+        let big = "x".repeat(400);
+        for i in 0..700 {
+            append(&dir, "info", "test", &format!("{i}:{big}")).unwrap();
+        }
+        let len = fs::metadata(logs_path(&dir)).unwrap().len();
+        assert!(
+            len < MAX_BYTES,
+            "log file stayed at {len} bytes, over the {MAX_BYTES} cap"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

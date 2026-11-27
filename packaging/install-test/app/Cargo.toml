@@ -1,0 +1,8 @@
+[package]
+name = "install-test-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "io-util"] }

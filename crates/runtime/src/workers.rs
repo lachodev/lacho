@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,13 @@ struct TimerState {
 }
 
 impl Workers {
+    /// One pool for the process: sqlite, files, egress, and timers share it.
+    /// A thousand apps do not each spawn a thread per query.
+    pub(crate) fn shared() -> Self {
+        static POOL: OnceLock<Workers> = OnceLock::new();
+        POOL.get_or_init(Workers::new).clone()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             pool: Arc::new(Pool {

@@ -12,7 +12,8 @@ import (
 // Each write of a complete message is one host reply. The connection stays open.
 
 func dial(payload []byte) ([]byte, error) {
-	conn, err := net.Dial("tcp", "db")
+	// The runtime routes by protocol bytes; this is the documented address.
+	conn, err := net.Dial("tcp", "127.0.0.1:5432")
 	if err != nil {
 		return nil, err
 	}

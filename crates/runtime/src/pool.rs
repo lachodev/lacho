@@ -282,7 +282,27 @@ impl Runtime {
         let Some(manifest) = artifacts::read_manifest(dir).map_err(ServeError::Internal)? else {
             return Ok(None);
         };
-        let Some(gm) = manifest.guest else {
+        if manifest.guest.is_none() {
+            return Ok(None);
+        }
+        // Engines follow the app's attached addons: re-link when they changed.
+        let attached = self.attached_kinds(dir);
+        let relinked = artifacts::restitch_if_needed(
+            &self.inner.engine,
+            &self.inner.guest_linker,
+            dir,
+            &attached,
+        )
+        .map_err(ServeError::Internal)?;
+        let manifest = if relinked {
+            self.inner.guests.lock().expect("guests poisoned").remove(app_id);
+            artifacts::read_manifest(dir)
+                .map_err(ServeError::Internal)?
+                .ok_or_else(|| ServeError::Internal(anyhow::anyhow!("manifest vanished")))?
+        } else {
+            manifest
+        };
+        let Some(gm) = manifest.guest.clone() else {
             return Ok(None);
         };
         if let Some(hit) = self
@@ -298,33 +318,25 @@ impl Runtime {
         }
         let load = || -> Result<LoadedGuest> {
             let wasm_path = artifacts::current_dir(dir).join("guest.wasm");
-            let header = {
-                use std::io::Read;
-                let mut file = std::fs::File::open(&wasm_path)
-                    .with_context(|| format!("read {}", wasm_path.display()))?;
-                let mut buf = [0u8; 8];
-                file.read_exact(&mut buf)
-                    .with_context(|| format!("read {}", wasm_path.display()))?;
-                buf
-            };
-            let code = if crate::component_guest::is_component(&header) {
+            let code = {
                 let bytes = std::fs::read(&wasm_path)
                     .with_context(|| format!("read {}", wasm_path.display()))?;
-                let cwasm = artifacts::current_dir(dir).join("guest.cwasm");
-                let component = match unsafe {
-                    wasmtime::component::Component::deserialize_file(&self.inner.engine, &cwasm)
-                } {
-                    Ok(component) => component,
-                    Err(e) => {
-                        tracing::info!("{}: recompiling guest component ({e:#})", dir.display());
-                        wasmtime::component::Component::from_binary(&self.inner.engine, &bytes)?
-                    }
+                let linker = if crate::guest::wasm_is_socket_guest(&bytes) {
+                    &self.inner.guest_linker
+                } else {
+                    &self.inner.linker
                 };
-                crate::guest::GuestCode::Command(component)
-            } else {
-                let module = artifacts::load_module(&self.inner.engine, dir)?;
-                let pre = self.inner.linker.instantiate_pre(&module)?;
-                crate::guest::GuestCode::Core(pre)
+                let engine = &self.inner.engine;
+                let module = artifacts::load_module(engine, dir)?;
+                if crate::guest::imports_shared_memory(&module) {
+                    crate::guest::GuestCode::Shared {
+                        module,
+                        linker: linker.clone(),
+                    }
+                } else {
+                    let pre = linker.instantiate_pre(&module)?;
+                    crate::guest::GuestCode::Core(pre)
+                }
             };
             let vfs = if manifest.vfs_chunks {
                 let chunks = artifacts::current_dir(dir).join("vfs-chunks");
@@ -398,7 +410,9 @@ impl Runtime {
     }
 
     /// Drop the warm slot without writing images. A guest image already on
-    /// disk is still restored on the next wake if it matches the deploy.
+    /// disk is still restored on the next wake if it matches the deploy,
+    /// unless the app's engines live in that image and it has woken from it
+    /// before: then the next wake boots from the engines' files.
     pub fn evict(&self, app_id: &str) {
         let gate = self.gate(app_id);
         let _gate = gate.lock().expect("gate poisoned");
@@ -459,6 +473,68 @@ impl Runtime {
         }
     }
 
+    /// After the deploy warmup request: write images and sleep when the
+    /// runtime can dump; otherwise keep the slot warm so the first user
+    /// request is not another `_start`.
+    pub(crate) fn persist_boot(&self, app_id: &str) -> bool {
+        let gate = self.gate(app_id);
+        let _gate = gate.lock().expect("gate poisoned");
+        let Some(slot) = self
+            .inner
+            .warm
+            .lock()
+            .expect("warm poisoned")
+            .get(app_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_millis(slot.limits.request_timeout_ms);
+        loop {
+            {
+                let mut w = slot.warm.lock().expect("warm slot poisoned");
+                if !w.is_quiet() && Instant::now() < deadline {
+                    drop(w);
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                if !w.is_quiet() {
+                    tracing::info!("{app_id}: deploy boot stayed warm; dump not quiet");
+                    return false;
+                }
+                match w.dump_images(&slot.deploy_id, snapshot::never_cancel()) {
+                    Ok(Some(files)) => {
+                        if let Err(e) = commit_images(app_id, files, snapshot::never_cancel()) {
+                            tracing::info!("{app_id}: deploy snapshot write: {e:#}");
+                            return false;
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::info!("{app_id}: deploy boot stayed warm (no guest dump)");
+                        return false;
+                    }
+                    Err(e) => {
+                        tracing::info!("{app_id}: deploy snapshot: {e:#}");
+                        return false;
+                    }
+                }
+                {
+                    let mut map = self.inner.warm.lock().expect("warm poisoned");
+                    if map
+                        .get(app_id)
+                        .is_some_and(|live| Arc::ptr_eq(&live.warm, &slot.warm))
+                    {
+                        map.remove(app_id);
+                    }
+                }
+                w.close(None);
+            }
+            self.drop_slot(slot);
+            self.inner.metrics.evictions.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+
     /// Write the slot's images, then drop it. The next request resumes from
     /// the saved state. Waits up to the request timeout for in-flight work;
     /// past that the slot is dropped without an image.
@@ -493,11 +569,11 @@ impl Runtime {
                     if quiet {
                         match w.dump_images(&slot.deploy_id, snapshot::never_cancel()) {
                             Ok(Some(files)) => {
-                                if let Err(e) = commit_images(files, snapshot::never_cancel()) {
+                                if let Err(e) = commit_images(app_id, files, snapshot::never_cancel()) {
                                     tracing::info!("{app_id}: sleep snapshot write: {e:#}");
                                 }
                             }
-                            Ok(None) => {}
+                            Ok(None) => tracing::info!("{app_id}: sleep without image; the app was not at rest"),
                             Err(e) => tracing::info!("{app_id}: sleep snapshot: {e:#}"),
                         }
                     } else {
@@ -610,7 +686,7 @@ impl Runtime {
         if busy() {
             return abort();
         }
-        match commit_images(files, &slot.snap_cancel) {
+        match commit_images(app_id, files, &slot.snap_cancel) {
             Ok(true) => {}
             Ok(false) => return abort(),
             Err(e) => {
@@ -773,7 +849,7 @@ impl Runtime {
             let mut w = slot.warm.lock().expect("warm slot poisoned");
             match w.dump_images(&slot.deploy_id, snapshot::never_cancel()) {
                 Ok(Some(files)) => {
-                    if let Err(e) = commit_images(files, snapshot::never_cancel()) {
+                    if let Err(e) = commit_images(&app_id, files, snapshot::never_cancel()) {
                         tracing::info!("{app_id}: shutdown snapshot: {e:#}");
                     }
                 }
@@ -844,11 +920,30 @@ impl Runtime {
     }
 }
 
-fn commit_images(files: Vec<(PathBuf, Vec<u8>)>, cancel: &AtomicBool) -> Result<bool> {
+fn commit_images(
+    app_id: &str,
+    files: Vec<(PathBuf, Vec<u8>)>,
+    cancel: &AtomicBool,
+) -> Result<bool> {
+    let mut dirs = std::collections::BTreeSet::new();
     for (path, bytes) in files {
         if !snapshot::write_image(&path, &bytes, cancel)? {
             return Ok(false);
         }
+        let kind = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image");
+        if kind == "guest" {
+            tracing::info!("{app_id}: saved guest memory");
+        } else {
+            tracing::info!("{app_id}: saved addon memory kind={kind}");
+        }
+        dirs.insert(path.parent().map(|d| d.to_path_buf()).unwrap_or_default());
+    }
+    // The whole set is written: it is the app's state again.
+    for dir in dirs {
+        snapshot::mark_fresh(&dir)?;
     }
     Ok(true)
 }

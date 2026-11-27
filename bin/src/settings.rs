@@ -79,6 +79,9 @@ struct File {
     tls: TlsFile,
     #[serde(default)]
     github_app: GithubAppConfig,
+    /// Outgoing mail for sign-in links.
+    #[serde(default)]
+    mail: Option<lacho_core::mail::MailConfig>,
     cdn: Option<lacho_core::cdn::CdnConfig>,
     #[serde(default)]
     backup: Option<BackupFile>,
@@ -417,6 +420,7 @@ impl Settings {
             platform_key: file.platform_key.trim().to_string(),
             org_creation: org_creation(&file.org_creation)?,
             github_app: file.github_app,
+            mail: file.mail.as_ref().map(lacho_core::mail::Mailer::new).transpose().context("[mail]")?,
             cdn: file.cdn,
             backup: file.backup.map(|b| backup_store(b, &at)).transpose()?,
             system_apps,
@@ -436,7 +440,7 @@ impl Settings {
         static_hosts.push(core.public_base.clone());
         let runtime = RuntimeConfig {
             data_root: data_dir.join("apps"),
-            max_instances: file.runtime.max_instances.unwrap_or(10_000),
+            max_instances: file.runtime.max_instances.unwrap_or(lacho_runtime::DEFAULT_MAX_INSTANCES),
             warm_max: file.runtime.warm_max.unwrap_or(2_000),
             host_memory_bytes: file
                 .runtime

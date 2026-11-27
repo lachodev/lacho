@@ -53,12 +53,11 @@ func sqliteCall(sql string, params []byte) ([]byte, error) {
 		if rc == 3 {
 			id := n
 			for {
-				ch := net.RegisterIo(id)
 				rc = lachoIOPoll(id, &out[0], int32(len(out)), &n)
 				if rc != 3 {
 					break
 				}
-				<-ch
+				<-net.RegisterIo(id)
 			}
 		}
 		if rc == 2 {

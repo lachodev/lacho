@@ -143,6 +143,8 @@ pub struct WasiP1Ctx {
     wasi: WasiCtx,
     adapter: WasiP1Adapter,
     hostcall_fuel: usize,
+    /// lacho: files of this guest that live in memory.
+    mem_files: Option<crate::mem_files::MemFiles>,
 }
 
 impl WasiP1Ctx {
@@ -152,7 +154,36 @@ impl WasiP1Ctx {
             wasi,
             adapter: WasiP1Adapter::new(),
             hostcall_fuel: 0,
+            mem_files: None,
         }
+    }
+
+    /// lacho: the files of `files` live in memory from here on: a call that
+    /// names one of them, or holds its descriptor, works on those bytes.
+    pub fn set_memory_files(&mut self, files: crate::mem_files::MemFiles) {
+        self.mem_files = Some(files);
+    }
+
+    /// lacho: the files of this guest that live in memory.
+    pub fn memory_files(&self) -> Option<crate::mem_files::MemFiles> {
+        self.mem_files.clone()
+    }
+
+    /// lacho: the memory file `fd` stands for.
+    fn mem_fd(&self, fd: types::Fd) -> Option<(&crate::mem_files::MemFiles, usize)> {
+        let files = self.mem_files.as_ref()?;
+        Some((files, files.by_fd(fd.into())?))
+    }
+
+    /// lacho: the memory file `path` names.
+    fn mem_path(&self, path: &str) -> Option<(&crate::mem_files::MemFiles, usize)> {
+        let files = self.mem_files.as_ref()?;
+        Some((files, files.by_path(path)?))
+    }
+
+    /// lacho: what `fstat` says of a memory file of `size` bytes.
+    fn mem_filestat(size: u64) -> types::Filestat {
+        types::Filestat { dev: 0, ino: 0, filetype: types::Filetype::RegularFile, nlink: 1, size, atim: 0, mtim: 0, ctim: 0 }
     }
 
     fn consume_fuel(&mut self, fuel: usize) -> Result<()> {
@@ -463,6 +494,11 @@ impl Descriptors {
         assert!(self.used.insert(fd, desc).is_none());
         Ok(fd)
     }
+
+    fn insert_at(&mut self, fd: u32, desc: Descriptor) {
+        self.free.remove(&fd);
+        self.used.insert(fd, desc);
+    }
 }
 
 impl WasiP1Adapter {
@@ -573,7 +609,86 @@ impl Transaction<'_> {
     }
 }
 
+/// lacho: a file call that can take long and touches no guest memory while it
+/// runs (a sync to disk, deleting a file). It is resolved against the context
+/// first and run without it, so an embedder that shares one context between
+/// threads, or lets one thread run at a time, holds neither meanwhile.
+pub struct SlowFileCall(SlowFile);
+
+enum SlowFile {
+    Sync(crate::filesystem::Descriptor),
+    SyncData(crate::filesystem::Descriptor),
+    Unlink(crate::filesystem::Dir, String),
+    /// A call on a file in memory: it is done already, with this errno.
+    Done(i32),
+}
+
+/// lacho: `EFAULT`, for an embedder that reads a call's path itself.
+pub const ERRNO_FAULT: i32 = types::Errno::Fault as i32;
+
+fn slow_errno(err: types::Error) -> i32 {
+    err.downcast().unwrap_or(types::Errno::Io) as i32
+}
+
+impl SlowFileCall {
+    /// The call was on a file in memory and is done: its errno. Nothing is
+    /// left that could take long.
+    pub fn done(&self) -> Option<i32> {
+        match self.0 {
+            SlowFile::Done(errno) => Some(errno),
+            _ => None,
+        }
+    }
+
+    /// Make the call on this thread. Returns the WASI errno (0: done).
+    pub fn run(self) -> i32 {
+        let done = crate::runtime::in_tokio(async move {
+            match self.0 {
+                SlowFile::Sync(d) => d.sync().await,
+                SlowFile::SyncData(d) => d.sync_data().await,
+                SlowFile::Unlink(dir, path) => dir.unlink_file_at(path).await,
+                SlowFile::Done(errno) => return Err(errno),
+            }
+            .map_err(|code| types::Errno::from(code) as i32)
+        });
+        match done {
+            Ok(()) => types::Errno::Success as i32,
+            Err(errno) => errno,
+        }
+    }
+}
+
 impl WasiP1Ctx {
+    /// lacho: `fd_sync` (`data_only`: `fd_datasync`) of `fd`, ready to run.
+    /// `Err` is the errno when `fd` cannot be synced.
+    pub fn slow_sync(&mut self, fd: u32, data_only: bool) -> Result<SlowFileCall, i32> {
+        if self.mem_fd(types::Fd::from(fd)).is_some() {
+            return Ok(SlowFileCall(SlowFile::Done(types::Errno::Success as i32)));
+        }
+        let fd = self.get_file_fd(types::Fd::from(fd)).map_err(slow_errno)?;
+        let descriptor = match self.filesystem().table.get(&fd) {
+            Ok(d) => d.clone(),
+            Err(_) => return Err(types::Errno::Badf as i32),
+        };
+        Ok(SlowFileCall(if data_only { SlowFile::SyncData(descriptor) } else { SlowFile::Sync(descriptor) }))
+    }
+
+    /// lacho: `path_unlink_file` of `path` under `dirfd`, ready to run.
+    pub fn slow_unlink(&mut self, dirfd: u32, path: Vec<u8>) -> Result<SlowFileCall, i32> {
+        let path = String::from_utf8(path).map_err(|_| types::Errno::Ilseq as i32)?;
+        if let Some((files, i)) = self.mem_path(&path) {
+            let errno = if files.remove(i) { types::Errno::Success } else { types::Errno::Noent };
+            return Ok(SlowFileCall(SlowFile::Done(errno as i32)));
+        }
+        let fd = self.get_dir_fd(types::Fd::from(dirfd)).map_err(slow_errno)?;
+        let dir = match self.filesystem().table.get(&fd) {
+            Ok(crate::filesystem::Descriptor::Dir(dir)) => dir.clone(),
+            Ok(_) => return Err(types::Errno::Notdir as i32),
+            Err(_) => return Err(types::Errno::Badf as i32),
+        };
+        Ok(SlowFileCall(SlowFile::Unlink(dir, path)))
+    }
+
     /// Lazily initializes [`WasiP1Adapter`] returned by [`WasiPreview1View::adapter_mut`]
     /// and returns [`Transaction`] on success
     fn transact(&mut self) -> Result<Transaction<'_>, types::Error> {
@@ -630,6 +745,14 @@ impl WasiP1Ctx {
         write: FdWrite,
     ) -> Result<types::Size, types::Error> {
         let buf = self.first_non_empty_ciovec(memory, ciovs)?;
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let bytes = memory.as_cow(buf)?;
+            match write {
+                FdWrite::At(offset) => files.write_at(i, offset, &bytes),
+                FdWrite::AtCur => files.write(i, &bytes),
+            }
+            return Ok(bytes.len().try_into()?);
+        }
         let t = self.transact()?;
         let desc = t.get_descriptor(fd)?;
         match desc {
@@ -781,7 +904,61 @@ pub fn add_to_linker_async<T: Send + 'static>(
     linker: &mut wasmtime::Linker<T>,
     f: impl Fn(&mut T) -> &mut WasiP1Ctx + Copy + Send + Sync + 'static,
 ) -> wasmtime::Result<()> {
-    crate::p1::wasi_snapshot_preview1::add_to_linker(linker, f)
+    crate::p1::wasi_snapshot_preview1::add_to_linker(linker, f)?;
+    // lacho: a clock sleep never asks `f` for the context. An embedder that
+    // shares one context between threads behind a lock taken in `f` then
+    // doesn't hold that lock while a thread sleeps.
+    linker.allow_shadowing(true);
+    let shadowed = linker.func_wrap_async(
+        "wasi_snapshot_preview1",
+        "poll_oneoff",
+        move |mut caller: wasmtime::Caller<'_, T>, (subs, events, nsubs, out): (i32, i32, i32, i32)| {
+            Box::new(async move {
+                let export = caller.get_export("memory");
+                {
+                    let mut mem = match &export {
+                        Some(wasmtime::Extern::Memory(m)) => GuestMemory::Unshared(m.data_mut(&mut caller)),
+                        Some(wasmtime::Extern::SharedMemory(m)) => GuestMemory::Shared(m.data()),
+                        _ => bail!("missing required memory export"),
+                    };
+                    let fast = poll_clock_fast(
+                        &mut mem,
+                        GuestPtr::new(subs as u32),
+                        GuestPtr::new(events as u32),
+                        nsubs as u32,
+                    )
+                    .await;
+                    match fast {
+                        None => {}
+                        Some(Ok(n)) => {
+                            mem.write(GuestPtr::<u32>::new(out as u32), n)?;
+                            return Ok(types::Errno::Success as i32);
+                        }
+                        Some(Err(e)) => return Ok(e.downcast()? as i32),
+                    }
+                }
+                let fuel = wasmtime::AsContextMut::as_context_mut(&mut caller).hostcall_fuel();
+                let (mut mem, ctx) = match &export {
+                    Some(wasmtime::Extern::Memory(m)) => {
+                        let (mem, ctx) = m.data_and_store_mut(&mut caller);
+                        let ctx = f(ctx);
+                        wasi_snapshot_preview1::WasiSnapshotPreview1::set_hostcall_fuel(&mut *ctx, fuel);
+                        (GuestMemory::Unshared(mem), ctx)
+                    }
+                    Some(wasmtime::Extern::SharedMemory(m)) => {
+                        let ctx = f(caller.data_mut());
+                        wasi_snapshot_preview1::WasiSnapshotPreview1::set_hostcall_fuel(&mut *ctx, fuel);
+                        (GuestMemory::Shared(m.data()), ctx)
+                    }
+                    _ => bail!("missing required memory export"),
+                };
+                wasi_snapshot_preview1::poll_oneoff(ctx, &mut mem, subs, events, nsubs, out).await
+            })
+        },
+    )
+    .map(|_| ());
+    linker.allow_shadowing(false);
+    shadowed
 }
 
 /// Adds synchronous versions of all WASIp1 functions to the
@@ -1330,6 +1507,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         len: types::Filesize,
         advice: types::Advice,
     ) -> Result<(), types::Error> {
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let fd = self.get_file_fd(fd)?;
         self.filesystem()
             .advise(fd, offset, len, advice.into())
@@ -1359,6 +1539,10 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<(), types::Error> {
+        // lacho: a memory file stays as it is; its name keeps it.
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let desc = {
             let fd = fd.into();
             let mut st = self.transact()?;
@@ -1393,6 +1577,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<(), types::Error> {
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let fd = self.get_file_fd(fd)?;
         self.filesystem().sync_data(fd).await?;
         Ok(())
@@ -1406,6 +1593,15 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<types::Fdstat, types::Error> {
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let fs_rights_base = types::Rights::all();
+            return Ok(types::Fdstat {
+                fs_filetype: types::Filetype::RegularFile,
+                fs_flags: if files.appends(i) { types::Fdflags::APPEND } else { types::Fdflags::empty() },
+                fs_rights_base,
+                fs_rights_inheriting: fs_rights_base,
+            });
+        }
         let (fd, blocking, append) = match self.transact()?.get_descriptor(fd)? {
             Descriptor::Stdin { isatty, .. } => {
                 let fs_rights_base = types::Rights::FD_READ;
@@ -1530,6 +1726,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         fd: types::Fd,
         flags: types::Fdflags,
     ) -> Result<(), types::Error> {
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let mut st = self.transact()?;
         let File {
             append,
@@ -1569,6 +1768,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<types::Filestat, types::Error> {
+        if let Some((files, i)) = self.mem_fd(fd) {
+            return Ok(Self::mem_filestat(files.size(i).unwrap_or(0)));
+        }
         let t = self.transact()?;
         let desc = t.get_descriptor(fd)?;
         match desc {
@@ -1669,6 +1871,12 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         iovs: types::IovecArray,
     ) -> Result<types::Size, types::Error> {
         let iov = self.first_non_empty_iovec(memory, iovs)?;
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let bytes = files.read(i, iov.len() as usize);
+            let iov = iov.get_range(0..u32::try_from(bytes.len())?).unwrap();
+            memory.copy_from_slice(&bytes, iov)?;
+            return Ok(bytes.len().try_into()?);
+        }
         let t = self.transact()?;
         let desc = t.get_descriptor(fd)?;
         match desc {
@@ -1750,6 +1958,12 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         offset: types::Filesize,
     ) -> Result<types::Size, types::Error> {
         let buf = self.first_non_empty_iovec(memory, iovs)?;
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let bytes = files.read_at(i, offset, buf.len() as usize);
+            let buf = buf.get_range(0..u32::try_from(bytes.len())?).unwrap();
+            memory.copy_from_slice(&bytes, buf)?;
+            return Ok(bytes.len().try_into()?);
+        }
         let t = self.transact()?;
         let desc = t.get_descriptor(fd)?;
         let (buf, read) = match desc {
@@ -1893,6 +2107,14 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         offset: types::Filedelta,
         whence: types::Whence,
     ) -> Result<types::Filesize, types::Error> {
+        if let Some((files, i)) = self.mem_fd(fd) {
+            let whence = match whence {
+                types::Whence::Set => 0,
+                types::Whence::Cur => 1,
+                types::Whence::End => 2,
+            };
+            return Ok(files.seek(i, whence, offset).ok_or(types::Errno::Inval)?);
+        }
         let t = self.transact()?;
         let File { fd, position, .. } = t.get_seekable(fd)?;
         let fd = fd.borrowed();
@@ -1924,6 +2146,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<(), types::Error> {
+        if self.mem_fd(fd).is_some() {
+            return Ok(());
+        }
         let fd = self.get_file_fd(fd)?;
         self.filesystem().sync(fd).await?;
         Ok(())
@@ -1937,6 +2162,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         _memory: &mut GuestMemory<'_>,
         fd: types::Fd,
     ) -> Result<types::Filesize, types::Error> {
+        if let Some((files, i)) = self.mem_fd(fd) {
+            return Ok(files.tell(i));
+        }
         let pos = self
             .transact()?
             .get_seekable(fd)
@@ -2061,6 +2289,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
     ) -> Result<types::Filestat, types::Error> {
         let dirfd = self.get_dir_fd(dirfd)?;
         let path = self.read_string(memory, path)?;
+        if let Some((files, i)) = self.mem_path(&path) {
+            return Ok(Self::mem_filestat(files.size(i).ok_or(types::Errno::Noent)?));
+        }
         let filesystem::DescriptorStat {
             type_,
             link_count: nlink,
@@ -2165,6 +2396,20 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         fdflags: types::Fdflags,
     ) -> Result<types::Fd, types::Error> {
         let path = self.read_string(memory, path)?;
+        if let Some((files, i)) = self.mem_path(&path) {
+            let opened = files.open(
+                i,
+                oflags.contains(types::Oflags::CREAT),
+                oflags.contains(types::Oflags::EXCL),
+                oflags.contains(types::Oflags::TRUNC),
+                fdflags.contains(types::Fdflags::APPEND),
+            );
+            return match opened {
+                Ok(fd) => Ok(fd.into()),
+                Err(crate::mem_files::OpenError::NotFound) => Err(types::Errno::Noent.into()),
+                Err(crate::mem_files::OpenError::Exists) => Err(types::Errno::Exist.into()),
+            };
+        }
 
         let mut flags = filesystem::DescriptorFlags::empty();
         if fs_rights_base.contains(types::Rights::FD_READ) {
@@ -2266,6 +2511,14 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         let dest_fd = self.get_dir_fd(dest_fd)?;
         let src_path = self.read_string(memory, src_path)?;
         let dest_path = self.read_string(memory, dest_path)?;
+        // lacho: between two memory files. When the first is not in memory
+        // (a guest woken with a descriptor from before these files were),
+        // the files on disk are renamed, as they were then.
+        if let (Some((files, from)), Some((_, to))) = (self.mem_path(&src_path), self.mem_path(&dest_path)) {
+            if files.rename(from, to) {
+                return Ok(());
+            }
+        }
         self.filesystem()
             .rename_at(src_fd, src_path, dest_fd, dest_path)
             .await?;
@@ -2298,6 +2551,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
     ) -> Result<(), types::Error> {
         let dirfd = self.get_dir_fd(dirfd)?;
         let path = memory.as_cow_str(path)?.into_owned();
+        if let Some((files, i)) = self.mem_path(&path) {
+            return if files.remove(i) { Ok(()) } else { Err(types::Errno::Noent.into()) };
+        }
         self.filesystem()
             .unlink_file_at(dirfd.borrowed(), path)
             .await?;
@@ -2312,40 +2568,8 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for WasiP1Ctx {
         events: GuestPtr<types::Event>,
         nsubscriptions: types::Size,
     ) -> Result<types::Size, types::Error> {
-        if nsubscriptions == 0 {
-            // Indefinite sleeping is not supported in p1.
-            return Err(types::Errno::Inval.into());
-        }
-
-        // This is a special case where `poll_oneoff` is just sleeping
-        // on a single relative timer event. This special case was added
-        // after experimental observations showed that std::thread::sleep
-        // results in more consistent sleep times. This design ensures that
-        // wasmtime can handle real-time requirements more accurately.
-        if nsubscriptions == 1 {
-            let sub = memory.read(subs)?;
-            if let types::SubscriptionU::Clock(clocksub) = sub.u {
-                if !clocksub
-                    .flags
-                    .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
-                    && self.wasi.filesystem.allow_blocking_current_thread
-                {
-                    std::thread::sleep(std::time::Duration::from_nanos(clocksub.timeout));
-                    memory.write(
-                        events,
-                        types::Event {
-                            userdata: sub.userdata,
-                            error: types::Errno::Success,
-                            type_: types::Eventtype::Clock,
-                            fd_readwrite: types::EventFdReadwrite {
-                                flags: types::Eventrwflags::empty(),
-                                nbytes: 1,
-                            },
-                        },
-                    )?;
-                    return Ok(1);
-                }
-            }
+        if let Some(r) = poll_clock_fast(memory, subs, events, nsubscriptions).await {
+            return r;
         }
 
         let subs = subs.as_array(nsubscriptions);
@@ -2696,5 +2920,377 @@ trait ResourceExt<T> {
 impl<T: 'static> ResourceExt<T> for Resource<T> {
     fn borrowed(&self) -> Resource<T> {
         Resource::new_borrow(self.rep())
+    }
+}
+
+static REQUEST_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A request is sitting in the guest accept queue. Clock sleeps return
+/// immediately until the guest takes it.
+pub fn set_request_queued(queued: bool) {
+    REQUEST_QUEUED.store(queued, std::sync::atomic::Ordering::Release);
+    if queued {
+        clock_wake().notify_waiters();
+    }
+}
+
+fn request_queued() -> bool {
+    REQUEST_QUEUED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn clock_wake() -> &'static tokio::sync::Notify {
+    static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    &WAKE
+}
+
+static CLOCK_INTERRUPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Wake a guest awaiting a WASI clock poll.
+pub fn interrupt_clock_sleep() {
+    CLOCK_INTERRUPT.store(true, std::sync::atomic::Ordering::Release);
+    clock_wake().notify_waiters();
+}
+
+/// `true` when a host interrupt cut the sleep short. Yields until then.
+async fn guest_clock_sleep(timeout: std::time::Duration, _nsub: types::Size) -> bool {
+    let sleep = tokio::time::sleep(timeout);
+    tokio::pin!(sleep);
+    loop {
+        let notified = clock_wake().notified();
+        tokio::pin!(notified);
+        if request_queued() {
+            return true;
+        }
+        if CLOCK_INTERRUPT.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return true;
+        }
+        tokio::select! {
+            _ = &mut sleep => return false,
+            _ = &mut notified => {}
+        }
+    }
+}
+
+/// The `poll_oneoff` cases that only wait on a relative clock. They read and
+/// write guest memory but never the WASI context, so the linker runs them
+/// without asking the embedder for it (see [`add_to_linker_async`]). `None`
+/// for every other poll.
+async fn poll_clock_fast(
+    memory: &mut GuestMemory<'_>,
+    subs: GuestPtr<types::Subscription>,
+    events: GuestPtr<types::Event>,
+    nsubscriptions: types::Size,
+) -> Option<Result<types::Size, types::Error>> {
+    let r: Result<Option<types::Size>, types::Error> = async {
+        if nsubscriptions == 0 {
+            // Indefinite sleeping is not supported in p1.
+            return Err(types::Errno::Inval.into());
+        }
+
+        // This is a special case where `poll_oneoff` is just sleeping
+        // on a single relative timer event. This special case was added
+        // after experimental observations showed that std::thread::sleep
+        // results in more consistent sleep times. This design ensures that
+        // wasmtime can handle real-time requirements more accurately.
+        if nsubscriptions == 1 {
+            let sub = memory.read(subs)?;
+            if let types::SubscriptionU::Clock(clocksub) = sub.u {
+                if !clocksub
+                    .flags
+                    .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
+                {
+                    // A plain sleep runs out the whole timeout. Go parks on
+                    // this clock when every goroutine is waiting, so a queued
+                    // request has to cut it short. EINTR makes the scheduler
+                    // look for that request instead of treating the timer as
+                    // fired.
+                    if guest_clock_sleep(std::time::Duration::from_nanos(clocksub.timeout), 1)
+                        .await
+                    {
+                        // Zero events, not EINTR. Go retries EINTR forever
+                        // when the poll had no deadline.
+                        return Ok(Some(0));
+                    }
+                    memory.write(
+                        events,
+                        types::Event {
+                            userdata: sub.userdata,
+                            error: types::Errno::Success,
+                            type_: types::Eventtype::Clock,
+                            fd_readwrite: types::EventFdReadwrite {
+                                flags: types::Eventrwflags::empty(),
+                                nbytes: 1,
+                            },
+                        },
+                    )?;
+                    return Ok(Some(1));
+                }
+            }
+        }
+
+        // Go's accept poll is a clock plus the listener fd, so it misses the
+        // single-clock path above. A queued request has to cut that wait.
+        if nsubscriptions > 1 {
+            let arr = subs.as_array(nsubscriptions);
+            let mut soonest: Option<(std::time::Duration, types::Userdata)> = None;
+            for sub in arr.iter() {
+                let sub = memory.read(sub?)?;
+                if let types::SubscriptionU::Clock(clocksub) = sub.u {
+                    if !clocksub
+                        .flags
+                        .contains(types::Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
+                    {
+                        let timeout = std::time::Duration::from_nanos(clocksub.timeout);
+                        let replace = soonest
+                            .as_ref()
+                            .map(|(d, _)| timeout < *d)
+                            .unwrap_or(true);
+                        if replace {
+                            soonest = Some((timeout, sub.userdata));
+                        }
+                    }
+                }
+            }
+            if let Some((timeout, userdata)) = soonest {
+                if guest_clock_sleep(timeout, nsubscriptions).await {
+                    // Zero events, not EINTR. Go retries EINTR forever
+                    // when the poll had no deadline.
+                    return Ok(Some(0));
+                }
+                memory.write(
+                    events,
+                    types::Event {
+                        userdata,
+                        error: types::Errno::Success,
+                        type_: types::Eventtype::Clock,
+                        fd_readwrite: types::EventFdReadwrite {
+                            flags: types::Eventrwflags::empty(),
+                            nbytes: 1,
+                        },
+                    },
+                )?;
+                return Ok(Some(1));
+            }
+        }
+        Ok(None)
+    }
+    .await;
+    r.transpose()
+}
+
+/// One open WASI descriptor, so a restored heap can seek the same fd numbers.
+#[derive(Clone, Debug)]
+pub struct SavedFd {
+    pub number: u32,
+    pub kind: SavedFdKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum SavedFdKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    Directory {
+        host_path: std::path::PathBuf,
+        guest_path: Option<String>,
+        read: bool,
+        write: bool,
+    },
+    File {
+        host_path: std::path::PathBuf,
+        offset: u64,
+        read: bool,
+        write: bool,
+        append: bool,
+    },
+}
+
+impl WasiP1Ctx {
+    /// Copy the live file table. Descriptors whose path cannot be recovered
+    /// (anonymous shared memory) are omitted.
+    pub fn save_file_table(&mut self) -> std::io::Result<Vec<SavedFd>> {
+        let descriptors = if let Some(descriptors) = self.adapter.descriptors.take() {
+            descriptors
+        } else {
+            Descriptors::new(self).map_err(|e| std::io::Error::other(e.to_string()))?
+        };
+        let mut saved = Vec::with_capacity(descriptors.used.len());
+        for (number, desc) in &descriptors.used {
+            let kind = match desc {
+                Descriptor::Stdin { .. } => Some(SavedFdKind::Stdin),
+                Descriptor::Stdout { .. } => Some(SavedFdKind::Stdout),
+                Descriptor::Stderr { .. } => Some(SavedFdKind::Stderr),
+                Descriptor::Directory { fd, preopen_path } => {
+                    let host_path = match self.table.get(fd) {
+                        Ok(crate::filesystem::Descriptor::Dir(dir)) => host_path(dir.dir.as_ref()),
+                        _ => None,
+                    };
+                    host_path.map(|host_path| SavedFdKind::Directory {
+                        host_path,
+                        guest_path: preopen_path.clone(),
+                        read: true,
+                        write: true,
+                    })
+                }
+                Descriptor::File(file) => {
+                    let (host_path, read, write) = match self.table.get(&file.fd) {
+                        Ok(crate::filesystem::Descriptor::File(fs_file)) => (
+                            host_path(fs_file.file.as_ref()),
+                            fs_file
+                                .open_mode
+                                .contains(crate::filesystem::OpenMode::READ),
+                            fs_file
+                                .open_mode
+                                .contains(crate::filesystem::OpenMode::WRITE),
+                        ),
+                        _ => (None, false, false),
+                    };
+                    host_path.map(|host_path| SavedFdKind::File {
+                        host_path,
+                        offset: file.position.load(Ordering::Relaxed),
+                        read,
+                        write,
+                        append: file.append,
+                    })
+                }
+            };
+            if let Some(kind) = kind {
+                saved.push(SavedFd {
+                    number: *number,
+                    kind,
+                });
+            }
+        }
+        self.adapter.descriptors = Some(descriptors);
+        Ok(saved)
+    }
+
+    /// Reopen saved files at the same descriptor numbers. Stdio and preopens
+    /// already created for this store are left in place.
+    pub fn restore_file_table(&mut self, saved: &[SavedFd]) -> std::io::Result<()> {
+        let mut descriptors = if let Some(descriptors) = self.adapter.descriptors.take() {
+            descriptors
+        } else {
+            Descriptors::new(self).map_err(|e| std::io::Error::other(e.to_string()))?
+        };
+        for fd in saved {
+            if descriptors.used.contains_key(&fd.number) {
+                continue;
+            }
+            let desc = match &fd.kind {
+                SavedFdKind::Stdin | SavedFdKind::Stdout | SavedFdKind::Stderr => continue,
+                SavedFdKind::Directory {
+                    host_path,
+                    guest_path,
+                    read,
+                    write,
+                } => {
+                    let std_file = std::fs::File::open(host_path)
+                        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", host_path.display())))?;
+                    let dir = crate::filesystem::Dir::new(
+                        std_file,
+                        crate::filesystem::FsPerms::ReadWrite,
+                        open_bits(*read, *write),
+                        true,
+                    );
+                    let resource = self
+                        .table
+                        .push(crate::filesystem::Descriptor::Dir(dir))
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    Descriptor::Directory {
+                        fd: resource,
+                        preopen_path: guest_path.clone(),
+                    }
+                }
+                SavedFdKind::File {
+                    host_path,
+                    offset,
+                    read,
+                    write,
+                    append,
+                } => {
+                    let mut opts = std::fs::OpenOptions::new();
+                    if *read {
+                        opts.read(true);
+                    }
+                    if *write {
+                        opts.write(true);
+                    }
+                    if *append {
+                        opts.append(true);
+                    }
+                    if !*read && !*write {
+                        opts.read(true);
+                    }
+                    let std_file = opts
+                        .open(host_path)
+                        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", host_path.display())))?;
+                    let fs_file = crate::filesystem::File::new(
+                        std_file,
+                        crate::filesystem::FsPerms::ReadWrite,
+                        open_bits(*read, *write),
+                        true,
+                    );
+                    let resource = self
+                        .table
+                        .push(crate::filesystem::Descriptor::File(fs_file))
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    Descriptor::File(File {
+                        fd: resource,
+                        position: Arc::new(AtomicU64::new(*offset)),
+                        append: *append,
+                        blocking_mode: BlockingMode::Blocking,
+                    })
+                }
+            };
+            descriptors.insert_at(fd.number, desc);
+        }
+        self.adapter.descriptors = Some(descriptors);
+        Ok(())
+    }
+}
+
+fn open_bits(read: bool, write: bool) -> crate::filesystem::OpenMode {
+    let mut mode = crate::filesystem::OpenMode::empty();
+    if read {
+        mode |= crate::filesystem::OpenMode::READ;
+    }
+    if write {
+        mode |= crate::filesystem::OpenMode::WRITE;
+    }
+    if mode.is_empty() {
+        mode |= crate::filesystem::OpenMode::READ;
+    }
+    mode
+}
+
+fn host_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_GETPATH: i32 = 50;
+        let mut buf = vec![0u8; 4096];
+        let rc = unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return None;
+        }
+        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        return Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+            &buf[..end],
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        return std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = file;
+        None
     }
 }

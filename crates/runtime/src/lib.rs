@@ -1,27 +1,31 @@
 //! Lacho's execution layer: warm Wasmtime guests with addons, idle snapshots,
 //! and usage metering.
 //!
-//! Every method on [`Runtime`] blocks until its own result is ready; other
-//! requests to the same app run meanwhile. Async callers run them on
-//! `spawn_blocking`; dropping a guest store on a Tokio worker panics.
+//! A socket guest is a future on the wasm executor. Waiting costs the
+//! instance's memory. [`Runtime::serve`] still blocks for callers that are
+//! not async; the edge uses [`Runtime::serve_async`].
 
 mod addons;
 mod app_id;
 mod app_logs;
 mod artifacts;
 mod cabi_xfer;
-mod component_guest;
+mod clock;
 mod egress;
 mod env_crypto;
 mod guest;
+mod guest_exec;
+mod merge;
 pub mod limits;
 mod memory_budget;
+mod native_stack;
 mod ops;
 pub mod orgs;
 mod policy;
 mod pool;
 mod secrets;
 mod serve;
+mod shared_wasi;
 mod snapshot;
 mod sock;
 mod sqlite_door;
@@ -59,6 +63,9 @@ pub(crate) const ADDON_EPOCH_DEADLINE: u64 = 1 << 40;
 
 /// wasm32 maximum for one linear memory. Pooling needs a number; usage limits are the quota.
 const WASM32_MAX_LINEAR_MEMORY: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Native stack a wasm call may use before Wasmtime stops it.
+pub(crate) const WASM_STACK_MAX: usize = 8 * 1024 * 1024;
 
 pub(crate) trait WasmtimeResult<T> {
     fn wt(self) -> anyhow::Result<T>;
@@ -104,7 +111,10 @@ pub struct Runtime {
 pub(crate) struct Inner {
     pub cfg: RuntimeConfig,
     pub engine: Engine,
+    /// Turn-style SDK guests. Host imports return before the call unwinds.
     pub linker: Linker<HostState>,
+    /// Socket guests. `wait` and WASI polls are futures on this linker.
+    pub guest_linker: Linker<HostState>,
     pub addon_modules: addons::AddonModules,
     pub egress: Arc<egress::EgressGate>,
     pub orgs: Arc<orgs::OrgTable>,
@@ -117,7 +127,45 @@ pub(crate) struct Inner {
     pub workers: workers::Workers,
 }
 
+/// Tables in a guest with every engine linked in (guest, SQLite, Valkey, Postgres).
+const ONE_WASM_TABLES: u32 = 4;
+/// Threads one app's module may run on at once (guest + engines, with room
+/// for more Postgres backends).
+const THREADS_PER_APP: u32 = 8;
+
+/// How many apps the pool is sized for when the configuration does not say:
+/// what fits the address space with every app on `THREADS_PER_APP` threads.
+pub const DEFAULT_MAX_INSTANCES: u32 = 2_000;
+
+/// Guard region after each linear memory.
+const MEMORY_GUARD: u64 = 64 * 1024;
+/// Address space the pool's memory slots may reserve. A slot reserves 4 GiB
+/// (a guest's memory may grow to that), and the GC heap of every thread of
+/// an app takes a slot of the same size. A 47-bit address space (x86_64
+/// Linux, macOS on Apple silicon) is 128 TiB; the other half is left to the
+/// apps' shared memories, stacks and the rest of the process.
+const MEMORY_POOL_ADDRESS_SPACE: u64 = 64 << 40;
+
+/// Memory slots of the pool for `max_instances` apps: one per thread of each,
+/// and no more than fit the address space. Asking for more does not start
+/// (10,000 apps of 8 threads would reserve 320 TiB).
+fn memory_slots(max_instances: u32) -> u32 {
+    let fit = (MEMORY_POOL_ADDRESS_SPACE / (WASM32_MAX_LINEAR_MEMORY + MEMORY_GUARD)) as u32;
+    let wanted = max_instances.saturating_mul(THREADS_PER_APP);
+    if wanted > fit {
+        tracing::warn!(
+            "max_instances = {max_instances} needs {wanted} memory slots of 4 GiB of address space each; {fit} fit, about {} apps running at once",
+            fit / THREADS_PER_APP
+        );
+    }
+    wanted.min(fit)
+}
+
 pub fn build_engine(max_instances: u32) -> Result<Engine> {
+    // A guest opening a file, or asking an open file its type, is answered on
+    // its executor thread: microseconds, where the blocking pool costs more
+    // than the call. Reads, writes and syncs keep going to the pool.
+    wasmtime_wasi::filesystem::set_inline_metadata(true);
     let mut config = Config::new();
     config.wasm_component_model(true);
     config.wasm_component_model_async(true);
@@ -125,21 +173,35 @@ pub fn build_engine(max_instances: u32) -> Result<Engine> {
     config.wasm_component_model_threading(true);
     config.wasm_component_model_map(true);
     config.wasm_component_model_implements(true);
-    config.consume_fuel(true);
+    // Epoch ticks bound a request. Per-instruction fuel made a warm page
+    // hundreds of milliseconds; CPU is metered from wall time instead.
+    config.consume_fuel(false);
     config.epoch_interruption(true);
     config.memory_init_cow(true);
-    config.max_wasm_stack(8 * 1024 * 1024);
+    // One shared linear memory per app: the guest and its engines (each on
+    // its own thread) import it, so a database call never blocks the guest.
+    config.wasm_threads(true);
+    config.shared_memory(true);
+    config.max_wasm_stack(WASM_STACK_MAX);
     config.async_stack_size(16 * 1024 * 1024);
     config.memory_reservation(WASM32_MAX_LINEAR_MEMORY);
-    config.memory_guard_size(64 * 1024);
+    config.memory_guard_size(MEMORY_GUARD);
 
     let mut pool = PoolingAllocationConfig::default();
     // A guest component is several core modules. `max_instances` is how many
     // guests run at once. Memory slots stay at that count: each one reserves 4GiB.
-    let modules = max_instances.saturating_mul(4);
+    let modules = max_instances.saturating_mul(4).max(max_instances.saturating_mul(THREADS_PER_APP));
     pool.total_core_instances(modules);
-    pool.total_memories(max_instances);
-    pool.total_tables(modules);
+    // Every thread of an app's module (guest + one per engine) is an instance;
+    // each holds a GC heap slot for wasm exceptions next to the app's one
+    // shared memory.
+    pool.total_memories(memory_slots(max_instances));
+    // One-wasm guests carry a funcref table per merged engine: guest +
+    // SQLite + Valkey + Postgres.
+    pool.max_tables_per_module(ONE_WASM_TABLES);
+    // Postgres alone is ~25k functions; the merged vmctx is ~1.2MiB.
+    pool.max_core_instance_size(2 * 1024 * 1024);
+    pool.total_tables(modules.saturating_mul(ONE_WASM_TABLES));
     pool.total_gc_heaps(modules);
     pool.max_memory_size(WASM32_MAX_LINEAR_MEMORY as usize);
     pool.max_unused_warm_slots(max_instances);
@@ -151,6 +213,7 @@ impl Runtime {
     pub fn new(cfg: RuntimeConfig) -> Result<Self> {
         let engine = build_engine(cfg.max_instances)?;
         let linker = guest::build_linker(&engine)?;
+        let guest_linker = guest::build_socket_linker(&engine)?;
         let cache = cfg
             .module_cache
             .clone()
@@ -168,6 +231,7 @@ impl Runtime {
                 cfg,
                 engine,
                 linker,
+                guest_linker,
                 addon_modules,
                 egress,
                 orgs,
@@ -175,7 +239,7 @@ impl Runtime {
                 gates: Mutex::new(HashMap::new()),
                 guests: Mutex::new(HashMap::new()),
                 metrics: pool::Metrics::default(),
-                workers: workers::Workers::new(),
+                workers: workers::Workers::shared(),
             }),
         };
         rt.spawn_epoch_ticker();
@@ -276,6 +340,24 @@ impl Runtime {
     // Deploys
     // ------------------------------------------------------------------
 
+    /// Addon kinds attached to the app (its effective policy).
+    pub(crate) fn attached_kinds(&self, app_dir: &Path) -> Vec<String> {
+        policy::effective(app_dir, self.inner.cfg.defaults.clone())
+            .map(|l| l.addons.iter().map(|a| a.kind.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// `Err` when the app's current release cannot run on this runtime: its
+    /// guest was built in a format this version no longer loads (an older
+    /// Lacho's). `Ok` when it loads, or when the app has no release.
+    pub fn current_release_loads(&self, app_id: &str) -> Result<()> {
+        let dir = self.app_dir(app_id)?;
+        if !artifacts::current_dir(&dir).join("guest.wasm").is_file() {
+            return Ok(());
+        }
+        artifacts::load_module(&self.inner.engine, &dir).map(drop)
+    }
+
     /// Install a staged build as the live release. See [`artifacts`] for the layout.
     pub fn deploy(
         &self,
@@ -285,13 +367,15 @@ impl Runtime {
         opts: &DeployOptions,
     ) -> Result<Manifest> {
         let dir = self.app_dir(app_id)?;
+        let attached = self.attached_kinds(&dir);
         let manifest = artifacts::install(
             &self.inner.engine,
-            &self.inner.linker,
+            &self.inner.guest_linker,
             &dir,
             deploy_id,
             stage,
             opts,
+            &attached,
         )?;
         self.inner
             .guests
@@ -299,6 +383,11 @@ impl Runtime {
             .expect("guests poisoned")
             .remove(app_id);
         self.evict(app_id);
+        if manifest.guest.is_some() {
+            self.prepare_boot(app_id).with_context(|| {
+                format!("{app_id}: first boot after deploy {deploy_id}")
+            })?;
+        }
         let _ = app_logs::append(&dir, "info", "host", &format!("deployed {deploy_id}"));
         Ok(manifest)
     }
@@ -410,10 +499,28 @@ impl Runtime {
     pub fn shutdown(&self) {
         self.snapshot_all();
         self.inner.orgs.flush();
-        sock::clear_wasi_block();
     }
 }
 
 pub(crate) fn new_last_used() -> Arc<AtomicU64> {
     guest::new_last_used(now_ms())
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+
+    /// The server's default builds an engine: its memory pool fits the
+    /// address space. A small pool is as large as it was asked to be.
+    #[test]
+    fn the_default_engine_fits_the_address_space() {
+        build_engine(DEFAULT_MAX_INSTANCES).expect("engine for the default number of apps");
+        // Asked for more than fits (10,000 was the default): it still starts.
+        build_engine(10_000).expect("engine for 10,000 apps");
+        assert_eq!(memory_slots(8), 8 * THREADS_PER_APP);
+        assert_eq!(memory_slots(DEFAULT_MAX_INSTANCES), DEFAULT_MAX_INSTANCES * THREADS_PER_APP);
+        let most = u64::from(memory_slots(u32::MAX));
+        assert!(most * (WASM32_MAX_LINEAR_MEMORY + MEMORY_GUARD) <= MEMORY_POOL_ADDRESS_SPACE);
+        assert!(most >= 2_000 * u64::from(THREADS_PER_APP), "fewer than 2,000 apps fit: {most} slots");
+    }
 }

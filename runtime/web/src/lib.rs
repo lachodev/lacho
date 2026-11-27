@@ -9,6 +9,7 @@
 
 mod barrel;
 mod css;
+mod glob;
 mod npm;
 mod pnpm;
 mod ui;
@@ -16,4 +17,4 @@ mod web;
 
 pub use npm::{elapsed, Installed, Npm};
 pub use ui::{locate, UiProject};
-pub use web::{build, PUBLIC_ENV_PREFIXES};
+pub use web::{build, minify_file, PUBLIC_ENV_PREFIXES};

@@ -4,8 +4,9 @@
 //! Tarballs land in a content-addressed store keyed by their integrity
 //! hash and are verified before use. A lockfile's whole tree is kept
 //! under its own hash, so a repeat deploy links one directory.
-//! Install scripts never run, and packages restricted to an OS or CPU
-//! (native binaries) are skipped since bundling never loads them.
+//! Install scripts never run. A package pinned to an OS or CPU is
+//! installed only when it matches this machine; the host compiler loads
+//! those binaries (Tailwind, SWC). The rest are skipped.
 
 use std::{
     collections::BTreeMap,
@@ -122,9 +123,14 @@ impl Npm {
         }
     }
 
-    /// Fill `root/node_modules`. Leaves an existing one alone.
+    /// Fill `root/node_modules`. A directory the project shipped is left
+    /// alone. A symlink this installer made is replaced when it points at
+    /// a tree built for a different host selection.
     pub async fn install(&self, root: &Path) -> anyhow::Result<Option<Installed>> {
-        if root.join("node_modules").exists() {
+        let nm = root.join("node_modules");
+        let link = std::fs::read_link(&nm).ok();
+        let owned = link.as_ref().is_some_and(|t| t.starts_with(&self.trees));
+        if !owned && (link.is_some() || nm.try_exists().unwrap_or(false)) {
             return Ok(None);
         }
         let (bytes, plan) = if let Some(bytes) = read_opt(&root.join("package-lock.json")).await? {
@@ -157,7 +163,19 @@ impl Npm {
 
         let store = self.store.clone();
         if plan.outside_links.is_empty() {
-            let tree = self.trees.join(hex::encode(sha2::Sha256::digest(&bytes)));
+            // `{lock}-{os}-{cpu}` so a tree built with this machine's
+            // native packages is reused, and one built with them skipped is not.
+            let tree = self.trees.join(format!(
+                "{}-{}-{}",
+                hex::encode(sha2::Sha256::digest(&bytes)),
+                host_os(),
+                host_cpu()
+            ));
+            let target = tree.join("node_modules");
+            if link.as_ref() == Some(&target) {
+                stats.reused_tree = true;
+                return Ok(Some(stats));
+            }
             if tree.join("node_modules").is_dir() {
                 stats.reused_tree = true;
             } else {
@@ -172,7 +190,15 @@ impl Npm {
                     Err(e) => return Err(e).context("store node_modules tree"),
                 }
             }
-            symlink_dir(&tree.join("node_modules"), &root.join("node_modules"))?;
+            if owned {
+                std::fs::remove_file(&nm).with_context(|| format!("replace {}", nm.display()))?;
+            }
+            if let Err(e) = symlink_dir(&target, &nm) {
+                // Another build of this folder linked the same tree meanwhile.
+                if !std::fs::read_link(&nm).is_ok_and(|to| to == target) {
+                    return Err(e);
+                }
+            }
         } else {
             let r = root.to_path_buf();
             tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -271,7 +297,14 @@ fn npm_plan(bytes: &[u8]) -> anyhow::Result<Plan> {
             plan.outside_links.push((key, target));
             continue;
         }
-        if entry.os.is_some() || entry.cpu.is_some() {
+        if (entry.os.is_some() || entry.cpu.is_some())
+            && !platform_matches(
+                &json_strings(&entry.os),
+                &json_strings(&entry.cpu),
+                host_os(),
+                host_cpu(),
+            )
+        {
             plan.skipped_native += 1;
             continue;
         }
@@ -437,6 +470,63 @@ pub fn elapsed(t: Instant) -> String {
     format!("{}ms", t.elapsed().as_millis())
 }
 
+/// Node's `process.platform` for this machine.
+pub(crate) fn host_os() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+}
+
+/// Node's `process.arch` for this machine.
+pub(crate) fn host_cpu() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        "x86" => "ia32",
+        other => other,
+    }
+}
+
+/// npm's os/cpu check. An empty list matches. `!name` excludes that name.
+/// A positive list matches when one entry is the host.
+pub(crate) fn platform_matches(os: &[String], cpu: &[String], host_os: &str, host_cpu: &str) -> bool {
+    list_matches(os, host_os) && list_matches(cpu, host_cpu)
+}
+
+fn list_matches(list: &[String], value: &str) -> bool {
+    if list.is_empty() || (list.len() == 1 && list[0] == "any") {
+        return true;
+    }
+    let mut positive = false;
+    for item in list {
+        if let Some(name) = item.strip_prefix('!') {
+            if name == value {
+                return false;
+            }
+        } else {
+            positive = true;
+            if item == value {
+                return true;
+            }
+        }
+    }
+    !positive
+}
+
+fn json_strings(v: &Option<serde_json::Value>) -> Vec<String> {
+    match v {
+        None => Vec::new(),
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|i| i.as_str().map(str::to_string))
+            .collect(),
+        Some(_) => vec!["*".into()],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +540,45 @@ mod tests {
         assert!(i.verify(b"x"));
         assert!(!i.verify(b"y"));
         assert!(Integrity::parse("md5-AAAA").is_err());
+    }
+
+    #[test]
+    fn npm_plan_keeps_the_host_native_package() {
+        let lock = r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "node_modules/lightningcss-darwin-arm64": {
+                    "resolved": "https://registry.npmjs.org/lightningcss-darwin-arm64/-/lightningcss-darwin-arm64-1.32.0.tgz",
+                    "integrity": "sha512-RzeG9Ju5bag2Bv1/lwlVJvBE3q6TtXskdZLLCyfg5pt+HLz9BqlICO7LZM7VHNTTn/5PRhHFBSjk5lc4cmscPQ==",
+                    "os": ["darwin"],
+                    "cpu": ["arm64"]
+                },
+                "node_modules/lightningcss-linux-x64-gnu": {
+                    "resolved": "https://registry.npmjs.org/lightningcss-linux-x64-gnu/-/lightningcss-linux-x64-gnu-1.32.0.tgz",
+                    "integrity": "sha512-RzeG9Ju5bag2Bv1/lwlVJvBE3q6TtXskdZLLCyfg5pt+HLz9BqlICO7LZM7VHNTTn/5PRhHFBSjk5lc4cmscPQ==",
+                    "os": ["linux"],
+                    "cpu": ["x64"]
+                }
+            }
+        }"#;
+        let plan = npm_plan(lock.as_bytes()).unwrap();
+        let keys: Vec<&str> = plan.packages.iter().map(|p| p.key.as_str()).collect();
+        let darwin = platform_matches(
+            &["darwin".into()],
+            &["arm64".into()],
+            host_os(),
+            host_cpu(),
+        );
+        let linux = platform_matches(
+            &["linux".into()],
+            &["x64".into()],
+            host_os(),
+            host_cpu(),
+        );
+        assert_eq!(keys.iter().any(|k| k.ends_with("darwin-arm64")), darwin);
+        assert_eq!(keys.iter().any(|k| k.ends_with("linux-x64-gnu")), linux);
+        assert_eq!(plan.skipped_native, usize::from(!darwin) + usize::from(!linux));
+        assert_eq!(keys.len() + plan.skipped_native, 2);
     }
 
     #[test]

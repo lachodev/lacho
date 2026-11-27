@@ -17,13 +17,29 @@ pub fn register(waker: &Waker) {
     waiting.push(waker.clone());
 }
 
+/// Park inside a task (a blocking file or SQLite call drives the others).
+/// An idle image is never taken here: the task being polled lives only on the
+/// call stack.
 pub fn park() {
+    park_inner(false);
+}
+
+/// Park at the executor's top level. Every task is in the queue, so the host
+/// may take an idle image here.
+pub(crate) fn park_top() {
+    park_inner(true);
+}
+
+fn park_inner(top: bool) {
     let rc = host::lacho_wait();
     let waiting = std::mem::take(&mut *WAITING.lock().expect("wakers"));
     for waker in waiting {
         waker.wake();
     }
-    if rc != 0 {
-        std::process::exit(0);
+    match rc {
+        lacho_platform_host::WAIT_READY => {}
+        lacho_platform_host::WAIT_DUMP if top => lacho_platform_host::pause(),
+        lacho_platform_host::WAIT_DUMP => {}
+        _ => std::process::exit(0),
     }
 }

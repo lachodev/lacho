@@ -26,7 +26,8 @@ if [[ ! -f "$WASI_SYSROOT/include/wasm32-wasip1/stdio.h" ]]; then
 fi
 
 export WASI_SYSROOT
-export CFLAGS_wasm32_wasip1="--sysroot=${WASI_SYSROOT}"
+# SQLite's WAL code is compiled against WASI's mmap emulation header.
+export CFLAGS_wasm32_wasip1="--sysroot=${WASI_SYSROOT} -D_WASI_EMULATED_MMAN -include sys/mman.h"
 
 if [[ -z "${CC_wasm32_wasip1:-}" ]]; then
   for candidate in \
@@ -43,7 +44,13 @@ fi
 
 echo "[addons] building lacho-sqlite (wasm32-wasip1)..."
 cd "$ROOT"
-cargo build --release --target wasm32-wasip1 -p lacho-sqlite
+# SQLite with WAL (see sqlite-wal.sh). The patch rewrites Cargo.lock: put
+# the committed one back when the build ends.
+mkdir -p "$ROOT/target"
+cp "$ROOT/Cargo.lock" "$ROOT/target/Cargo.lock.keep"
+trap 'cp "$ROOT/target/Cargo.lock.keep" "$ROOT/Cargo.lock"' EXIT
+PATCH_ARGS=($("$ROOT/sqlite-wal.sh" "$ROOT"))
+cargo build --release --target wasm32-wasip1 -p lacho-sqlite "${PATCH_ARGS[@]}"
 
 RAW="$CARGO_TARGET_DIR/wasm32-wasip1/release/lacho_sqlite.wasm"
 [[ -f "$RAW" ]] || { echo "[addons] missing $RAW" >&2; exit 1; }
@@ -90,7 +97,7 @@ echo "[addons] lacho-postgres.wasm = $(wc -c < "$PG_OUT" | tr -d ' ') bytes → 
 # --- valkey (RESP engine, Lacho ABI) ---
 VK_OUT="$ENGINE/.toolchain/lacho-valkey.wasm"
 echo "[addons] building lacho-valkey (wasm32-wasip1)..."
-cargo build --release --target wasm32-wasip1 -p lacho-valkey
+cargo build --release --target wasm32-wasip1 -p lacho-valkey "${PATCH_ARGS[@]}"
 VK_RAW="$CARGO_TARGET_DIR/wasm32-wasip1/release/lacho_valkey.wasm"
 [[ -f "$VK_RAW" ]] || { echo "[addons] missing $VK_RAW" >&2; exit 1; }
 cp "$VK_RAW" "$VK_OUT"

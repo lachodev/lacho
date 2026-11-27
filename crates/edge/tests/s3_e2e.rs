@@ -101,6 +101,7 @@ async fn start(cdn: Option<CdnConfig>, backup: Option<BackupStore>) -> Edge {
         platform_key: PLATFORM_KEY.into(),
         org_creation: "open".into(),
         github_app: Default::default(),
+        mail: None,
         cdn,
         backup,
         system_apps: vec![SystemApp {

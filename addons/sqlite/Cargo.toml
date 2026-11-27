@@ -12,4 +12,4 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = "1"
 lacho-addon-protocol = { path = "../../crates/addon-abi" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "hooks"] }

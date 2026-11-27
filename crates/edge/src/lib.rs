@@ -307,22 +307,12 @@ impl EdgeApp {
         let head = req.method == Method::HEAD;
         let rt = self.core.runtime.clone();
         let app_id = app.to_string();
-        let reply = tokio::task::spawn_blocking(move || rt.serve(&app_id, request)).await;
-        let reply = match reply {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
+        let reply = match rt.serve_async(&app_id, request).await {
+            Ok(r) => r,
+            Err(e) => {
                 let status = e.status();
                 tracing::debug!(app, "guest error: {e}");
                 return page(s, status, reason(status), &e.to_string()).await;
-            }
-            Err(_) => {
-                return page(
-                    s,
-                    500,
-                    "Internal error",
-                    "The app crashed while handling this request.",
-                )
-                .await
             }
         };
         let mut header = ResponseHeader::build(reply.status, Some(reply.headers.len() + 1))?;
@@ -685,12 +675,23 @@ mod tests {
         assert_eq!(name(decide(&empty, "/", true)), "noapp");
 
         let mut hybrid = site(&["/index.html", "/assets/app.js"], true, true, &["/assets"]);
-        let site = Arc::make_mut(&mut hybrid.site);
-        site.guest_prefixes = vec!["/api".into()];
+        {
+            let site = Arc::make_mut(&mut hybrid.site);
+            site.guest_prefixes = vec!["/api".into()];
+        }
         assert_eq!(name(decide(&hybrid, "/apps/web", true)), "200 /index.html");
         assert_eq!(name(decide(&hybrid, "/api/session", true)), "guest");
         assert_eq!(name(decide(&hybrid, "/apps/web", false)), "guest");
         assert_eq!(name(decide(&hybrid, "/assets/missing.js", true)), "404");
+
+        // Inertia/Go: template index.html is not in `files`, so `/` is the guest.
+        let inertia = site(&["/assets/app.js"], true, true, &["/assets"]);
+        assert_eq!(name(decide(&inertia, "/", true)), "guest");
+        assert_eq!(name(decide(&inertia, "/login", true)), "guest");
+        assert_eq!(
+            name(decide(&inertia, "/assets/app.js", true)),
+            "200 /assets/app.js"
+        );
     }
 
     #[test]

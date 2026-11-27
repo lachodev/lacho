@@ -58,13 +58,11 @@ lacho-addon-protocol = { path = "crates/addon-abi" }
 lacho-builder = { path = "runtime/rust" }
 lacho-go = { path = "runtime/go" }
 lacho-web = { path = "runtime/web" }
-lacho-shims = { path = "runtime/rust/shims" }
 lacho-config = { path = "crates/config" }
 lacho-core = { path = "crates/core" }
 lacho-edge = { path = "crates/edge" }
 lacho-guest-io = { path = "crates/guest-io" }
 lacho-runtime = { path = "crates/runtime" }
-lacho-sdk = { path = "sdk" }
 
 [profile.release]
 opt-level = 3

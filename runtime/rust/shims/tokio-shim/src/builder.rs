@@ -1,5 +1,6 @@
-//! `#[tokio::main]` builds a multi-thread runtime. This target has one thread.
-//! The builder still accepts that call and parks it on the host.
+//! `#[tokio::main]` builds a multi-thread runtime. Here one thread at a time
+//! runs the tasks (`exec`); the builder still accepts that call and parks it
+//! on the host.
 
 use std::io;
 

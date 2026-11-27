@@ -7,7 +7,8 @@ use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::{Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 
 use tokio_real::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -99,6 +100,13 @@ impl ToSocketAddrs for (&str, u16) {
     }
 }
 
+/// The addresses of `host`. There is no name service here and none is
+/// needed: a connection's address is not used, its bytes say where it goes.
+/// A name gets one address, so a client that tries each address tries once.
+pub async fn lookup_host<T: ToSocketAddrs>(host: T) -> io::Result<impl Iterator<Item = SocketAddr>> {
+    Ok(std::iter::once(host.to_socket_addr()?))
+}
+
 /// The socket Hyper builds before `connect`: a `socket2` fd handed through
 /// `std::net::TcpStream`. The number is the host dial id, not an OS socket.
 #[derive(Debug)]
@@ -131,14 +139,7 @@ impl TcpSocket {
         Ok(TcpStream {
             local: SocketAddr::from(([127, 0, 0, 1], 0)),
             peer: addr,
-            mode: Mode::Dial {
-                id: self.id,
-                outgoing: Vec::new(),
-                incoming: Vec::new(),
-                read_at: 0,
-                sent: 0,
-                round: 0,
-            },
+            mode: Mutex::new(Mode::dial(self.id)),
         })
     }
 }
@@ -209,14 +210,45 @@ enum Mode {
         sent: usize,
         /// Length of the message currently in flight. Zero when idle.
         round: usize,
+        /// What the connection turned out to be (`CLASS_*`); 0 before its
+        /// first message.
+        class: i32,
+        /// The other side ended it: a Postgres session after its goodbye or
+        /// a fatal error.
+        closed: bool,
+        /// The task waiting to read: woken when a reply is in, and when
+        /// there is something new to send (reading is what sends it).
+        reader: Option<Waker>,
     },
+}
+
+impl Mode {
+    fn dial(id: u32) -> Mode {
+        Mode::Dial {
+            id,
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
+            read_at: 0,
+            sent: 0,
+            round: 0,
+            class: 0,
+            closed: false,
+            reader: None,
+        }
+    }
+}
+
+/// What a read finds.
+enum Avail {
+    Data,
+    Eof,
 }
 
 #[derive(Debug)]
 pub struct TcpStream {
     local: SocketAddr,
     peer: SocketAddr,
-    mode: Mode,
+    mode: Mutex<Mode>,
 }
 
 impl std::fmt::Debug for Mode {
@@ -233,14 +265,18 @@ impl TcpStream {
         Self {
             local: SocketAddr::from(([0, 0, 0, 0], 0)),
             peer: SocketAddr::from(([127, 0, 0, 1], 1)),
-            mode: Mode::Accepted {
+            mode: Mutex::new(Mode::Accepted {
                 id,
                 incoming,
                 read_at: 0,
                 outgoing: Vec::new(),
                 sent: false,
-            },
+            }),
         }
+    }
+
+    fn mode(&self) -> MutexGuard<'_, Mode> {
+        self.mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub async fn connect<A: ToSocketAddrs>(addr: A) -> io::Result<TcpStream> {
@@ -252,14 +288,7 @@ impl TcpStream {
         Ok(TcpStream {
             local: SocketAddr::from(([127, 0, 0, 1], 0)),
             peer,
-            mode: Mode::Dial {
-                id: id as u32,
-                outgoing: Vec::new(),
-                incoming: Vec::new(),
-                read_at: 0,
-                sent: 0,
-                round: 0,
-            },
+            mode: Mutex::new(Mode::dial(id as u32)),
         })
     }
 
@@ -275,26 +304,144 @@ impl TcpStream {
         Ok(())
     }
 
-    pub fn try_read_buf<B>(&mut self, _buf: &mut B) -> io::Result<usize> {
-        Err(io::Error::new(ErrorKind::WouldBlock, "no data"))
+    /// Read what has arrived, without waiting. `WouldBlock` when nothing
+    /// has: `readable` or `poll_read_ready` then says when to try again.
+    pub fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut mode = self.mode();
+        match mode.poll_avail(None) {
+            Poll::Pending => Err(io::Error::new(ErrorKind::WouldBlock, "no data")),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Ready(Ok(Avail::Eof)) => Ok(0),
+            Poll::Ready(Ok(Avail::Data)) => Ok(mode.take(buf.len(), |bytes| {
+                buf[..bytes.len()].copy_from_slice(bytes)
+            })),
+        }
     }
 
+    pub fn try_read_buf<B: bytes::BufMut>(&self, buf: &mut B) -> io::Result<usize> {
+        let mut mode = self.mode();
+        match mode.poll_avail(None) {
+            Poll::Pending => Err(io::Error::new(ErrorKind::WouldBlock, "no data")),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Ready(Ok(Avail::Eof)) => Ok(0),
+            Poll::Ready(Ok(Avail::Data)) => {
+                Ok(mode.take(buf.remaining_mut(), |bytes| buf.put_slice(bytes)))
+            }
+        }
+    }
+
+    /// Queue bytes to send. They go out with the read that waits for their
+    /// answer (or a flush), as one message to the host.
     pub fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        let mut mode = self.mode();
+        mode.push(buf);
+        mode.finish();
         Ok(buf.len())
     }
 
-    pub fn poll_read_ready(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.mode().poll_avail(Some(cx.waker())).map(|r| r.map(|_| ()))
     }
 
     pub fn poll_write_ready(&self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
     }
 
+    pub async fn readable(&self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_read_ready(cx)).await
+    }
+
+    pub async fn writable(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Mode {
+    /// The id the host knows this connection by.
+    fn id(&self) -> u32 {
+        match self {
+            Mode::Accepted { id, .. } | Mode::Dial { id, .. } => *id,
+        }
+    }
+
+    /// Queue `buf` to send, and wake the reader: its read sends it.
+    fn push(&mut self, buf: &[u8]) {
+        match self {
+            Mode::Accepted { outgoing, .. } => outgoing.extend_from_slice(buf),
+            Mode::Dial { outgoing, reader, .. } => {
+                outgoing.extend_from_slice(buf);
+                if let Some(reader) = reader.take() {
+                    reader.wake();
+                }
+            }
+        }
+    }
+
+    /// Hand up to `max` arrived bytes to `put`; how many.
+    fn take(&mut self, max: usize, put: impl FnOnce(&[u8])) -> usize {
+        match self {
+            Mode::Accepted { incoming, read_at, .. } | Mode::Dial { incoming, read_at, .. } => {
+                let n = (incoming.len() - *read_at).min(max);
+                put(&incoming[*read_at..*read_at + n]);
+                *read_at += n;
+                n
+            }
+        }
+    }
+
+    /// Whether a read has bytes, has reached the end, or must wait. A dialed
+    /// connection sends what is written here and takes the reply. `waker`
+    /// is woken when it is worth asking again.
+    fn poll_avail(&mut self, waker: Option<&Waker>) -> Poll<io::Result<Avail>> {
+        let arrived = |mode: &Mode| match mode {
+            Mode::Accepted { incoming, read_at, .. } | Mode::Dial { incoming, read_at, .. } => {
+                *read_at < incoming.len()
+            }
+        };
+        if arrived(self) {
+            return Poll::Ready(Ok(Avail::Data));
+        }
+        let wait = |mode: &mut Mode| {
+            if let Some(waker) = waker {
+                park::register(waker);
+                if let Mode::Dial { reader, .. } = mode {
+                    *reader = Some(waker.clone());
+                }
+            }
+            Poll::Pending
+        };
+        match self {
+            // The request is delivered and the peer is still waiting for the
+            // response. EOF here is a half-close, and hyper then drops the
+            // connection before writing. Wait until the response has been sent.
+            Mode::Accepted { sent: false, .. } => wait(self),
+            Mode::Accepted { .. } => Poll::Ready(Ok(Avail::Eof)),
+            Mode::Dial { .. } => {
+                match self.exchange() {
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return wait(self),
+                    Err(e) => return Poll::Ready(Err(e)),
+                    Ok(()) => {}
+                }
+                if arrived(self) {
+                    return Poll::Ready(Ok(Avail::Data));
+                }
+                let Mode::Dial { class, closed, .. } = self else { unreachable!() };
+                // A database connection stays open between its messages: the
+                // next reply is what a reader waits for. It ends when the
+                // database ended it. A fetch's reply is whole, then it ends.
+                if matches!(*class, CLASS_POSTGRES | CLASS_VALKEY) && !*closed {
+                    wait(self)
+                } else {
+                    Poll::Ready(Ok(Avail::Eof))
+                }
+            }
+        }
+    }
+
     fn finish(&mut self) {
         let Mode::Accepted {
             id, outgoing, sent, ..
-        } = &mut self.mode
+        } = self
         else {
             return;
         };
@@ -306,133 +453,90 @@ impl TcpStream {
     }
 }
 
+/// The dial id, tagged as `socket2` tags it so it is never taken for a WASI
+/// fd. `socket2::SockRef::from(&stream)` reads it to set socket options.
+impl std::os::fd::AsRawFd for TcpStream {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        (self.mode().id() as i32) | (1 << 30)
+    }
+}
+
+impl std::os::fd::AsFd for TcpStream {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // SAFETY: nothing is opened or closed through this number; it only
+        // names the connection.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(std::os::fd::AsRawFd::as_raw_fd(self)) }
+    }
+}
+
 impl Drop for TcpStream {
     fn drop(&mut self) {
-        self.finish();
+        let mut mode = self.mode();
+        mode.finish();
+        if let Mode::Dial { id, .. } = &*mode {
+            host::lacho_hangup(*id as i32);
+        }
     }
 }
 
 impl AsyncRead for TcpStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let dial = match &self.mode {
-            Mode::Dial {
-                sent,
-                round,
-                outgoing,
-                ..
-            } => {
-                let pending = if *round > 0 {
-                    true
-                } else {
-                    outgoing.len() > *sent && outbound_ready(&outgoing[*sent..])
-                };
-                Some(pending)
-            }
-            Mode::Accepted { .. } => None,
-        };
-        if dial == Some(true) {
-            match self.exchange() {
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    park::register(cx.waker());
-                    return Poll::Pending;
-                }
-                Err(e) => return Poll::Ready(Err(e)),
-                Ok(()) => {}
-            }
-        }
-        let waiting_for_response = matches!(self.mode, Mode::Accepted { sent: false, .. });
-        let (incoming, read_at) = match &self.mode {
-            Mode::Accepted {
-                incoming, read_at, ..
-            }
-            | Mode::Dial {
-                incoming, read_at, ..
-            } => (incoming, *read_at),
-        };
-        if read_at >= incoming.len() {
-            // The request is delivered and the peer is still waiting for the
-            // response. EOF here is a half-close, and hyper then drops the
-            // connection before writing. Wait until the response has been sent.
-            if waiting_for_response {
-                park::register(cx.waker());
-                return Poll::Pending;
-            }
+        if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let n = (incoming.len() - read_at).min(buf.remaining());
-        if n == 0 {
-            park::register(cx.waker());
-            return Poll::Pending;
-        }
-        let start = read_at;
-        match &mut self.mode {
-            Mode::Accepted {
-                incoming, read_at, ..
-            }
-            | Mode::Dial {
-                incoming, read_at, ..
-            } => {
-                buf.put_slice(&incoming[start..start + n]);
-                *read_at = start + n;
+        let mut mode = self.mode();
+        match mode.poll_avail(Some(cx.waker())) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(Avail::Eof)) => Poll::Ready(Ok(())),
+            Poll::Ready(Ok(Avail::Data)) => {
+                mode.take(buf.remaining(), |bytes| buf.put_slice(bytes));
+                Poll::Ready(Ok(()))
             }
         }
-        Poll::Ready(Ok(()))
     }
 }
 
 impl AsyncWrite for TcpStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut self.mode {
-            Mode::Accepted { outgoing, .. } | Mode::Dial { outgoing, .. } => {
-                outgoing.extend_from_slice(buf);
-            }
-        }
-        if matches!(&self.mode, Mode::Dial { .. }) {
+        let mut mode = self.mode();
+        mode.push(buf);
+        if matches!(&*mode, Mode::Dial { .. }) {
             park::register(cx.waker());
             let _ = cx.waker().wake_by_ref();
         }
         Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if matches!(&self.mode, Mode::Dial { .. }) {
-            if let Err(e) = self.exchange() {
-                if e.kind() == ErrorKind::WouldBlock {
-                    park::register(cx.waker());
-                    return Poll::Pending;
-                }
-                return Poll::Ready(Err(e));
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut mode = self.mode();
+        if let Err(e) = mode.exchange() {
+            if e.kind() == ErrorKind::WouldBlock {
+                park::register(cx.waker());
+                return Poll::Pending;
             }
+            return Poll::Ready(Err(e));
         }
-        self.finish();
+        mode.finish();
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if matches!(&self.mode, Mode::Dial { .. }) {
-            if let Err(e) = self.exchange() {
-                if e.kind() == ErrorKind::WouldBlock {
-                    park::register(cx.waker());
-                    return Poll::Pending;
-                }
-                return Poll::Ready(Err(e));
-            }
-        }
-        self.finish();
-        let _ = cx;
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush(cx)
     }
 }
 
-impl TcpStream {
+impl Mode {
+    /// Send what is written on a dialed connection, once it is a whole
+    /// message, and take the reply. `WouldBlock` while the host works on it.
     fn exchange(&mut self) -> io::Result<()> {
         let Mode::Dial {
             id,
@@ -441,7 +545,10 @@ impl TcpStream {
             read_at,
             sent,
             round,
-        } = &mut self.mode
+            class,
+            closed,
+            reader,
+        } = self
         else {
             return Ok(());
         };
@@ -452,7 +559,7 @@ impl TcpStream {
             *round = outgoing.len() - *sent;
         }
         let payload = &outgoing[*sent..*sent + *round];
-        let class = match classify(payload) {
+        let now = match classify(payload) {
             Class::Postgres => CLASS_POSTGRES,
             Class::Valkey => CLASS_VALKEY,
             Class::Http => CLASS_HTTP,
@@ -464,25 +571,70 @@ impl TcpStream {
                 ));
             }
         };
-        match host::lacho_exchange(*id as i32, class, payload)
+        match host::lacho_exchange(*id as i32, now, payload)
             .map_err(|_| io::Error::other("connection failed"))?
         {
             lacho_platform_host::Exchange::Pending => {
                 return Err(io::Error::new(ErrorKind::WouldBlock, "pending"));
             }
             lacho_platform_host::Exchange::Ready(bytes) => {
+                *class = now;
+                if now == CLASS_POSTGRES && (postgres_goodbye(payload) || postgres_fatal(&bytes)) {
+                    *closed = true;
+                }
                 if *read_at >= incoming.len() {
                     *incoming = bytes;
                     *read_at = 0;
                 } else {
                     incoming.extend_from_slice(&bytes);
                 }
+                // Everything sent is answered: the buffer starts over.
                 *sent += *round;
                 *round = 0;
+                if *sent == outgoing.len() {
+                    outgoing.clear();
+                    *sent = 0;
+                }
+                if let Some(reader) = reader.take() {
+                    reader.wake();
+                }
             }
         }
         Ok(())
     }
+}
+
+/// The messages of a Postgres stream after startup: (type, body).
+fn postgres_messages(mut bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    std::iter::from_fn(move || {
+        if bytes.len() < 5 {
+            return None;
+        }
+        let len = u32::from_be_bytes(bytes[1..5].try_into().expect("4 bytes")) as usize;
+        if len < 4 || bytes.len() < 1 + len {
+            return None;
+        }
+        let message = (bytes[0], &bytes[5..1 + len]);
+        bytes = &bytes[1 + len..];
+        Some(message)
+    })
+}
+
+/// The client's last message is Terminate: the session is over.
+fn postgres_goodbye(sent: &[u8]) -> bool {
+    // A startup packet has no type byte; it is never a goodbye.
+    sent.first() != Some(&0) && postgres_messages(sent).last().is_some_and(|(kind, _)| kind == b'X')
+}
+
+/// The reply carries an error that ends the session (FATAL or PANIC): the
+/// server closes the connection after it.
+fn postgres_fatal(reply: &[u8]) -> bool {
+    postgres_messages(reply).any(|(kind, body)| {
+        kind == b'E'
+            && body
+                .split(|b| *b == 0)
+                .any(|field| matches!(field, b"SFATAL" | b"VFATAL" | b"SPANIC" | b"VPANIC"))
+    })
 }
 
 fn outbound_ready(bytes: &[u8]) -> bool {

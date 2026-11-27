@@ -180,7 +180,7 @@ impl EffectiveLimits {
             http_response: 4 * 1024 * 1024,
             request_timeout_ms: 30_000,
             idle_before_sleep_ms: 15 * 1000,
-            boot_timeout_ms: 60_000,
+            boot_timeout_ms: 180_000,
             egress_enabled: true,
             egress_timeout_ms: 5_000,
             egress_max_response: 4 * 1024 * 1024,

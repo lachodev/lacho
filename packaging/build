@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Build dist/lacho_<version>_amd64.deb. Linux x86_64 builds natively.
 # Anywhere else cross-compiles with cargo-zigbuild.
+# `--release --native` on Linux builds for this machine's architecture
+# instead (dist/lacho_<version>_<arch>.deb), to try the package where it is built.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,7 +15,16 @@ fi
 case "${1:-}" in
   --release) ;;
   --clean) cargo clean -p lacho; rm -rf dist; exit 0 ;;
-  *) echo "usage: ./packaging/build --release" >&2; exit 2 ;;
+  *) echo "usage: ./packaging/build --release [--native]" >&2; exit 2 ;;
+esac
+native=
+case "${2:-}" in
+  "") ;;
+  --native)
+    [[ "$(uname -s)" == Linux ]] || { echo "[package] --native needs Linux" >&2; exit 2; }
+    native=1
+    ;;
+  *) echo "usage: ./packaging/build --release [--native]" >&2; exit 2 ;;
 esac
 
 command -v dpkg-deb >/dev/null || {
@@ -22,7 +33,9 @@ command -v dpkg-deb >/dev/null || {
 }
 
 target=x86_64-unknown-linux-gnu
-if [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]; then
+arch=amd64
+[[ -z $native ]] || arch=$(dpkg --print-architecture)
+if [[ -n $native || ( "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ) ]]; then
   cargo build --release -p lacho
   release_dir=target/release
 else
@@ -51,8 +64,21 @@ for wasm in lacho-sqlite.wasm lacho-postgres.wasm lacho-valkey.wasm; do
   [[ -f ".toolchain/$wasm" ]] || { echo "[package] missing .toolchain/$wasm" >&2; exit 1; }
 done
 [[ -d .toolchain/pglite-prefix ]] || { echo "[package] missing .toolchain/pglite-prefix" >&2; exit 1; }
+# The engine builds linked into each app (one module, one memory). Without
+# them a server runs every engine in a memory of its own.
+linked=(lacho-sqlite.placed.wasm lacho-valkey.placed.wasm lacho-postgres.backends.wasm)
+for wasm in "${linked[@]}"; do
+  [[ -f ".toolchain/$wasm" ]] || {
+    echo "[package] missing .toolchain/$wasm (addons/build-placed.sh, addons/postgres/build-pglite.sh)" >&2
+    exit 1
+  }
+done
+[[ -f .toolchain/pglite-own-prefix/share/postgresql/postgres.bki ]] || {
+  echo "[package] missing .toolchain/pglite-own-prefix (addons/postgres/install-pglite.sh)" >&2
+  exit 1
+}
 
-v=$(git describe --always --dirty 2>/dev/null || git rev-parse --short HEAD)
+v=$(git describe --always --dirty 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)
 v=${v//_/-}
 [[ $v =~ ^[0-9] ]] || v="0.2.0+git.${v}"
 
@@ -72,9 +98,18 @@ cp .toolchain/lacho-sqlite.wasm \
    .toolchain/lacho-postgres.wasm \
    .toolchain/lacho-valkey.wasm \
    "$r/opt/lacho/addons/"
-rm -rf "$r/opt/lacho/addons/pglite-prefix"
-cp -R .toolchain/pglite-prefix "$r/opt/lacho/addons/pglite-prefix"
-find "$r/opt/lacho/addons/pglite-prefix" -name '*.wasi' -delete
+for wasm in "${linked[@]}"; do
+  install -m644 ".toolchain/$wasm" "$r/opt/lacho/addons/$wasm"
+done
+for prefix in pglite-prefix pglite-own-prefix; do
+  rm -rf "$r/opt/lacho/addons/$prefix"
+  cp -R ".toolchain/$prefix" "$r/opt/lacho/addons/$prefix"
+  find "$r/opt/lacho/addons/$prefix" \( -name '*.wasi' -o -name '._*' -o -name .DS_Store \) -delete
+done
+# The service runs as `lacho`: every engine file is readable by it, whatever
+# the modes in .toolchain are.
+find "$r/opt/lacho/addons" -type d -exec chmod 755 {} +
+find "$r/opt/lacho/addons" -type f -exec chmod 644 {} +
 
 rsync -a \
   --exclude node_modules \
@@ -88,7 +123,8 @@ install -m644 packaging/lacho.service "$r/lib/systemd/system/lacho.service"
 cat >"$r/DEBIAN/control" <<EOF
 Package: lacho
 Version: ${v}
-Architecture: amd64
+Architecture: ${arch}
+Depends: rsync
 Maintainer: Lacho <ops@lacho.dev>
 Description: Run apps, the edge, the API and the dashboard
 EOF
@@ -108,6 +144,6 @@ EOF
 chmod 755 "$r/DEBIAN/postinst"
 
 mkdir -p dist
-out="dist/lacho_${v}_amd64.deb"
+out="dist/lacho_${v}_${arch}.deb"
 dpkg-deb --root-owner-group --build "$r" "$out"
 echo "[package] $out"

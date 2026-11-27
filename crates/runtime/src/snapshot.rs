@@ -30,9 +30,17 @@ use crate::WasmtimeResult;
 /// Copy this many bytes then re-check cancel so a large dump cannot sit on a request.
 const DUMP_CHUNK: usize = 256 * 1024;
 use serde::{Deserialize, Serialize};
-use wasmtime::{Engine, Extern, Global, Instance, Memory, Module, Mutability, Store, Val};
+use wasmtime::{
+    AsContext, AsContextMut, Engine, Extern, Func, Global, Instance, Memory, Module, Mutability,
+    Ref, Store, Table, Val,
+};
 
-const MAGIC: &[u8; 8] = b"LCHSNAP2";
+/// Memories hold only their non-zero pages (runs of them).
+const MAGIC: &[u8; 8] = b"LCHSNAP3";
+/// Memories hold every byte. Still read: images written before.
+const MAGIC_FULL: &[u8; 8] = b"LCHSNAP2";
+/// The unit of a memory image: a wasm page.
+const IMAGE_PAGE: usize = 65536;
 
 /// Small host-side integers that must travel with the memory image
 /// (e.g. guest pointers the host cached after first boot).
@@ -45,6 +53,114 @@ pub struct SnapshotMeta {
     pub runtime_id: String,
     #[serde(default)]
     pub labels: HashMap<String, i64>,
+    /// WASI files that were open when this image was taken. Empty for guests
+    /// and for addons whose files are rebound by `lacho_addon_open`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_table: Vec<SavedFd>,
+}
+
+/// One WASI file-table entry stored beside a heap image.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedFd {
+    pub number: u32,
+    #[serde(flatten)]
+    pub kind: SavedFdKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedFdKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    Directory {
+        host_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest_path: Option<String>,
+        read: bool,
+        write: bool,
+    },
+    File {
+        host_path: String,
+        offset: u64,
+        read: bool,
+        write: bool,
+        append: bool,
+    },
+}
+
+impl SavedFd {
+    pub fn from_wasi(fd: wasmtime_wasi::p1::SavedFd) -> Self {
+        let kind = match fd.kind {
+            wasmtime_wasi::p1::SavedFdKind::Stdin => SavedFdKind::Stdin,
+            wasmtime_wasi::p1::SavedFdKind::Stdout => SavedFdKind::Stdout,
+            wasmtime_wasi::p1::SavedFdKind::Stderr => SavedFdKind::Stderr,
+            wasmtime_wasi::p1::SavedFdKind::Directory {
+                host_path,
+                guest_path,
+                read,
+                write,
+            } => SavedFdKind::Directory {
+                host_path: host_path.display().to_string(),
+                guest_path,
+                read,
+                write,
+            },
+            wasmtime_wasi::p1::SavedFdKind::File {
+                host_path,
+                offset,
+                read,
+                write,
+                append,
+            } => SavedFdKind::File {
+                host_path: host_path.display().to_string(),
+                offset,
+                read,
+                write,
+                append,
+            },
+        };
+        Self {
+            number: fd.number,
+            kind,
+        }
+    }
+
+    pub fn to_wasi(&self) -> wasmtime_wasi::p1::SavedFd {
+        let kind = match &self.kind {
+            SavedFdKind::Stdin => wasmtime_wasi::p1::SavedFdKind::Stdin,
+            SavedFdKind::Stdout => wasmtime_wasi::p1::SavedFdKind::Stdout,
+            SavedFdKind::Stderr => wasmtime_wasi::p1::SavedFdKind::Stderr,
+            SavedFdKind::Directory {
+                host_path,
+                guest_path,
+                read,
+                write,
+            } => wasmtime_wasi::p1::SavedFdKind::Directory {
+                host_path: host_path.into(),
+                guest_path: guest_path.clone(),
+                read: *read,
+                write: *write,
+            },
+            SavedFdKind::File {
+                host_path,
+                offset,
+                read,
+                write,
+                append,
+            } => wasmtime_wasi::p1::SavedFdKind::File {
+                host_path: host_path.into(),
+                offset: *offset,
+                read: *read,
+                write: *write,
+                append: *append,
+            },
+        };
+        wasmtime_wasi::p1::SavedFd {
+            number: self.number,
+            kind,
+        }
+    }
 }
 
 impl SnapshotMeta {
@@ -126,9 +242,33 @@ pub fn with_snapshot_exports(wasm: &[u8]) -> Result<Vec<u8>> {
     if table_count > 0 && !existing.contains_key(&(1, 0)) {
         extras.push(("__indirect_function_table".to_string(), 1, 0));
     }
+    // Engines linked into the guest bring their own funcref tables; the image
+    // must hold every table, not just the guest's.
+    for t in 1..table_count {
+        if !existing.contains_key(&(1, t)) {
+            extras.push((format!("__lacho_table_{t}"), 1, t));
+        }
+    }
     for idx in &mutable_defined {
         if !existing.contains_key(&(3, *idx)) {
             extras.push((format!("__lacho_global_{idx}"), 3, *idx));
+        }
+    }
+    if let Some(idx) = resume_func_index(wasm) {
+        if idx < function_count(wasm) && !existing.values().any(|n| n == "lacho_resume") {
+            extras.push(("lacho_resume".to_string(), 0, idx));
+        }
+    }
+    if let Some(idx) = func_index_named(wasm, "net.ioPoller") {
+        if idx < function_count(wasm) && !existing.values().any(|n| n == "lacho_poller") {
+            extras.push(("lacho_poller".to_string(), 0, idx));
+        }
+    }
+    let nfuncs = function_count(wasm);
+    for i in 0..nfuncs {
+        let name = format!("__lacho_fn_{i}");
+        if !existing.values().any(|n| n == &name) {
+            extras.push((name, 0, i));
         }
     }
     if extras.is_empty() {
@@ -188,6 +328,113 @@ pub fn with_snapshot_exports(wasm: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Go's scheduler loop. A restored `_start` guest continues here instead of `main`.
+fn resume_func_index(wasm: &[u8]) -> Option<u32> {
+    func_index_named(wasm, "wasm_pc_f_loop")
+}
+
+fn func_index_named(wasm: &[u8], want: &str) -> Option<u32> {
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        let Ok(payload) = payload else { return None };
+        let wasmparser::Payload::CustomSection(section) = payload else {
+            continue;
+        };
+        if section.name() != "name" {
+            continue;
+        }
+        let reader = wasmparser::BinaryReader::new(section.data(), section.data_offset());
+        let names = wasmparser::NameSectionReader::new(reader);
+        for part in names {
+            let Ok(wasmparser::Name::Function(map)) = part else {
+                continue;
+            };
+            for naming in map {
+                let Ok(naming) = naming else { continue };
+                if naming.name == want {
+                    return Some(naming.index);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Point Go's `wasm_pc_f_loop` at `net.ioPoller` so a restored guest can wait
+/// again. Pause leaves a PC that is not a live table slot.
+pub fn patch_go_resume_pc<T>(store: &mut Store<T>, instance: &Instance) -> Result<()> {
+    let Some(poller) = instance.get_func(&mut *store, "lacho_poller") else {
+        return Ok(());
+    };
+    let Some(table) = instance.get_table(&mut *store, "__indirect_function_table") else {
+        return Ok(());
+    };
+    let Some(spg) = instance.get_global(&mut *store, "__lacho_global_0") else {
+        return Ok(());
+    };
+    let raw = poller.to_raw(&mut *store) as usize;
+    let size = table.size(&store.as_context());
+    let mut pc_f = None;
+    for i in 0..size {
+        if let Some(Ref::Func(Some(f))) = table.get(&mut *store, i) {
+            if f.to_raw(&mut *store) as usize == raw {
+                pc_f = Some(i as u32);
+                break;
+            }
+        }
+    }
+    let Some(pc_f) = pc_f else {
+        bail!("ioPoller is not in the funcref table");
+    };
+    let Val::I32(sp) = spg.get(&mut *store) else {
+        return Ok(());
+    };
+    let addr = (sp as u32).saturating_sub(8) as usize;
+    if let Some(shared) = instance.get_shared_memory(&mut *store, "memory") {
+        let cells = shared.data();
+        if addr + 6 > cells.len() {
+            bail!("SP-8 is outside guest memory");
+        }
+        let mut patch = [0u8; 6];
+        patch[2..6].copy_from_slice(&pc_f.to_le_bytes());
+        // SAFETY: restore runs before any thread of this memory executes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(patch.as_ptr(), (cells.as_ptr() as *mut u8).add(addr), 6);
+        }
+        return Ok(());
+    }
+    let mem = instance
+        .get_memory(&mut *store, "memory")
+        .context("guest memory")?;
+    let data = mem.data_mut(&mut *store);
+    if addr + 6 > data.len() {
+        bail!("SP-8 is outside guest memory");
+    }
+    data[addr..addr + 2].copy_from_slice(&0u16.to_le_bytes());
+    data[addr + 2..addr + 6].copy_from_slice(&pc_f.to_le_bytes());
+    Ok(())
+}
+
+fn function_count(wasm: &[u8]) -> u32 {
+    let mut n = 0u32;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        let Ok(payload) = payload else { return n };
+        match payload {
+            wasmparser::Payload::ImportSection(reader) => {
+                for imp in reader.into_iter().flatten() {
+                    if matches!(imp.ty, wasmparser::TypeRef::Func(_)) {
+                        n += 1;
+                    }
+                }
+            }
+            wasmparser::Payload::FunctionSection(reader) => {
+                n = n.saturating_add(reader.count());
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let dig = Sha256::digest(bytes);
@@ -198,11 +445,55 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// Returns `(module, runtime_id)` where `runtime_id` is SHA-256 of prepared bytes.
 pub fn module_from_file(engine: &Engine, path: &Path) -> Result<(Module, String)> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let prepared = with_snapshot_exports(&bytes)
-        .with_context(|| format!("inject snapshot exports into {}", path.display()))?;
+    module_from_bytes(engine, &bytes)
+        .with_context(|| format!("compile wasm module {}", path.display()))
+}
+
+/// Compile `bytes` after injecting snapshot exports. `runtime_id` is the hash
+/// of the prepared module, so a patched Postgres image does not match a snap
+/// taken from a different `shared_buffers`.
+pub fn module_from_bytes(engine: &Engine, bytes: &[u8]) -> Result<(Module, String)> {
+    let prepared = with_snapshot_exports(bytes).context("inject snapshot exports")?;
     let runtime_id = sha256_hex(&prepared);
     let module = Module::from_binary(engine, &prepared)
-        .wt().with_context(|| format!("compile wasm module {}", path.display()))?;
+        .wt()
+        .context("compile wasm module")?;
+    Ok((module, runtime_id))
+}
+
+pub fn module_from_bytes_cached(
+    engine: &Engine,
+    bytes: &[u8],
+    cache: Option<&Path>,
+) -> Result<(Module, String)> {
+    let Some(cache) = cache else {
+        return module_from_bytes(engine, bytes);
+    };
+    let engine_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        engine.precompile_compatibility_hash().hash(&mut h);
+        h.finish()
+    };
+    const PREPARE_GEN: u32 = 2;
+    let stem = format!("{}-{engine_key:016x}-p{PREPARE_GEN}", sha256_hex(bytes));
+    let cwasm = cache.join(format!("{stem}.cwasm"));
+    let id_file = cache.join(format!("{stem}.id"));
+    if let (Ok(id), true) = (fs::read_to_string(&id_file), cwasm.is_file()) {
+        if let Ok(module) = unsafe { Module::deserialize_file(engine, &cwasm) } {
+            return Ok((module, id.trim().to_string()));
+        }
+    }
+    let (module, runtime_id) = module_from_bytes(engine, bytes)?;
+    if fs::create_dir_all(cache).is_ok() {
+        if let Ok(serialized) = module.serialize() {
+            let tmp = cache.join(format!("{stem}.{}.tmp", std::process::id()));
+            if fs::write(&tmp, serialized).is_ok() && fs::rename(&tmp, &cwasm).is_ok() {
+                let _ = fs::write(&id_file, &runtime_id);
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    }
     Ok((module, runtime_id))
 }
 
@@ -223,7 +514,9 @@ pub fn module_from_file_cached(
         engine.precompile_compatibility_hash().hash(&mut h);
         h.finish()
     };
-    let stem = format!("{}-{engine_key:016x}", sha256_hex(&bytes));
+    // Bump when `with_snapshot_exports` changes so old `.cwasm` is not reused.
+    const PREPARE_GEN: u32 = 2;
+    let stem = format!("{}-{engine_key:016x}-p{PREPARE_GEN}", sha256_hex(&bytes));
     let cwasm = cache.join(format!("{stem}.cwasm"));
     let id_file = cache.join(format!("{stem}.id"));
     if let (Ok(id), true) = (fs::read_to_string(&id_file), cwasm.is_file()) {
@@ -263,11 +556,24 @@ fn cancelled(flag: &AtomicBool) -> bool {
 
 /// Copy exported memories + mutable globals into a buffer. Does not touch disk.
 /// Checks `cancel` between chunks so inbound traffic can abort.
-pub fn dump<T>(
-    store: &mut Store<T>,
+pub fn dump<T: 'static>(
+    store: &mut impl AsContextMut<Data = T>,
     instance: &Instance,
     meta: &SnapshotMeta,
     cancel: &AtomicBool,
+) -> Result<DumpResult> {
+    dump_parts(store, instance, meta, cancel, true)
+}
+
+/// [`dump`], optionally without memories: an engine on the app's shared
+/// memory keeps only its globals, tables and fds; the bytes are in the app's
+/// image.
+pub fn dump_parts<T: 'static>(
+    store: &mut impl AsContextMut<Data = T>,
+    instance: &Instance,
+    meta: &SnapshotMeta,
+    cancel: &AtomicBool,
+    with_memory: bool,
 ) -> Result<DumpResult> {
     if cancelled(cancel) {
         return Ok(DumpResult::Cancelled);
@@ -280,39 +586,56 @@ pub fn dump<T>(
     out.extend_from_slice(&meta_bytes);
 
     let mut memories: Vec<(String, Memory)> = Vec::new();
+    let mut shared: Vec<(String, wasmtime::SharedMemory)> = Vec::new();
     let mut globals: Vec<(String, Global)> = Vec::new();
+    let mut tables: Vec<(String, Table)> = Vec::new();
+    let mut funcs: Vec<(String, Func)> = Vec::new();
     let exports: Vec<(String, Extern)> = instance
         .exports(&mut *store)
         .map(|e| (e.name().to_string(), e.into_extern()))
         .collect();
     for (name, ext) in exports {
         match ext {
-            Extern::Memory(m) => memories.push((name, m)),
-            Extern::Global(g) if g.ty(&*store).mutability() == Mutability::Var => {
+            Extern::Memory(m) if with_memory => memories.push((name, m)),
+            Extern::SharedMemory(m) if with_memory => shared.push((name, m)),
+            Extern::Table(t) => {
+                let ty = t.ty(&store.as_context());
+                let ht = ty.element().heap_type();
+                if ht.is_func() || ht.is_concrete_func() || ht.is_no_func() {
+                    tables.push((name, t));
+                }
+            }
+            Extern::Func(f) => funcs.push((name, f)),
+            Extern::Global(g) if g.ty(&store.as_context()).mutability() == Mutability::Var => {
                 globals.push((name, g));
             }
             _ => {}
         }
     }
+    let mut func_raw = HashMap::new();
+    for (name, f) in &funcs {
+        let Some(idx) = name.strip_prefix("__lacho_fn_") else {
+            continue;
+        };
+        let Ok(idx) = idx.parse::<u32>() else { continue };
+        func_raw.insert(f.to_raw(&mut *store) as usize, idx);
+    }
 
-    out.extend_from_slice(&(memories.len() as u32).to_le_bytes());
+    out.extend_from_slice(&((memories.len() + shared.len()) as u32).to_le_bytes());
     for (name, mem) in &memories {
-        if cancelled(cancel) {
+        let ctx = store.as_context();
+        let pages = mem.size(&ctx);
+        let data = mem.data(&ctx);
+        if !append_memory(&mut out, name, pages, data, cancel) {
             return Ok(DumpResult::Cancelled);
         }
-        append_str(&mut out, name);
-        let pages = mem.size(&*store);
-        let data = mem.data(&*store);
-        out.extend_from_slice(&pages.to_le_bytes());
-        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        let mut offset = 0usize;
-        while offset < data.len() {
-            if cancelled(cancel) {
-                return Ok(DumpResult::Cancelled);
-            }
-            let end = (offset + DUMP_CHUNK).min(data.len());
-            out.extend_from_slice(&data[offset..end]);
-            offset = end;
+    }
+    for (name, mem) in &shared {
+        // SAFETY: every store on this memory is parked (idle dump), so
+        // nothing writes while we read it.
+        let data = unsafe { std::slice::from_raw_parts(mem.data().as_ptr() as *const u8, mem.data().len()) };
+        if !append_memory(&mut out, name, mem.size(), data, cancel) {
+            return Ok(DumpResult::Cancelled);
         }
     }
 
@@ -325,7 +648,176 @@ pub fn dump<T>(
         append_val(&mut out, &g.get(&mut *store))?;
     }
 
+    out.extend_from_slice(&(tables.len() as u32).to_le_bytes());
+    for (name, table) in &tables {
+        if cancelled(cancel) {
+            return Ok(DumpResult::Cancelled);
+        }
+        append_str(&mut out, name);
+        let size = table.size(&store.as_context());
+        out.extend_from_slice(&size.to_le_bytes());
+        for i in 0..size {
+            let slot = match table.get(&mut *store, i) {
+                Some(Ref::Func(None)) | None => u32::MAX,
+                Some(Ref::Func(Some(f))) => func_raw
+                    .get(&(f.to_raw(&mut *store) as usize))
+                    .copied()
+                    .unwrap_or(u32::MAX),
+                Some(_) => u32::MAX,
+            };
+            out.extend_from_slice(&slot.to_le_bytes());
+        }
+    }
+
     Ok(DumpResult::Bytes(out))
+}
+
+/// Every byte of `page` is zero.
+fn all_zero(page: &[u8]) -> bool {
+    // SAFETY: any bytes are valid u128s; align_to splits off what is not aligned.
+    let (head, words, tail) = unsafe { page.align_to::<u128>() };
+    head.iter().all(|b| *b == 0) && words.iter().all(|w| *w == 0) && tail.iter().all(|b| *b == 0)
+}
+
+/// Runs of `data`'s non-zero pages, as (offset, length).
+fn nonzero_runs(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, page) in data.chunks(IMAGE_PAGE).enumerate() {
+        if all_zero(page) {
+            continue;
+        }
+        let at = i * IMAGE_PAGE;
+        match runs.last_mut() {
+            Some((start, len)) if *start + *len == at => *len += page.len(),
+            _ => runs.push((at, page.len())),
+        }
+    }
+    runs
+}
+
+/// One memory of an image: its size, then only its runs of non-zero pages.
+/// `false` when cancelled.
+fn append_memory(out: &mut Vec<u8>, name: &str, pages: u64, data: &[u8], cancel: &AtomicBool) -> bool {
+    if cancelled(cancel) {
+        return false;
+    }
+    append_str(out, name);
+    out.extend_from_slice(&pages.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    let runs = nonzero_runs(data);
+    out.extend_from_slice(&(runs.len() as u64).to_le_bytes());
+    for (at, len) in runs {
+        out.extend_from_slice(&(at as u64).to_le_bytes());
+        out.extend_from_slice(&(len as u64).to_le_bytes());
+        let mut offset = at;
+        while offset < at + len {
+            if cancelled(cancel) {
+                return false;
+            }
+            let end = (offset + DUMP_CHUNK).min(at + len);
+            out.extend_from_slice(&data[offset..end]);
+            offset = end;
+        }
+    }
+    true
+}
+
+/// Zero `dst`, writing only the pages that are not zero already.
+fn zero_pages(dst: &mut [u8]) {
+    for page in dst.chunks_mut(IMAGE_PAGE) {
+        if !all_zero(page) {
+            page.fill(0);
+        }
+    }
+}
+
+/// Zero `dst`, a range of the app's shared memory (anonymous pages of this
+/// process, page aligned), without backing it. Reading a page to see whether
+/// it is zero would back it.
+///
+/// On Linux the pages are dropped where they are: an anonymous page reads as
+/// zero again, and the memory stays the one mapping it was. Fresh zero pages
+/// mapped over the range, as on other systems, stay a mapping of their own
+/// there: a wake with 512 gaps made 1,024 mappings of 1, and a process may
+/// have 65,530.
+pub(crate) fn unback(dst: &mut [u8]) {
+    if dst.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `dst` is mapped, page aligned (wasm pages on a page-aligned
+        // base) and nothing runs on it.
+        let rc = unsafe { libc::madvise(dst.as_mut_ptr() as *mut libc::c_void, dst.len(), libc::MADV_DONTNEED) };
+        if rc == 0 {
+            return;
+        }
+        tracing::warn!("restore: drop pages: {}", std::io::Error::last_os_error());
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // SAFETY: `dst` is mapped, read-write, page aligned (wasm pages on
+        // a page-aligned base) and nothing runs on it during a restore.
+        let at = unsafe {
+            libc::mmap(
+                dst.as_mut_ptr() as *mut libc::c_void,
+                dst.len(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if at == dst.as_mut_ptr() as *mut libc::c_void {
+            return;
+        }
+        tracing::warn!("restore: map zero pages: {}", std::io::Error::last_os_error());
+    }
+    zero_pages(dst);
+}
+
+/// Keep huge pages off `dst`, the app's shared memory. Where the host turns
+/// them on for every mapping, reading one 64 KiB page of an image backs up
+/// to 2 MiB around it: a wake of 4 pages backed 41.
+fn no_huge_pages(dst: &mut [u8]) {
+    #[cfg(target_os = "linux")]
+    if !dst.is_empty() {
+        // SAFETY: advice on mapped memory; it changes no byte. A kernel
+        // built without huge pages refuses it, and has none to keep off.
+        unsafe { libc::madvise(dst.as_mut_ptr() as *mut libc::c_void, dst.len(), libc::MADV_NOHUGEPAGE) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dst;
+}
+
+/// Read one memory of an image into `dst` (the memory, at least `byte_len`
+/// long): every byte up to `byte_len` ends as the image has it.
+fn read_memory(f: &mut File, full: bool, byte_len: usize, dst: &mut [u8], name: &str, shared: bool) -> Result<()> {
+    let zero = if shared { unback } else { zero_pages };
+    if byte_len > dst.len() {
+        bail!("snapshot memory `{name}` is {byte_len} bytes but the instance has {}", dst.len());
+    }
+    if shared {
+        no_huge_pages(dst);
+    }
+    if full {
+        return f.read_exact(&mut dst[..byte_len]).with_context(|| format!("read memory `{name}`"));
+    }
+    let runs = read_u64(f)?;
+    let mut done = 0usize;
+    for _ in 0..runs {
+        let at = read_u64(f)? as usize;
+        let len = read_u64(f)? as usize;
+        let end = at.checked_add(len).filter(|end| *end <= byte_len && at >= done);
+        let Some(end) = end else {
+            bail!("snapshot memory `{name}`: run {at}+{len} outside {done}..{byte_len}");
+        };
+        zero(&mut dst[done..at]);
+        f.read_exact(&mut dst[at..end]).with_context(|| format!("read memory `{name}`"))?;
+        done = end;
+    }
+    zero(&mut dst[done..byte_len]);
+    Ok(())
 }
 
 /// Write a dumped image. Returns `false` if cancelled (tmp removed, `path` untouched).
@@ -370,7 +862,7 @@ pub fn peek_meta(path: &Path) -> Result<SnapshotMeta> {
     let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
-    if &magic != MAGIC {
+    if &magic != MAGIC && &magic != MAGIC_FULL {
         bail!("bad snapshot magic at {}", path.display());
     }
     let meta_len = read_u32(&mut f)? as usize;
@@ -385,7 +877,8 @@ pub fn restore<T>(store: &mut Store<T>, instance: &Instance, path: &Path) -> Res
     let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)?;
-    if &magic != MAGIC {
+    let full = &magic == MAGIC_FULL;
+    if &magic != MAGIC && !full {
         bail!("bad snapshot magic at {}", path.display());
     }
 
@@ -399,9 +892,18 @@ pub fn restore<T>(store: &mut Store<T>, instance: &Instance, path: &Path) -> Res
         let name = read_str(&mut f)?;
         let pages = read_u64(&mut f)?;
         let byte_len = read_u64(&mut f)? as usize;
-        let mut bytes = vec![0u8; byte_len];
-        f.read_exact(&mut bytes)?;
 
+        if let Some(mem) = instance.get_shared_memory(&mut *store, &name) {
+            let cur = mem.size();
+            if pages > cur {
+                mem.grow(pages - cur)
+                    .wt().with_context(|| format!("grow shared memory `{name}` to {pages} pages"))?;
+            }
+            // SAFETY: restore runs before any instance on this memory executes.
+            let dst = unsafe { std::slice::from_raw_parts_mut(mem.data().as_ptr() as *mut u8, mem.data().len()) };
+            read_memory(&mut f, full, byte_len, dst, &name, true)?;
+            continue;
+        }
         let mem = instance
             .get_memory(&mut *store, &name)
             .with_context(|| format!("snapshot memory `{name}` missing on instance"))?;
@@ -410,15 +912,7 @@ pub fn restore<T>(store: &mut Store<T>, instance: &Instance, path: &Path) -> Res
             mem.grow(&mut *store, pages - cur)
                 .wt().with_context(|| format!("grow memory `{name}` to {pages} pages"))?;
         }
-        let dst = mem.data_mut(&mut *store);
-        if bytes.len() > dst.len() {
-            bail!(
-                "snapshot memory `{name}` is {} bytes but instance only has {}",
-                bytes.len(),
-                dst.len()
-            );
-        }
-        dst[..bytes.len()].copy_from_slice(&bytes);
+        read_memory(&mut f, full, byte_len, mem.data_mut(&mut *store), &name, false)?;
         // Leave any grown-but-unused tail zeroed (grow already zeroes).
     }
 
@@ -439,6 +933,45 @@ pub fn restore<T>(store: &mut Store<T>, instance: &Instance, path: &Path) -> Res
             .with_context(|| format!("snapshot global `{name}` missing on instance"))?;
         g.set(&mut *store, val)
             .wt().with_context(|| format!("set global `{name}`"))?;
+    }
+
+    let mut table_len = [0u8; 4];
+    match f.read_exact(&mut table_len) {
+        Ok(()) => {
+            let table_count = u32::from_le_bytes(table_len) as usize;
+            for _ in 0..table_count {
+                let name = read_str(&mut f)?;
+                let size = read_u64(&mut f)?;
+                let table = instance
+                    .get_table(&mut *store, &name)
+                    .with_context(|| format!("snapshot table `{name}` missing on instance"))?;
+                let cur = table.size(&*store);
+                if size > cur {
+                    table
+                        .grow(&mut *store, size - cur, Ref::Func(None))
+                        .wt()
+                        .with_context(|| format!("grow table `{name}` to {size}"))?;
+                }
+                for i in 0..size {
+                    let idx = read_u32(&mut f)?;
+                    let val = if idx == u32::MAX {
+                        Ref::Func(None)
+                    } else {
+                        let fname = format!("__lacho_fn_{idx}");
+                        let f = instance.get_func(&mut *store, &fname).with_context(|| {
+                            format!("snapshot function `{fname}` missing on instance")
+                        })?;
+                        Ref::Func(Some(f))
+                    };
+                    table
+                        .set(&mut *store, i, val)
+                        .wt()
+                        .with_context(|| format!("set table `{name}`[{i}]"))?;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        Err(e) => return Err(e).context("read snapshot tables"),
     }
 
     Ok(meta)
@@ -470,6 +1003,42 @@ pub fn image_bytes_on_disk(durable_dir: &Path) -> u64 {
 /// Remove the guest image only. Addon images and data stay.
 pub fn invalidate_guest(durable_dir: &Path) -> Result<()> {
     let path = image_path(durable_dir, "guest");
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+/// Marks a set of images an app has already woken from.
+const SPENT: &str = "spent";
+
+/// The app is waking from its images. Its engines live in the memory image,
+/// and from here on their files move ahead of it: restoring these images a
+/// second time would take the databases back in time. Only a new set, written
+/// at the next sleep ([`mark_fresh`]), may be restored.
+pub fn mark_spent(durable_dir: &Path) -> Result<()> {
+    let path = durable_dir.join("image").join(SPENT);
+    let file = fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+    // Any way the host process ends is covered once the file exists. A power
+    // cut is covered once it is on disk, which must not hold the wake up.
+    crate::workers::Workers::shared().spawn(Box::new(move || {
+        let _ = file.sync_all();
+        if let Some(dir) = path.parent().and_then(|d| fs::File::open(d).ok()) {
+            let _ = dir.sync_all();
+        }
+    }));
+    Ok(())
+}
+
+/// The images under `durable_dir` were restored once already.
+pub fn is_spent(durable_dir: &Path) -> bool {
+    durable_dir.join("image").join(SPENT).exists()
+}
+
+/// A complete new set of images is in `image_dir`.
+pub fn mark_fresh(image_dir: &Path) -> Result<()> {
+    let path = image_dir.join(SPENT);
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -617,6 +1186,221 @@ mod tests {
     use super::*;
     use wasmtime::{Config, Engine, Linker, Store};
 
+    /// An app's module: a shared memory and a mutable global, both exported.
+    fn shared_app(pages: u32) -> (Store<()>, Instance, wasmtime::SharedMemory) {
+        static ENGINE: std::sync::OnceLock<(Engine, Module)> = std::sync::OnceLock::new();
+        let (engine, module) = ENGINE
+            .get_or_init(|| {
+                let mut config = Config::new();
+                config.wasm_threads(true);
+                config.shared_memory(true);
+                let engine = Engine::new(&config).unwrap();
+                let wasm = wat::parse_str(
+                    r#"(module
+                        (import "env" "memory" (memory 1 65536 shared))
+                        (export "memory" (memory 0))
+                        (global (export "g") (mut i32) (i32.const 0)))"#,
+                )
+                .unwrap();
+                let module = Module::from_binary(&engine, &wasm).unwrap();
+                (engine, module)
+            })
+            .clone();
+        let memory = wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(pages, 65536)).unwrap();
+        let mut store = Store::new(&engine, ());
+        let mut linker = Linker::new(&engine);
+        linker.define(&mut store, "env", "memory", memory.clone()).unwrap();
+        let instance = linker.instantiate(&mut store, &module).unwrap();
+        (store, instance, memory)
+    }
+
+    fn bytes_of(memory: &wasmtime::SharedMemory) -> &mut [u8] {
+        // SAFETY: tests only: nothing runs on the memory.
+        unsafe { std::slice::from_raw_parts_mut(memory.data().as_ptr() as *mut u8, memory.data().len()) }
+    }
+
+    fn image_of(store: &mut Store<()>, instance: &Instance) -> Vec<u8> {
+        match dump(store, instance, &SnapshotMeta::default(), never_cancel()).unwrap() {
+            DumpResult::Bytes(bytes) => bytes,
+            DumpResult::Cancelled => unreachable!(),
+        }
+    }
+
+    /// The same image in the format before (every byte), as old images on
+    /// disk have it.
+    fn full_image_of(store: &mut Store<()>, instance: &Instance, memory: &wasmtime::SharedMemory) -> Vec<u8> {
+        let mut out = MAGIC_FULL.to_vec();
+        let meta = serde_json::to_vec(&SnapshotMeta::default()).unwrap();
+        out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        out.extend_from_slice(&meta);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        append_str(&mut out, "memory");
+        out.extend_from_slice(&memory.size().to_le_bytes());
+        out.extend_from_slice(&(memory.data().len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes_of(memory));
+        out.extend_from_slice(&1u32.to_le_bytes());
+        append_str(&mut out, "g");
+        let g = instance.get_global(&mut *store, "g").unwrap();
+        append_val(&mut out, &g.get(&mut *store)).unwrap();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    /// Pages of `bytes` the kernel has in memory.
+    #[cfg(unix)]
+    fn resident_pages(bytes: &[u8]) -> usize {
+        // SAFETY: no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut vec = vec![0 as libc::c_char; bytes.len().div_ceil(page)];
+        // SAFETY: the range is mapped memory; `vec` has a byte per page.
+        let rc = unsafe { libc::mincore(bytes.as_ptr() as *mut libc::c_void, bytes.len(), vec.as_mut_ptr() as *mut _) };
+        assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+        vec.iter().filter(|b| **b & 1 != 0).count() * page / IMAGE_PAGE
+    }
+
+    /// Mappings of this process that hold a part of `bytes`.
+    #[cfg(target_os = "linux")]
+    fn mappings_of(bytes: &[u8]) -> usize {
+        let (lo, hi) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.len());
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                let range = line.split(' ').next().unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let start = usize::from_str_radix(start, 16).unwrap();
+                let end = usize::from_str_radix(end, 16).unwrap();
+                start < hi && end > lo
+            })
+            .count()
+    }
+
+    fn write_image_file(bytes: &[u8]) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile_dir();
+        let path = dir.join("app.snap");
+        std::fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    /// An image holds only the memory's non-zero pages, and restoring it over
+    /// a memory with other bytes in it gives back exactly the memory it was.
+    #[test]
+    fn an_image_holds_only_the_pages_that_are_not_zero() {
+        let (mut store, instance, memory) = shared_app(1024);
+        let data = bytes_of(&memory);
+        data[3 * IMAGE_PAGE + 17] = 1;
+        data[500 * IMAGE_PAGE..502 * IMAGE_PAGE].fill(7);
+        let last = data.len() - 1;
+        data[last] = 9;
+        instance.get_global(&mut store, "g").unwrap().set(&mut store, Val::I32(42)).unwrap();
+        let image = image_of(&mut store, &instance);
+        assert!(image.len() < 4 * IMAGE_PAGE + 4096, "image is {} bytes for 4 pages that are not zero", image.len());
+
+        // A memory with bytes of its own where the image has zeros.
+        let (mut store2, instance2, memory2) = shared_app(1024);
+        bytes_of(&memory2)[10 * IMAGE_PAGE..12 * IMAGE_PAGE].fill(5);
+        bytes_of(&memory2)[3 * IMAGE_PAGE] = 5;
+        let (dir, path) = write_image_file(&image);
+        restore(&mut store2, &instance2, &path).unwrap();
+        assert!(bytes_of(&memory2) == bytes_of(&memory), "restored memory differs");
+        assert_eq!(instance2.get_global(&mut store2, "g").unwrap().get(&mut store2).i32(), Some(42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Images written before (every byte) still restore.
+    #[test]
+    fn a_full_image_from_before_still_restores() {
+        let (mut store, instance, memory) = shared_app(64);
+        bytes_of(&memory)[5 * IMAGE_PAGE..5 * IMAGE_PAGE + 100].fill(3);
+        instance.get_global(&mut store, "g").unwrap().set(&mut store, Val::I32(7)).unwrap();
+        let image = full_image_of(&mut store, &instance, &memory);
+        let (mut store2, instance2, memory2) = shared_app(1);
+        let (dir, path) = write_image_file(&image);
+        restore(&mut store2, &instance2, &path).unwrap();
+        assert!(bytes_of(&memory2) == bytes_of(&memory));
+        assert_eq!(instance2.get_global(&mut store2, "g").unwrap().get(&mut store2).i32(), Some(7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A woken memory has only its image's pages in RAM; its zero pages stay
+    /// unbacked. The full format, for comparison, backs every page.
+    #[cfg(unix)]
+    #[test]
+    fn a_woken_memory_backs_only_the_pages_its_image_holds() {
+        // 64 MiB: enough pages to tell, light enough to run beside the
+        // timing tests of this binary.
+        let pages = 1024;
+        let (mut store, instance, memory) = shared_app(pages);
+        let data = bytes_of(&memory);
+        for page in [1usize, 2, 700, 1000] {
+            data[page * IMAGE_PAGE..(page + 1) * IMAGE_PAGE].fill(1);
+        }
+        let image = image_of(&mut store, &instance);
+        let full = full_image_of(&mut store, &instance, &memory);
+        let (dir, path) = write_image_file(&image);
+        let full_path = dir.join("full.snap");
+        std::fs::write(&full_path, &full).unwrap();
+
+        let (mut store2, instance2, memory2) = shared_app(1);
+        restore(&mut store2, &instance2, &path).unwrap();
+        let resident = resident_pages(bytes_of(&memory2));
+        let (mut store3, instance3, memory3) = shared_app(1);
+        restore(&mut store3, &instance3, &full_path).unwrap();
+        let resident_full = resident_pages(bytes_of(&memory3));
+        eprintln!("woken from {pages} pages with 4 not zero: {resident} pages resident; from the full format {resident_full}");
+        assert!(bytes_of(&memory2) == bytes_of(&memory));
+        assert!(resident <= 8, "{resident} of {pages} pages resident after a wake");
+        assert!(resident_full >= pages as usize / 2, "the full format backed only {resident_full} pages");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A woken memory is one mapping of the process, however many gaps its
+    /// image has. A process may have 65,530 mappings; a gap that stayed one
+    /// of its own would make every app awake cost hundreds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_woken_memory_stays_one_mapping() {
+        let pages = 1024;
+        let (mut store, instance, memory) = shared_app(pages);
+        let data = bytes_of(&memory);
+        // Every other page is not zero: 512 runs, 512 gaps.
+        for page in (0..pages as usize).step_by(2) {
+            data[page * IMAGE_PAGE] = 1;
+        }
+        let image = image_of(&mut store, &instance);
+        let (dir, path) = write_image_file(&image);
+
+        // A memory with bytes of its own in the gaps: every gap is replaced.
+        let (mut store2, instance2, memory2) = shared_app(pages);
+        bytes_of(&memory2).fill(5);
+        let before = mappings_of(bytes_of(&memory2));
+        restore(&mut store2, &instance2, &path).unwrap();
+        let after = mappings_of(bytes_of(&memory2));
+        eprintln!("woken with 512 gaps: {before} mappings before, {after} after");
+        assert!(bytes_of(&memory2) == bytes_of(&memory), "restored memory differs");
+        assert!(after <= before, "{after} mappings after a wake with 512 gaps, {before} before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_go_name_section_names_the_scheduler_loop() {
+        let wasm = std::env::var_os("LACHO_GO_WASM");
+        let Some(path) = wasm else { return };
+        let bytes = fs::read(path).unwrap();
+        let idx = resume_func_index(&bytes).expect("wasm_pc_f_loop");
+        assert!(idx < function_count(&bytes), "{idx}");
+        let prepared = with_snapshot_exports(&bytes).unwrap();
+        assert!(
+            prepared.windows(b"lacho_resume".len()).any(|w| w == b"lacho_resume"),
+            "idx={idx} funcs={}",
+            function_count(&bytes)
+        );
+        assert!(
+            prepared.windows(b"lacho_poller".len()).any(|w| w == b"lacho_poller"),
+            "net.ioPoller must be exported for idle resume"
+        );
+    }
+
     fn save<T>(store: &mut Store<T>, instance: &Instance, path: &Path, meta: &SnapshotMeta) {
         match dump(store, instance, meta, never_cancel()).unwrap() {
             DumpResult::Cancelled => unreachable!("never_cancel"),
@@ -647,7 +1431,59 @@ mod tests {
         assert!(module
             .exports()
             .any(|e| e.name() == "__indirect_function_table" && e.ty().table().is_some()));
+        assert!(module.exports().any(|e| e.name() == "__lacho_fn_0"));
         assert_eq!(with_snapshot_exports(&prepared).unwrap(), prepared);
+    }
+
+    #[test]
+    fn save_restore_includes_funcref_table() {
+        let raw = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (table 2 funcref)
+                (global (mut i32) (i32.const 0))
+                (func $a)
+                (func $b)
+                (elem (i32.const 0) $a))"#,
+        )
+        .unwrap();
+        let wasm = with_snapshot_exports(&raw).unwrap();
+        let engine = Engine::new(&Config::new()).unwrap();
+        let module = Module::from_binary(&engine, &wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let instance = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .unwrap();
+        let table = instance
+            .get_table(&mut store, "__indirect_function_table")
+            .expect("table");
+        let b = instance.get_func(&mut store, "__lacho_fn_1").unwrap();
+        table
+            .set(&mut store, 1, Ref::Func(Some(b)))
+            .unwrap();
+        let dir = tempfile_dir();
+        let path = dir.join("table.snap");
+        save(&mut store, &instance, &path, &SnapshotMeta::default());
+
+        let mut store2 = Store::new(&engine, ());
+        let instance2 = Linker::new(&engine)
+            .instantiate(&mut store2, &module)
+            .unwrap();
+        restore(&mut store2, &instance2, &path).unwrap();
+        let table2 = instance2
+            .get_table(&mut store2, "__indirect_function_table")
+            .unwrap();
+        let want = instance2
+            .get_func(&mut store2, "__lacho_fn_1")
+            .unwrap()
+            .to_raw(&mut store2) as usize;
+        match table2.get(&mut store2, 1) {
+            Some(Ref::Func(Some(f))) => {
+                assert_eq!(f.to_raw(&mut store2) as usize, want)
+            }
+            other => panic!("slot 1: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -712,6 +1548,7 @@ mod tests {
             deploy_id: "dep-1".into(),
             runtime_id: "abc123runtime".into(),
             labels: Default::default(),
+            file_table: Vec::new(),
         };
         save(&mut store, &instance, &path, &meta);
         let peeked = peek_meta(&path).unwrap();

@@ -6,52 +6,70 @@
 //! is irrelevant; the bytes say whether the host should answer with Postgres,
 //! Valkey, or fetch.
 
+//!
+//! Only the program is built against this. What Cargo builds for the build
+//! machine itself (a proc macro's dependencies, such as `sqlx`'s macros,
+//! which use Tokio's sockets) gets Tokio as it is.
+
+#[cfg(not(target_os = "wasi"))]
+pub use tokio_host::*;
+
+#[cfg(target_os = "wasi")]
 #[path = "classify.rs"]
 mod classify;
 
-mod thread_imp;
-
+#[cfg(target_os = "wasi")]
 mod host;
+#[cfg(target_os = "wasi")]
 mod park;
 
-#[cfg(feature = "net")]
+#[cfg(all(target_os = "wasi", feature = "net"))]
 mod tcp;
 
-#[cfg(feature = "rt")]
+#[cfg(all(target_os = "wasi", feature = "rt"))]
 mod builder;
-#[cfg(feature = "rt")]
+#[cfg(all(target_os = "wasi", feature = "rt"))]
 mod exec;
-#[cfg(feature = "rt")]
+#[cfg(all(target_os = "wasi", feature = "rt"))]
 mod file_host;
 
+#[cfg(target_os = "wasi")]
 pub use tokio_real::io;
 
-#[cfg(feature = "macros")]
+#[cfg(all(target_os = "wasi", feature = "macros"))]
 pub use tokio_real::{pin, select};
 
-#[cfg(feature = "macros")]
+#[cfg(all(target_os = "wasi", feature = "macros"))]
 #[doc(hidden)]
 pub mod macros {
     pub use tokio_real::macros::*;
 }
 
-#[cfg(feature = "macros")]
+#[cfg(all(target_os = "wasi", feature = "macros"))]
 pub use tokio_macros::main;
-#[cfg(feature = "macros")]
+#[cfg(all(target_os = "wasi", feature = "macros"))]
 pub use tokio_macros::test;
 
-#[cfg(feature = "rt")]
+#[cfg(all(target_os = "wasi", feature = "rt"))]
 pub use crate::exec::spawn;
-#[cfg(feature = "rt")]
-pub use tokio_real::task;
 
-#[cfg(feature = "sync")]
+/// Tokio's `task`, with the spawns and their handle from this executor: a
+/// task given to Tokio's own scheduler would never run, and
+/// `tokio::task::JoinHandle` has to be the type `tokio::spawn` returns.
+#[cfg(all(target_os = "wasi", feature = "rt"))]
+pub mod task {
+    pub use tokio_real::task::*;
+
+    pub use crate::exec::{spawn, spawn_blocking, JoinError, JoinHandle};
+}
+
+#[cfg(all(target_os = "wasi", feature = "sync"))]
 pub use tokio_real::sync;
 
-#[cfg(feature = "time")]
+#[cfg(all(target_os = "wasi", feature = "time"))]
 pub mod time;
 
-#[cfg(feature = "fs")]
+#[cfg(all(target_os = "wasi", feature = "fs"))]
 pub mod fs {
     use std::io;
     use std::path::{Path, PathBuf};
@@ -121,15 +139,15 @@ pub mod fs {
     }
 }
 
-#[cfg(feature = "rt")]
+#[cfg(all(target_os = "wasi", feature = "rt"))]
 pub mod runtime {
-    pub use tokio_real::runtime::Handle;
+    pub use tokio_real::runtime::{EnterGuard, RuntimeFlavor, TryCurrentError};
 
     pub use crate::builder::Builder;
-    pub use crate::exec::Runtime;
+    pub use crate::exec::{Handle, Runtime};
 }
 
-#[cfg(feature = "net")]
+#[cfg(all(target_os = "wasi", feature = "net"))]
 pub mod net {
-    pub use crate::tcp::{TcpListener, TcpSocket, TcpStream};
+    pub use crate::tcp::{lookup_host, TcpListener, TcpSocket, TcpStream, ToSocketAddrs};
 }

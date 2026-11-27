@@ -1,0 +1,1072 @@
+--- a/pglite-wasm/interactive_one.c
++++ b/pglite-wasm/interactive_one.c
+@@ -17,10 +17,19 @@
+ volatile int cma_rsize = 0;  // also defined in postgres.c for pqcomm
+ volatile bool sockfiles = false; // also defined in postgres.c for pqcomm
+ 
++#if defined(__wasi__)
++/* Lacho: the transfer zone is allocated on first use (pqcomm.c). */
++extern char *pgl_cma;
++extern int pgl_cma_bytes;
++extern void pgl_cma_init(void);
++extern void pgl_dispatch_signals(void);
++#include "port/pgl_backend.h"
++#endif
++
+ __attribute__((export_name("get_buffer_size")))
+ int
+ get_buffer_size(int fd) {
+-    return (CMA_MB * 1024 * 1024) / CMA_FD;
++    return pgl_cma_bytes / CMA_FD;
+ }
+ 
+ // TODO add query size
+@@ -28,7 +37,7 @@
+ int
+ get_buffer_addr(int fd) {
+ #if defined(__wasi__)
+-    extern char pgl_cma[];
++    pgl_cma_init();
+     return (int)(&pgl_cma[0]) + ( get_buffer_size(fd) *fd);
+ #else
+     return 1 + ( get_buffer_size(fd) *fd);
+@@ -292,8 +301,213 @@
+         pq_getbyte();
+     }
+     pq_endmsgread();
++}
++
++#if defined(__wasi__)
++#include "utils/guc_tables.h"
++
++/*
++ * Lacho: the settings of the startup packet (name, value, ...), as
++ * ProcessStartupPacket() keeps them in port->guc_options, applied once the
++ * client is authenticated. "options" is the command line switches.
++ */
++static List *pgl_startup_opts = NIL;
++
++/* The settings of this backend before any client changed them. */
++typedef struct PglBaseline
++{
++	char	   *name;
++	char	   *value;
++} PglBaseline;
++static PglBaseline *pgl_baseline = NULL;
++static int	pgl_nbaseline = 0;
++
++/* Read the startup packet: its settings, not who connects to what. */
++static void
++pgl_read_startup_packet(void)
++{
++	uint32		len_n;
++	int32		len;
++	int32		proto;
++	char	   *buf;
++	int			offset;
++
++	list_free_deep(pgl_startup_opts);
++	pgl_startup_opts = NIL;
++
++	pq_startmsgread();
++	if (pq_getbytes((char *) &len_n, 4) == EOF)
++	{
++		pq_endmsgread();
++		return;
++	}
++	len = (int32) pg_ntoh32(len_n);
++	if (len < 8 || len > MAX_STARTUP_PACKET_LENGTH)
++	{
++		pq_endmsgread();
++		return;
++	}
++	len -= 4;
++	buf = palloc0(len + 1);
++	if (pq_getbytes(buf, len) == EOF)
++	{
++		pq_endmsgread();
++		pfree(buf);
++		return;
++	}
++	/* What else came in this transfer, as discard_input() would read it. */
++	for (int i = len + 4; i < cma_rsize; i++)
++		pq_getbyte();
++	pq_endmsgread();
++
++	memcpy(&proto, buf, 4);
++	proto = (int32) pg_ntoh32(proto);
++	if (PG_PROTOCOL_MAJOR(proto) != 3)
++	{
++		pfree(buf);
++		return;
++	}
++	offset = 4;
++	while (offset < len)
++	{
++		char	   *name = buf + offset;
++		char	   *value;
++		int			valoffset;
++
++		if (*name == '\0')
++			break;
++		valoffset = offset + strlen(name) + 1;
++		if (valoffset >= len)
++			break;
++		value = buf + valoffset;
++		offset = valoffset + strlen(value) + 1;
++		/* One database and one user: those are not settings. */
++		if (strcmp(name, "database") == 0 || strcmp(name, "user") == 0 ||
++			strcmp(name, "replication") == 0 || strncmp(name, "_pq_.", 5) == 0)
++			continue;
++		{
++			MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
++
++			pgl_startup_opts = lappend(pgl_startup_opts, pstrdup(name));
++			pgl_startup_opts = lappend(pgl_startup_opts, pstrdup(value));
++			MemoryContextSwitchTo(old);
++		}
++	}
++	pfree(buf);
++}
++
++/* Inside a transaction: the reset values every client starts from. */
++static void
++pgl_note_baseline(bool am_superuser)
++{
++	struct config_generic **vars;
++	int			n;
++
++	if (pgl_baseline != NULL)
++		return;
++	vars = get_guc_variables(&n);
++	pgl_baseline = MemoryContextAllocZero(TopMemoryContext, Max(n, 1) * sizeof(PglBaseline));
++	for (int i = 0; i < n; i++)
++	{
++		struct config_generic *rec = vars[i];
++		const char *value;
++
++		if (rec->context < PGC_SU_BACKEND)
++			continue;			/* no client sets these */
++		if ((rec->flags & GUC_SUPERUSER_ONLY) && !am_superuser)
++			continue;			/* nor these, then */
++		value = GetConfigOptionResetString(rec->name);
++		if (value == NULL)
++			continue;
++		pgl_baseline[pgl_nbaseline].name = MemoryContextStrdup(TopMemoryContext, rec->name);
++		pgl_baseline[pgl_nbaseline].value = MemoryContextStrdup(TopMemoryContext, value);
++		pgl_nbaseline++;
++	}
++}
++
++/*
++ * The settings of the startup packet, as process_startup_options() applies
++ * them. As there, a bad one ends the connection (FATAL).
++ */
++static void
++pgl_apply_startup_options(void)
++{
++	sigjmp_buf *save = PG_exception_stack;
++	GucContext	gucctx;
++	ListCell   *lc;
++	bool		am_superuser;
++
++	if (pgl_startup_opts == NIL)
++		return;
++	/* As in InitPostgres(): an ERROR here is FATAL. */
++	PG_exception_stack = NULL;
++	StartTransactionCommand();
++	am_superuser = superuser();
++	gucctx = am_superuser ? PGC_SU_BACKEND : PGC_BACKEND;
++	pgl_note_baseline(am_superuser);
++
++	/* The command line switches first, then the settings. */
++	for (int pass = 0; pass < 2; pass++)
++	{
++		for (lc = list_head(pgl_startup_opts); lc != NULL;)
++		{
++			char	   *name = lfirst(lc);
++			char	   *value;
++
++			lc = lnext(pgl_startup_opts, lc);
++			value = lfirst(lc);
++			lc = lnext(pgl_startup_opts, lc);
++
++			if ((strcmp(name, "options") == 0) != (pass == 0))
++				continue;
++			if (pass == 0)
++			{
++				int			maxac = 2 + (strlen(value) + 1) / 2;
++				char	  **av = (char **) palloc(maxac * sizeof(char *));
++				int			ac = 0;
++
++				av[ac++] = "postgres";
++				pg_split_opts(av, &ac, value);
++				av[ac] = NULL;
++				(void) process_postgres_switches(ac, av, gucctx, NULL);
++			}
++			else
++				SetConfigOption(name, value, gucctx, PGC_S_CLIENT);
++		}
++	}
++	CommitTransactionCommand();
++	PG_exception_stack = save;
++	list_free_deep(pgl_startup_opts);
++	pgl_startup_opts = NIL;
+ }
+ 
++/*
++ * The client of this backend is gone: what it set at startup is undone, so
++ * the next one starts from the same settings (RESET goes back to them).
++ * Run after the session is reset, outside a transaction. 0 when a setting
++ * could not be put back.
++ */
++__attribute__((export_name("pgl_client_reset")))
++int
++pgl_client_reset(void)
++{
++	int			ok = 1;
++
++	for (int i = 0; i < pgl_nbaseline; i++)
++	{
++		struct config_generic *rec = find_option(pgl_baseline[i].name, false, true, LOG);
++
++		if (rec == NULL || rec->reset_source != PGC_S_CLIENT)
++			continue;
++		if (set_config_option(pgl_baseline[i].name, pgl_baseline[i].value,
++							  PGC_SU_BACKEND, PGC_S_CLIENT, GUC_ACTION_SET,
++							  true, LOG, false) <= 0)
++			ok = 0;
++	}
++	return ok;
++}
++#endif
++
+ void
+ startup_auth() {
+     /* code is in handshake/auth domain so read whole msg now */
+@@ -306,7 +520,11 @@
+         sf_connected++;
+         PDEBUG("# 273: sending auth request");
+         //ClientAuthentication(MyProcPort);
++#if defined(__wasi__)
++        pgl_read_startup_packet();
++#else
+         discard_input();
++#endif
+ 
+ ClientAuthInProgress = true;
+         md5Salt[0]=0x01;
+@@ -347,6 +565,9 @@
+         discard_input();
+     }
+     ClientAuthInProgress = false;
++#if defined(__wasi__)
++    pgl_apply_startup_options();
++#endif
+ 
+     {
+         StringInfoData buf;
+@@ -371,9 +592,65 @@
+ }
+ 
+ extern void pg_startcma();
++
++/*
++ * Lacho: what PostgresMain() does before each ReadyForQuery: the session's
++ * state goes to pg_stat_activity, and, outside a transaction, the
++ * statistics of what ran go to shared memory for the other backends to see.
++ * Too soon after the last flush (PGSTAT_MIN_INTERVAL) they wait for the
++ * next time it is idle: there is no idle timer here to flush them later.
++ * Before, this ran only at the start of a call that found ReadyForQuery
++ * still to send, which the end of every call had already sent: statistics
++ * never left an attached backend and it never showed as idle.
++ */
++static void
++pgl_going_idle(void)
++{
++#if defined(__wasi__)
++	if (IsAbortedTransactionBlockState())
++		pgstat_report_activity(STATE_IDLEINTRANSACTION_ABORTED, NULL);
++	else if (IsTransactionOrTransactionBlock())
++		pgstat_report_activity(STATE_IDLEINTRANSACTION, NULL);
++	else
++	{
++		(void) pgstat_report_stat(false);
++		pgstat_report_activity(STATE_IDLE, NULL);
++	}
++#endif
++}
+ 
++/* Lacho: the wire input of the call in progress. A backend that exits in the
++   middle of a call never reaches the close below: its exit hook closes it,
++   or its descriptor stays in the app's file table. */
++static FILE *pgl_wire_in = NULL;
++
++static void pgl_interactive_one(void);
++
++#if defined(__wasi__)
++static int
++pgl_interactive_one_call(void *arg)
++{
++    pgl_interactive_one();
++    return 0;
++}
++#endif
++
++/* One step of the wire loop: read, run, answer. An attached backend that
++ * exits in it (FATAL, terminate) ends the step there; nothing runs in it
++ * afterwards. */
+ __attribute__((export_name("interactive_one"))) void
+ interactive_one() {
++#if defined(__wasi__)
++    if (pgl_attached_backend && pgl_backend_state == 2)
++        return;
++    (void) pgl_host_call(pgl_interactive_one_call, NULL);
++#else
++    pgl_interactive_one();
++#endif
++}
++
++static void
++pgl_interactive_one(void) {
+     int	peek = -1;  /* preview of firstchar with no pos change */
+ 	int firstchar = 0;  /* character read from getc() */
+     bool pipelining = true;
+@@ -383,6 +660,12 @@
+     FILE *fp = NULL;
+     int packetlen;
+ 
++#if defined(__wasi__)
++    pgl_cma_init();
++    /* Lacho: what other backends sent while this one was idle (NOTIFY, a
++     * terminate, a cancel). The handlers only set flags. */
++    pgl_dispatch_signals();
++#endif
+     bool had_notification = notifyInterruptPending;
+     bool notified = false;
+     // send_ready_for_query = false;
+@@ -430,20 +713,13 @@
+ 	InvalidateCatalogSnapshotConditionally();
+ 
+ 	if (send_ready_for_query) {
+-
+-		if (IsAbortedTransactionBlockState()) {
+-			PDEBUG("@@@@ TODO 403: idle in transaction (aborted)");
++		if (!IsTransactionOrTransactionBlock() && notifyInterruptPending) {
++			ProcessNotifyInterrupt(false);
++			notified = true;
+ 		}
+-		else if (IsTransactionOrTransactionBlock()) {
+-			PDEBUG("@@@@ TODO 406: idle in transaction");
+-		} else {
+-			if (notifyInterruptPending) {
+-				ProcessNotifyInterrupt(false);
+-                notified = true;
+-            }
+-        }
+-        send_ready_for_query = false;
+-    }
++		pgl_going_idle();
++		send_ready_for_query = false;
++	}
+ // postgres.c 4627
+     DoingCommandRead = true;
+ 
+@@ -451,7 +727,6 @@
+     //  temp fix for -O0 but less efficient than literal
+     #define IO ((char *)(1+(int)cma_port))
+ #elif defined(__wasi__)
+-    extern char pgl_cma[];
+     #define IO (&pgl_cma[0])
+ #else
+     #define IO ((char *)(1))
+@@ -481,7 +756,7 @@
+         }
+     } else {
+         fp = fopen(PGS_IN, "r");
+-puts("# 475:" PGS_IN "\r\n");
++        pgl_wire_in = fp;
+         // read file in socket buffer for SocketBackend to consumme.
+         if (fp) {
+             fseek(fp, 0L, SEEK_END);
+@@ -540,7 +815,7 @@
+                 firstchar = peek;
+                 goto incoming;
+             } // wire msg
+-PDEBUG("# 507: NO DATA:" PGS_IN  "\n");
++PDEBUG("# 507: NO DATA\n");
+         } // fp data read
+ 
+         // is it REPL in cma ?
+@@ -649,6 +924,7 @@
+         if (pipelining) {
+             pipelining = pq_buffer_remaining_data()>0;
+             if (pipelining && send_ready_for_query) {
++                pgl_going_idle();
+                 ReadyForQuery(whereToSendOutput);
+                 send_ready_for_query = false;
+             }
+@@ -664,6 +940,7 @@
+ 
+             if (send_ready_for_query) {
+ //                PDEBUG("# 602: end packet - sending rfq\n");
++                pgl_going_idle();
+                 ReadyForQuery(DestRemote);
+                 //done at postgres.c 4623
+                 send_ready_for_query = false;
+@@ -697,7 +974,7 @@
+ 
+                 if (sockfiles) {
+ #if PGDEBUG
+-                    printf("# 675: client:ready -> read(%d) " PGS_OLOCK "->" PGS_OUT"\n", outb);
++                    printf("# 675: client:ready -> read(%d) %s->%s\n", outb, PGS_OLOCK, PGS_OUT);
+ #endif
+                     rename(PGS_OLOCK, PGS_OUT);
+                 }
+@@ -725,7 +1002,7 @@
+         if (SOCKET_DATA>0) {
+                 puts("# 686: socket has data");
+             if (sockfiles)
+-                printf("# 688: socket file not flushed -> read(%d) " PGS_OLOCK "->" PGS_OUT"\n", SOCKET_DATA);
++                printf("# 688: socket file not flushed -> read(%d) %s->%s\n", SOCKET_DATA, PGS_OLOCK, PGS_OUT);
+         } else {
+ // TODO: dedup 723
+             if (sockfiles) {
+@@ -742,6 +1019,7 @@
+     /* always FD CLEANUP */
+     if (fp) {
+         fclose(fp);
++        pgl_wire_in = NULL;
+         unlink(PGS_IN);
+     }
+ 
+@@ -764,7 +1042,6 @@
+  * Same contract as the host import: 0 ok, 2 = out too small (*n_out = need,
+  * caller retries with the same request and a bigger buffer; the reply is
+  * kept, the query does not run twice), -1 = bad args. */
+-extern char pgl_cma[];
+ static char *lacho_pending = NULL;
+ static int lacho_pending_len = 0;
+ static int lacho_pending_id = -1;
+@@ -796,6 +1073,7 @@
+         lacho_pending = NULL;
+     }
+     /* request + 2-byte gap must fit the CMA zone */
++    pgl_cma_init();
+     if (len + 2 >= get_buffer_size(0))
+         return -1;
+     use_wire(1);
+--- a/pglite-wasm/pg_main.c
++++ b/pglite-wasm/pg_main.c
+@@ -1,4 +1,15 @@
+ 
++/*
++ * Lacho: the first writable byte of the module. The linker lays out
++ * read-only data, then .data in link order, and this file is linked first,
++ * so everything a backend writes in its static memory starts here
++ * (pgl_private_start). The build checks this against the data segments.
++ */
++__attribute__((used)) int pgl_private_start_marker = 0x4c50;
++
++/* Lacho: the client of this backend sent Terminate (pg_proto.c). */
++int pgl_conn_closed = 0;
++
+ // for handling REVOKE exception in initdb
+ #if defined(__wasi__) || defined(__EMSCRIPTEN__)
+ #   define FIXME 1
+@@ -120,7 +131,10 @@
+ 
+ #include "./interactive_one.c"
+ 
++// Lacho: backends that attach to existing shared memory.
++#include "./pgl_attach.c"
+ 
++
+ static void
+ main_pre(int argc, char *argv[]) {
+ 
+@@ -242,6 +256,12 @@
+ 
+     /* enforce ? */
+     setenv("PGSYSCONFDIR", PREFIX, 1);
++    /* Lacho: nothing else sets it here (main.c does, in a real server). The
++     * leader is pid 1; pgl_attach gives the others slot + 1. Pid 0 would
++     * make a backend invisible to the others. */
++    MyProcPid = 1;
++    /* getpid() reads this; Postgres compares the two. */
++    setenv("WASIX_PID", "1", 1);
+     setenv("PGCLIENTENCODING", "UTF8", 1);
+ 
+     // default now is no repl loop
+@@ -355,11 +375,17 @@
+         // main_post();
+ #endif
+         setenv("PGUSER", PGUSER, 1);
++        /*
++         * Lacho: this run feeds initdb's SQL (system_functions.sql,
++         * system_views.sql, ...) with initdb's own settings: -O,
++         * search_path=pg_catalog and exit_on_error (WASM_PGOPTS). The
++         * backend's settings are put in place after the feed
++         * (RePostgresSingleUserMain).
++         */
+         char *single_argv[] = {
+             WASM_PREFIX "/bin/postgres",
+             "--single",
+-            "-d", "1",
+-            "-B", "16", "-S", "512", "-f", "siobtnmh",
++            "-B", "16", "-S", "512",
+             "-D", PGDATA,
+             "-F", "-O", "-j",
+             WASM_PGOPTS,
+@@ -378,14 +404,21 @@
+ 
+     main_post();
+ 
++    /*
++     * Lacho: a backend's settings, not initdb's: no -O (system tables stay
++     * protected), no -d (no DEBUG log, no connection log lines), no -f (the
++     * planner may use every plan type), errors stay errors.
++     */
+     char *single_argv[] = {
+         g_argv[0],
+         "--single",
+-        "-d", "1",
+-        "-B", "16", "-S", "512", "-f", "siobtnmh",
++        "-B", "16", "-S", "512",
+         "-D", PGDATA,
+-        "-F", "-O", "-j",
++        "-F", "-j",
+         WASM_PGOPTS,
++        "-c", "exit_on_error=false",
++        /* Lacho: a backend's default; pg_catalog is initdb's. */
++        "-c", "search_path=\"$user\", public",
+         getenv("PGDATABASE"),
+         NULL
+     };
+@@ -403,6 +436,10 @@
+ 
+   backend_started:;
+     IsPostmasterEnvironment = true;
++    /* Lacho: the settings attached backends start with. */
++    pgl_share_settings();
++    /* Lacho: other backends can signal and wake the leader from here on. */
++    pgl_backend_register();
+     if (TransamVariables->nextOid < ((Oid) FirstNormalObjectId)) {
+         /* IsPostmasterEnvironment is now true
+            these will be executed when required in varsup.c/GetNewObjectId
+@@ -466,7 +503,8 @@
+             g_argv[0],
+             "--boot",
+             "-D", PGDATA,
+-            "-d", "3",
++            /* Lacho: no "-d 3": in bootstrap it also sets client_min_messages,
++               which the first boot's backend then kept (DEBUG to every client). */
+             WASM_PGOPTS,
+             "-X", "1048576",
+             NULL
+--- a/pglite-wasm/pg_proto.c
++++ b/pglite-wasm/pg_proto.c
+@@ -313,6 +313,8 @@
+     PDEBUG("ERROR: more exits than connections");
+ }
+ PDEBUG("# 251:proc_exit/skip and repl stop"); //proc_exit(0);
++            /* Lacho: the host frees this backend for another connection. */
++            pgl_conn_closed = 1;
+             is_repl = false;
+             ignore_till_sync = false;
+             send_ready_for_query = false;
+--- a/pglite-wasm/pgl_mains.c
++++ b/pglite-wasm/pgl_mains.c
+@@ -168,6 +168,8 @@
+     PDEBUG("# 155: am_walsender == true");
+ //      BaseInit();
+ 
++    /* Lacho: timeouts work (deadlock, statement, lock). */
++    InitializeTimeouts();
+     InitPostgres(dbname, InvalidOid,	/* database to connect to */
+                  username, InvalidOid,	/* role to connect as */
+                  (!am_walsender) ? INIT_PG_LOAD_SESSION_LIBS : 0,
+@@ -243,6 +245,16 @@
+   interactive_file();
+   fclose(single_mode_feed);
+   single_mode_feed = NULL;
++
++  /*
++   * Lacho: initdb's SQL ran with initdb's settings; this backend goes on
++   * serving clients with a backend's (as the resume path starts with them,
++   * pg_main.c): system tables protected, errors not FATAL, the default
++   * search_path.
++   */
++  SetConfigOption("allow_system_table_mods", "off", PGC_POSTMASTER, PGC_S_ARGV);
++  SetConfigOption("exit_on_error", "off", PGC_POSTMASTER, PGC_S_ARGV);
++  SetConfigOption("search_path", "\"$user\", public", PGC_POSTMASTER, PGC_S_ARGV);
+ 
+ /*
+     while (repl) { interactive_file(); }
+@@ -362,6 +374,8 @@
+ 	 * it inside InitPostgres() instead.  In particular, anything that
+ 	 * involves database access should be there, not here.
+ 	 */
++	/* Lacho: timeouts work (deadlock, statement, lock). */
++	InitializeTimeouts();
+ 	InitPostgres(dbname, InvalidOid,	/* database to connect to */
+ 				 username, InvalidOid,	/* role to connect as */
+                  (!am_walsender) ? INIT_PG_LOAD_SESSION_LIBS : 0,
+--- a/pglite-wasm/pgl_attach.c
++++ b/pglite-wasm/pgl_attach.c
+@@ -0,0 +1,455 @@
++/*
++ * Lacho: more than one backend on one shared memory.
++ *
++ * The first backend (the leader, slot 0) starts with pgl_backend: it creates
++ * the shared memory segment (buffer pool, lock tables, PGPROC array) and
++ * runs StartupXLOG. Every later backend is a fresh process image that
++ * attaches with pgl_attach: it is handed the few pointers Postgres passes to
++ * a child under EXEC_BACKEND (PglBackendParams, read from the leader with
++ * pgl_backend_params), takes a PGPROC of its own, and re-runs the
++ * shared-structure setup in attach mode. Nothing is forked and nothing is
++ * copied from the leader.
++ */
++#include "port/pgl_backend.h"
++#include "storage/dsm.h"
++#include "storage/lwlock.h"
++#include "storage/pg_shmem.h"
++#include "storage/proc.h"
++#include "storage/shmem.h"
++#include "storage/spin.h"
++#include "utils/timeout.h"
++
++extern slock_t *ShmemLock;
++extern slock_t *ProcStructLock;
++extern PGPROC *AuxiliaryProcs;
++extern void pgl_attach_shmem_structs(void);
++extern void dsm_set_control_handle(dsm_handle h);
++extern void main_post();
++extern int	pgl_cma_bytes;
++extern char __heap_end;
++
++#define PGL_PARAMS_MAGIC 0x4C504742		/* "LPGB" */
++
++/* What a backend needs to find the shared memory. */
++typedef struct PglBackendParams
++{
++	uint32		magic;
++	void	   *shmem_seg;		/* PGShmemHeader */
++	slock_t    *shmem_lock;
++	PGSemaphore *spinlock_semas;
++	int			named_tranche_requests;
++	NamedLWLockTranche *named_tranches;
++	LWLockPadded *main_lwlocks;
++	slock_t    *proc_struct_lock;
++	PROC_HDR   *proc_global;
++	PGPROC	   *aux_procs;
++	PGPROC	   *prepared_procs;
++	int			max_backends;
++	TimestampTz start_time;
++} PglBackendParams;
++
++/* On the leader: fill *p. Returns its size. */
++__attribute__((export_name("pgl_backend_params")))
++int
++pgl_backend_params(PglBackendParams *p)
++{
++	p->magic = PGL_PARAMS_MAGIC;
++	p->shmem_seg = UsedShmemSegAddr;
++	p->shmem_lock = ShmemLock;
++	p->spinlock_semas = SpinlockSemaArray;
++	p->named_tranche_requests = NamedLWLockTrancheRequests;
++	p->named_tranches = NamedLWLockTrancheArray;
++	p->main_lwlocks = MainLWLockArray;
++	p->proc_struct_lock = ProcStructLock;
++	p->proc_global = ProcGlobal;
++	p->aux_procs = AuxiliaryProcs;
++	p->prepared_procs = PreparedXactProcs;
++	p->max_backends = MaxBackends;
++	p->start_time = PgStartTime;
++	return (int) sizeof(PglBackendParams);
++}
++
++/* This backend's slot in the PGPROC array, or -1 before it has one. */
++__attribute__((export_name("pgl_proc_number")))
++int
++pgl_proc_number(void)
++{
++	return MyProc ? (int) MyProcNumber : -1;
++}
++
++/* 0 not started, 1 running, 2 exited: the host must drop this instance. */
++__attribute__((export_name("pgl_state")))
++int
++pgl_state(void)
++{
++	return pgl_backend_state;
++}
++
++/*
++ * The private static range of this module: its writable data, C stack and
++ * first heap page. Every backend has it at these addresses; the host keeps
++ * the range of the backends that are not running elsewhere.
++ */
++__attribute__((export_name("pgl_private_start")))
++int
++pgl_private_start(void)
++{
++	return (int) &pgl_private_start_marker;
++}
++
++__attribute__((export_name("pgl_private_end")))
++int
++pgl_private_end(void)
++{
++	return (int) &__heap_end;
++}
++
++/* n pages of the memory for the host, never handed out again. 0: none. */
++__attribute__((export_name("pgl_pages")))
++int
++pgl_pages(int n)
++{
++	void	   *mem;
++
++	if (n <= 0)
++		return 0;
++	mem = pgl_grow((intptr_t) n * 65536);
++	return mem == (void *) -1 ? 0 : (int) mem;
++}
++
++/* Send a signal to the backend with this pid, from any backend. */
++__attribute__((export_name("pgl_signal")))
++int
++pgl_signal(int pid, int sig)
++{
++	return pgl_kill(pid, sig);
++}
++
++/*
++ * This backend runs on a stack the host gave it (it set __stack_pointer):
++ * stack depth is measured from there. Called on that stack, between two
++ * calls, before anything runs on it.
++ */
++__attribute__((export_name("pgl_stack_rebase")))
++void
++pgl_stack_rebase(void)
++{
++	(void) set_stack_base();
++}
++
++/*
++ * Where this backend counts what forbids handing its turn to another one in
++ * the middle of its work: LWLocks it holds (they hold off interrupts) and
++ * critical sections. The host reads both, in this backend's static memory,
++ * before it hands the turn over at a file call; it does not when either is
++ * above 0 (pgl_cfi_tick's rule).
++ */
++__attribute__((export_name("pgl_holdoff_count_at")))
++int
++pgl_holdoff_count_at(void)
++{
++	return (int) &InterruptHoldoffCount;
++}
++
++__attribute__((export_name("pgl_crit_section_count_at")))
++int
++pgl_crit_section_count_at(void)
++{
++	return (int) &CritSectionCount;
++}
++
++/* The pids told to terminate that have not run since (bit pid). */
++__attribute__((export_name("pgl_terminating")))
++int
++pgl_terminating_pids(void)
++{
++	return (int) pgl_terminating();
++}
++
++/*
++ * Between two messages, as a backend waiting for its client reads them: a
++ * cancel has no statement to cancel, a terminate ends the backend (its
++ * transaction is aborted, its locks and PGPROC go back). Returns its state
++ * (2 when it is gone). Other signals are handled when it runs next.
++ */
++static int
++pgl_idle_signals_call(void *arg)
++{
++	if (!pgl_attached_backend || pgl_backend_state != 1)
++		return pgl_backend_state;
++	pgl_dispatch_signals();
++	QueryCancelPending = false;
++	if (ProcDiePending)
++	{
++		pgStatSessionEndCause = DISCONNECT_KILLED;
++		proc_exit(1);
++	}
++	return pgl_backend_state;
++}
++
++__attribute__((export_name("pgl_idle_signals")))
++int
++pgl_idle_signals(void)
++{
++	int			state = pgl_host_call(pgl_idle_signals_call, NULL);
++
++	return state < 0 ? pgl_backend_state : state;
++}
++
++static int
++pgl_backend_exit_call(void *arg)
++{
++	if (pgl_attached_backend && pgl_backend_state == 1)
++		proc_exit(0);
++	return pgl_backend_state;
++}
++
++/*
++ * End this attached backend between two messages: abort its transaction,
++ * release its locks and its PGPROC. Returns its state (2 when it is gone).
++ */
++__attribute__((export_name("pgl_backend_exit")))
++int
++pgl_backend_exit(void)
++{
++	int			state = pgl_host_call(pgl_backend_exit_call, NULL);
++
++	return state < 0 ? pgl_backend_state : state;
++}
++
++/* The client of this backend sent Terminate since the last call. */
++__attribute__((export_name("pgl_take_closed")))
++int
++pgl_take_closed(void)
++{
++	int			closed = pgl_conn_closed;
++
++	pgl_conn_closed = 0;
++	return closed;
++}
++
++/*
++ * An attached backend exits (FATAL): hand the host what was written for the
++ * client, the reason included. The wire loop that would do it never returns.
++ */
++static void
++pgl_reply_on_exit(void)
++{
++	if (SOCKET_FILE)
++	{
++		fclose(SOCKET_FILE);
++		SOCKET_FILE = NULL;
++		SOCKET_DATA = 0;
++		rename(PGS_OLOCK, PGS_OUT);
++	}
++	if (pgl_wire_in)
++	{
++		fclose(pgl_wire_in);
++		pgl_wire_in = NULL;
++	}
++	unlink(PGS_IN);
++}
++
++const char *
++pgl_sock_path(int which)
++{
++	static char paths[4][64];
++	static const char *const tails[4] = {".lock.in", ".in", ".lock.out", ".out"};
++
++	if (paths[which][0] == '\0')
++	{
++		if (pgl_slot == 0)
++			snprintf(paths[which], sizeof(paths[which]),
++					 "/tmp/pglite/base/.s.PGSQL.5432%s", tails[which]);
++		else
++			snprintf(paths[which], sizeof(paths[which]),
++					 "/tmp/pglite/base/.s.PGSQL.5432-%d%s", pgl_slot, tails[which]);
++	}
++	return paths[which];
++}
++
++/* Written by the leader in the data directory, read by attached backends. */
++#define PGL_LEADER_SETTINGS "global/config_exec_params"
++
++/*
++ * The leader's settings for the backends that attach to it, as a postmaster
++ * writes them for its EXEC_BACKEND children: every attached backend runs
++ * with them, whatever the config files say by then.
++ */
++static void
++pgl_share_settings(void)
++{
++	char		cwd[MAXPGPATH];
++	bool		back = getcwd(cwd, sizeof(cwd)) != NULL;
++
++	if (chdir(DataDir) != 0)
++		elog(FATAL, "could not change directory to \"%s\": %m", DataDir);
++	write_nondefault_variables(PGC_POSTMASTER);
++	if (back && chdir(cwd) != 0)
++		elog(FATAL, "could not change directory to \"%s\": %m", cwd);
++}
++
++static void
++PglAttachSingleUserMain(int argc, char *argv[], const char *username,
++						const PglBackendParams *p)
++{
++	const char *dbname = NULL;
++
++	InitStandaloneProcess(argv[0]);
++	InitializeGUCOptions();
++	process_postgres_switches(argc, argv, PGC_POSTMASTER, &dbname);
++	if (dbname == NULL)
++		dbname = username;
++	/* The paths only: the settings are the leader's (below). */
++	pgl_settings_from_leader = true;
++	if (!SelectConfigFiles(userDoption, progname))
++		proc_exit(1);
++	checkDataDir();
++	ChangeToDataDir();
++	{
++		struct stat st;
++
++		if (stat(PGL_LEADER_SETTINGS, &st) != 0)
++			elog(FATAL, "attach: the leader's settings \"%s\" are missing: %m",
++				 PGL_LEADER_SETTINGS);
++	}
++	read_nondefault_variables();
++	/* No CreateDataDirLockFile: the leader holds the directory. */
++	LocalProcessControlFile(false);
++	process_shared_preload_libraries();
++	InitializeMaxBackends();
++	process_shmem_requests();
++	InitializeShmemGUCs();
++	InitializeWalConsistencyChecking();
++
++	if (MaxBackends != p->max_backends)
++		elog(FATAL, "attach: MaxBackends %d here, %d in shared memory",
++			 MaxBackends, p->max_backends);
++
++	/*
++	 * Attach instead of CreateSharedMemoryAndSemaphores(): first the pointers
++	 * that cannot be looked up, as restore_backend_variables() does.
++	 */
++	pgl_attached_backend = true;
++	UsedShmemSegAddr = p->shmem_seg;
++	InitShmemAccess(p->shmem_seg);
++	dsm_set_control_handle(((PGShmemHeader *) p->shmem_seg)->dsm_control);
++	ShmemLock = p->shmem_lock;
++	SpinlockSemaArray = p->spinlock_semas;
++	NamedLWLockTrancheRequests = p->named_tranche_requests;
++	NamedLWLockTrancheArray = p->named_tranches;
++	MainLWLockArray = p->main_lwlocks;
++	ProcStructLock = p->proc_struct_lock;
++	ProcGlobal = p->proc_global;
++	AuxiliaryProcs = p->aux_procs;
++	PreparedXactProcs = p->prepared_procs;
++	PgStartTime = p->start_time;
++
++	/* A PGPROC of our own from the shared free list (LWLocks need one). */
++	InitProcess();
++
++	/*
++	 * Local pointers to every shared structure. ShmemInitStruct() and
++	 * friends attach rather than create when IsUnderPostmaster is set.
++	 */
++	IsUnderPostmaster = true;
++	pgl_attach_shmem_structs();
++	IsUnderPostmaster = false;
++
++	/* Other backends can signal and wake this one from here on. */
++	pgl_backend_register();
++
++	SetProcessingMode(InitProcessing);
++	BaseInit();
++	InitializeTimeouts();
++
++	/* The cluster is up: with pgl_attached_backend set, InitPostgres runs no
++	 * StartupXLOG and registers no ShutdownXLOG. */
++	InitPostgres(dbname, InvalidOid, username, InvalidOid,
++				 (!am_walsender) ? INIT_PG_LOAD_SESSION_LIBS : 0, NULL);
++
++	if (PostmasterContext)
++	{
++		MemoryContextDelete(PostmasterContext);
++		PostmasterContext = NULL;
++	}
++	SetProcessingMode(NormalProcessing);
++	BeginReportingGUCOptions();
++	pgstat_report_connect(MyDatabaseId);
++
++	MessageContext = AllocSetContextCreate(TopMemoryContext, "MessageContext",
++										   ALLOCSET_DEFAULT_SIZES);
++	row_description_context = AllocSetContextCreate(TopMemoryContext,
++													"RowDescriptionContext",
++													ALLOCSET_DEFAULT_SIZES);
++	MemoryContextSwitchTo(row_description_context);
++	initStringInfo(&row_description_buf);
++	MemoryContextSwitchTo(TopMemoryContext);
++}
++
++/*
++ * Start this process image as backend `slot` (1, 2, ...) of a running
++ * cluster. main() and pgl_initdb() have run here; pgl_backend() has not.
++ * Returns the backend's PGPROC number.
++ */
++typedef struct PglAttachArgs
++{
++	const PglBackendParams *p;
++	int			slot;
++} PglAttachArgs;
++
++static int pgl_attach_call(void *arg);
++
++/* -1 when it could not start (a FATAL error ended it). */
++__attribute__((export_name("pgl_attach")))
++int
++pgl_attach(const PglBackendParams *p, int slot)
++{
++	PglAttachArgs args = {p, slot};
++
++	if (p->magic != PGL_PARAMS_MAGIC || slot <= 0)
++		return -1;
++	return pgl_host_call(pgl_attach_call, &args);
++}
++
++static int
++pgl_attach_call(void *arg)
++{
++	const PglBackendParams *p = ((PglAttachArgs *) arg)->p;
++	int			slot = ((PglAttachArgs *) arg)->slot;
++	char		pid[16];
++
++	pgl_slot = slot;
++	pgl_exit_hook = pgl_reply_on_exit;
++	/* The host reaches attached backends through files, not this buffer. */
++	pgl_cma_bytes = 65536;
++	/* The leader is pid 1, an attached backend its slot + 1. */
++	MyProcPid = slot + 1;
++	/* getpid() reads this; Postgres compares the two. */
++	snprintf(pid, sizeof(pid), "%d", MyProcPid);
++	setenv("WASIX_PID", pid, 1);
++
++	main_post();
++
++	char	   *single_argv[] = {
++		g_argv[0],
++		"--single",
++		"-B", "16", "-S", "512",
++		"-D", PGDATA,
++		"-F", "-j",
++		WASM_PGOPTS,
++		/* A backend's settings, as the leader's (pg_main.c). */
++		"-c", "exit_on_error=false",
++		/* A backend's default; pg_catalog is initdb's. */
++		"-c", "search_path=\"$user\", public",
++		getenv("PGDATABASE"),
++		NULL
++	};
++	int			single_argc = sizeof(single_argv) / sizeof(char *) - 1;
++
++	optind = 1;
++	setenv("PGUSER", PGUSER, 1);
++	PglAttachSingleUserMain(single_argc, single_argv, PGUSER, p);
++	IsPostmasterEnvironment = true;
++	return (int) MyProcNumber;
++}

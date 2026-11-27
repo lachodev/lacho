@@ -1,6 +1,7 @@
 //! Static output: precompressed `.br`/`.gz` sidecars and the route list the
 //! edge serves without waking the guest.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -163,9 +164,35 @@ pub async fn discover_static_routes(public_dir: &Path) -> anyhow::Result<Vec<Str
     Ok(routes)
 }
 
+/// Go/Mustache field markup (`{{ .Page }}`, `{{.CsrfToken}}`). A finished
+/// SPA shell does not have this. Vue `{{ msg }}` does not match.
+pub fn is_server_template(bytes: &[u8]) -> bool {
+    let text = std::str::from_utf8(bytes).unwrap_or("");
+    text.contains("{{.") || text.contains("{{ .")
+}
+
+/// Drop HTML the guest must render. A template `index.html` in `static/`
+/// would otherwise hide `/` from the guest.
+pub fn guest_static_files(dir: &Path, files: Vec<String>) -> HashSet<String> {
+    files
+        .into_iter()
+        .filter(|route| {
+            let lower = route.to_ascii_lowercase();
+            if !lower.ends_with(".html") && !lower.ends_with(".htm") {
+                return true;
+            }
+            let path = dir.join(route.trim_start_matches('/'));
+            match std::fs::read(&path) {
+                Ok(bytes) if is_server_template(&bytes) => false,
+                _ => true,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_hashed_name;
+    use super::{guest_static_files, is_hashed_name, is_server_template};
 
     #[test]
     fn hashed_names() {
@@ -174,5 +201,39 @@ mod tests {
         assert!(!is_hashed_name("/index.html"));
         assert!(!is_hashed_name("app-features.js"));
         assert!(!is_hashed_name("logo.png"));
+    }
+
+    #[test]
+    fn server_templates() {
+        assert!(is_server_template(br#"window.__PAGE_DATA__ = {{ .PageDataJSON }};"#));
+        assert!(is_server_template(b"<meta content=\"{{.CsrfToken}}\">"));
+        assert!(!is_server_template(b"<div id=\"root\"></div>"));
+        assert!(!is_server_template(b"<p>{{ msg }}</p>"));
+    }
+
+    #[test]
+    fn guest_drops_template_html() {
+        let dir = std::env::temp_dir().join(format!("lacho-tpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(
+            dir.join("index.html"),
+            "window.__PAGE_DATA__ = {{ .PageDataJSON }};",
+        )
+        .unwrap();
+        std::fs::write(dir.join("about.html"), "<h1>about</h1>").unwrap();
+        std::fs::write(dir.join("assets/app.js"), "ok").unwrap();
+        let files = guest_static_files(
+            &dir,
+            vec![
+                "/index.html".into(),
+                "/about.html".into(),
+                "/assets/app.js".into(),
+            ],
+        );
+        assert!(!files.contains("/index.html"));
+        assert!(files.contains("/about.html"));
+        assert!(files.contains("/assets/app.js"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

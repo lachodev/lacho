@@ -19,6 +19,74 @@ does not interpret addon-specific schemas.
 Postgres uses the same sibling slot and `addon_call` routing. The vendored
 `pglite.wasi` speaks libpglite (`pgl_initdb`); the host maps `wire` / `sql`.
 
+## One wasm (guest + engines in one module, one memory)
+
+Socket guests — Go, and normal Rust programs (a `src/main.rs` bin, built for
+`wasm32-wasip1-threads` with the tokio/socket2/libsqlite3 shims) — get the engines
+the app attached **linked into the guest module at deploy**
+(`crates/runtime/src/merge.rs` `prepare_shared_guest`). The module runs on one
+shared memory: the guest on its thread, each engine on a thread of its own, so a
+database call never blocks the app. The guest keeps its
+`lacho_host.{sqlite_exec,valkey_wire,postgres_wire}` calls; the host passes them
+to the engine's thread. Layout (`ENGINE_BAND`):
+
+| range | owner |
+|---|---|
+| `[0, 64 MiB)` | guest data, stack and initial heap |
+| `[64, 72) MiB` | SQLite (`lacho-sqlite.placed.wasm`) |
+| `[72, 80) MiB` | Valkey (`lacho-valkey.placed.wasm`) |
+| `[80 MiB, __heap_end)` | Postgres (`lacho-postgres.own.wasm`, our own build) |
+| after that | grown heaps (Go heap starts at the last engine's `__heap_end`) |
+
+Each engine is linked with `--import-memory --global-base=<slot> --initial-memory=<slot end>`
+so its libc heap never reaches the next slot. If any engine is not in its slot or the
+guest's memory reaches 64 MiB, **nothing** is merged and all engines stay siblings.
+
+```bash
+./build-placed.sh                  # SQLite + Valkey into their slots
+./postgres/build-pglite.sh         # our Postgres (Docker, wasi-sdk 25, ~20 min)
+./postgres/install-pglite.sh       # → .toolchain/lacho-postgres.own.wasm + pglite-own-prefix
+```
+
+Postgres is built from Electric's `pglite-build` tree with: a real CMA array
+(`pgl_cma`) instead of "memory address 1", an in-module `lacho_postgres_wire`
+export, and **real setjmp/longjmp** (`-mllvm -wasm-enable-sjlj -lsetjmp`, then
+`wasm-opt --translate-to-exnref` for Wasmtime's exception handling), so
+`elog(ERROR)` unwinds inside Postgres instead of trapping the module.
+
+Idle: the guest yields at its top-level wait (Go `lachoIdlePause`; Rust
+`lacho_host.pause` from the tokio shim's executor, resumed in `lacho_resume`),
+the host flushes the engines and writes one memory image with the WASI fd table
+and every funcref table; wake restores it and the engines resume as they were.
+
+The Go runtime is patched by overlay (`runtime/go`): `osinit` does not claim
+pages past the Go heap start, and every `mem_sbrk.go` path syncs `bloc` with the
+true memory end, so Go never hands out pages an engine grew.
+
+Merged engines keep their data dirs and mounts (`/sqlite`, `/valkey`,
+`/tmp/pglite/base`); their siblings are not opened for that app. Gateway,
+console and libSQL HTTP calls run inside the guest's `wait` on its own store.
+Before an idle dump the host flushes them (Valkey `save`, SQLite `checkpoint`,
+Postgres `CHECKPOINT`).
+
+## SQLite: several queries at once
+
+The database is in WAL mode with one primary connection and three read-only
+ones, each on a host thread of its own (`EnginePool` in
+`crates/runtime/src/addons/mod.rs`). A statement goes to a free reader first; it
+answers a plain read and declines everything else (writes, transactions, PRAGMAs,
+anything while the primary has an open transaction), which then runs on the
+primary. Readers never wait for a write and a write never waits for them.
+
+SQLite is built without threads, so the host runs one of its threads at a time
+(`addons/turns.rs`) and they hand over every 1,000 VM steps
+(`lacho_host.engine_yield`). A slow query shares the engine with the others
+instead of holding them up; it does not use a second core.
+
+The build turns WAL on for WASI (`sqlite-wal.sh`) and uses SQLite's `unix-excl`
+VFS, which keeps the wal-index on the heap, with file locks answered in process:
+this engine is the only one that opens the database.
+
 ## Resource accounting
 
 - Guest and addon execution are charged to the same per-request fuel budget.

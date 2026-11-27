@@ -25,6 +25,8 @@ pub struct Config {
     /// `open` lets any signed-in user create one. The other two leave that to the platform key.
     pub org_creation: String,
     pub github_app: crate::github_app::GithubAppConfig,
+    /// Outgoing mail (`[mail]`). Unset: sign-in links are not mailed.
+    pub mail: Option<crate::mail::Mailer>,
     /// Hashed static assets are uploaded here at deploy time.
     pub cdn: Option<crate::cdn::CdnConfig>,
     /// Where addon and platform backups are written. Unset means backup is off.
@@ -72,6 +74,17 @@ impl Config {
     /// Signed-in users may `POST /v1/orgs` and get a personal org on signup.
     pub fn users_may_create_orgs(&self) -> bool {
         self.org_creation == "open"
+    }
+
+    /// This server answers only on this machine or a test domain
+    /// (`localhost`, `*.localhost`, `*.test`, a loopback address): no one
+    /// else can reach it.
+    pub fn is_local(&self) -> bool {
+        let base = self.public_base.trim().trim_end_matches('.').to_ascii_lowercase();
+        base == "localhost"
+            || base.ends_with(".localhost")
+            || base.ends_with(".test")
+            || base.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 
     pub fn is_system_app(&self, app_id: &str) -> bool {

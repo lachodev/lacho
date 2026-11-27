@@ -18,7 +18,7 @@ type HostStatus = {
   org_creation?: string;
   tls?: string;
   listen?: { api?: string | null; http?: string | null; https?: string | null; redirect_https?: boolean };
-  builder?: { rust?: boolean; runtimes?: { id?: string; enabled?: boolean }[] };
+  builder?: { runtimes?: { id?: string; enabled?: boolean }[] };
   github_app?: { configured?: boolean; slug?: string | null };
   plugins?: string[];
   ui?: { slot?: string; source?: string }[];
@@ -166,6 +166,12 @@ export function HostPlugins() {
   );
 }
 
+function runtimeName(id?: string) {
+  if (id === "rust") return "Rust";
+  if (id === "go") return "Go";
+  return id || "—";
+}
+
 export function HostRuntimes() {
   const { status, error } = useOutletContext<HostCtx>();
   const runtimes = status?.builder?.runtimes ?? [];
@@ -181,7 +187,7 @@ export function HostRuntimes() {
           {runtimes.length ? (
             runtimes.map((runtime) => (
               <div key={runtime.id} className="flex items-center justify-between rounded-md border px-3 py-2">
-                <span className="font-mono text-xs">{runtime.id}</span>
+                <span className="text-sm">{runtimeName(runtime.id)}</span>
                 <span className="text-xs text-muted-foreground">{runtime.enabled ? "On" : "Off"}</span>
               </div>
             ))
@@ -216,6 +222,17 @@ export function HostConfig() {
           <Row label="HTTPS" value={listen?.https ?? ""} />
           <Row label="Redirect to HTTPS" value={listen ? (listen.redirect_https ? "Yes" : "No") : ""} />
           <Row label="TLS" value={status?.tls ?? ""} />
+          <Row
+            label="Runtimes"
+            value={
+              status
+                ? (status.builder?.runtimes ?? [])
+                    .filter((runtime) => runtime.enabled)
+                    .map((runtime) => runtimeName(runtime.id))
+                    .join(", ")
+                : ""
+            }
+          />
           <Row label="Addons" value={(status?.addons ?? []).join(", ")} />
           <Row label="Upload limit" value={status ? bytes(status.upload_max_bytes ?? 0) : ""} />
           <Row label="Sign in" value={status?.sign_in ?? ""} />

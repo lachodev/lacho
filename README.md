@@ -2,13 +2,13 @@
 
 Lacho runs apps, the public edge, the API, and the dashboard from one binary.
 
-An app is a WebAssembly guest. A Rust app uses the SDK and [axum](https://github.com/tokio-rs/axum). The edge sends `https://{app}.{public_base}` to that guest. SQLite, Postgres, and Valkey run beside the app as addons. The dashboard is itself an app, deployed from `dashboard/` on first start.
+An app is a WebAssembly guest. A Rust app uses the SDK and [axum](https://github.com/tokio-rs/axum). A Go app is a `go.mod` module. The edge sends `https://{app}.{public_base}` to that guest. Concurrent requests stay in flight: a wait on a file, a query, a fetch, or a sleep leaves the others running. SQLite, Postgres, and Valkey run beside the app as addons. The dashboard is itself an app, deployed from `dashboard/` on first start.
 
 GitHub is optional. Create an app and deploy a directory, or link a repository and deploy on push.
 
 ## Run
 
-The Rust toolchain is pinned in `rust-toolchain.toml` (1.99.0, target `wasm32-wasip1`).
+The Rust toolchain is pinned in `rust-toolchain.toml` (beta, targets `wasm32-wasip1` and `wasm32-wasip1-threads`). Set `[builder] go = true` to compile Go apps with the `go` binary on `PATH`.
 
 ```bash
 cargo run -p lacho -- serve
@@ -35,7 +35,8 @@ lacho mcp
 
 ```
 bin/            lacho binary
-crates/         runtime, edge, control plane, builder
+crates/         runtime, edge, control plane
+runtime/        Rust and Go compilers
 sdk/            guest SDK
 dashboard/      dashboard app
 addons/         sqlite, postgres, and valkey

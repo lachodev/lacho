@@ -32,12 +32,13 @@ function projectPath(path: string): string {
   return slash === -1 ? path : path.slice(slash + 1);
 }
 
-function dirChoices(files: File[], marker: string): string[] {
+function dirChoices(files: File[], ...markers: string[]): string[] {
   const dirs = new Set<string>();
   for (const file of files) {
     const path = projectPath((file.webkitRelativePath || file.name).replaceAll("\\", "/"));
-    const hit = path === marker || path.endsWith(`/${marker}`);
-    if (!hit || path.split("/").some((part) => DIR_SKIP.has(part))) continue;
+    if (path.split("/").some((part) => DIR_SKIP.has(part))) continue;
+    const marker = markers.find((m) => path === m || path.endsWith(`/${m}`));
+    if (!marker) continue;
     dirs.add(path.slice(0, Math.max(0, path.length - marker.length - 1)) || ".");
   }
   return [...dirs].filter((dir) => dir !== ".").sort();
