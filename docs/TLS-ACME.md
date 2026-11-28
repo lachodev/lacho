@@ -1,7 +1,7 @@
 # Personal production: Let’s Encrypt TLS
 
 Use this once you have a VPS (or home box) with a public IP and a domain you control.
-Full single-box runbook: [`GO_LIVE.md`](GO_LIVE.md).
+Full single-box runbook: [`GO_LIVE.md`](GO_LIVE.md). The `control`, `edge` and `orch` names below are from the earlier three-part setup; today they are one `lacho.toml` ([`PACKAGING.md`](PACKAGING.md)).
 
 ## Prerequisites
 
@@ -10,7 +10,7 @@ Full single-box runbook: [`GO_LIVE.md`](GO_LIVE.md).
    - Custom exact names: CNAME → `{app_id}.{public_base}` (HTTP-01).
    - Apex: ALIAS/flattening to `{app_id}.{public_base}` (HTTP-01; not an A record to our IP).
    - Customer wildcards (`*.shop.example.com`): traffic CNAME plus `_acme-challenge.{pattern}` CNAME to the ACME target shown in the dashboard (DNS-01).
-   - Platform wildcard: NS-delegate `acme.{public_base}` to this box, plus `_acme-challenge.{public_base}` CNAME (see [`GO_LIVE.md`](GO_LIVE.md) §6).
+   - Platform wildcard: NS-delegate `acme.{public_base}` to this box, plus `_acme-challenge.{public_base}` CNAME (see [`GO_LIVE.md`](GO_LIVE.md#dns)).
 2. **Ports** — `lacho-edge` must own public **:80** and **:443** (HTTP-01 + HTTPS). Control must own public **UDP/53** when `[tls.acme.dns].listen` is set.
 3. Matching **orch token** in control `[orch].shared_token` and edge `[orch].token` (edge dials control).
 

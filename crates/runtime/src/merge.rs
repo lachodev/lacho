@@ -1232,6 +1232,23 @@ pub fn has_merged_engine(wasm: &[u8], export: &str) -> bool {
 /// `LACHO_TOOLCHAIN`, else a `.toolchain` beside the binary or above it (a
 /// checkout), else the installed package's `addons` beside the binary's
 /// folder (`/opt/lacho/bin/lacho` and `/opt/lacho/addons`).
+/// What identifies the engine builds a guest is linked with: a hash of
+/// them. A guest linked somewhere else is taken as it is only when it was
+/// linked with the same ones.
+pub fn engines_id() -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    if let Some(tc) = find_toolchain() {
+        for name in ["lacho-sqlite.placed.wasm", "lacho-valkey.placed.wasm", POSTGRES_OWN_WASM] {
+            if let Ok(bytes) = std::fs::read(tc.join(name)) {
+                h.update(name.as_bytes());
+                h.update(Sha256::digest(&bytes));
+            }
+        }
+    }
+    hex::encode(h.finalize())
+}
+
 pub fn find_toolchain() -> Option<std::path::PathBuf> {
     if let Ok(path) = std::env::var("LACHO_TOOLCHAIN") {
         let path = std::path::PathBuf::from(path);

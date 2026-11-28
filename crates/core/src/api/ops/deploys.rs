@@ -167,24 +167,26 @@ async fn begin(
         server,
         ui,
     };
-    let (id, coalesced) = match db::insert_deploy(&core.db, &deploy_id, &app.app_id, label).await? {
+    match db::insert_deploy(&core.db, &deploy_id, &app.app_id, label).await? {
         InsertDeploy::AlreadyOpen(open) => {
             if let Some(dir) = job.prepared.filter(|_| !keep_prepared) {
                 let _ = tokio::fs::remove_dir_all(dir).await;
             }
-            (open.id, true)
+            Ok(Started {
+                deploy: db::get_deploy(&core.db, &open.id).await?,
+                coalesced: true,
+            })
         }
         InsertDeploy::Created => {
+            // The reply is the deploy as it was queued: read before the job
+            // starts, which may move it on at once.
+            let deploy = db::get_deploy(&core.db, &deploy_id).await?;
             core.events
                 .status(JobKind::Deploy, &deploy_id, &app.app_id, "queued");
             jobs::spawn_deploy(core.clone(), job);
-            (deploy_id, false)
+            Ok(Started { deploy, coalesced: false })
         }
-    };
-    Ok(Started {
-        deploy: db::get_deploy(&core.db, &id).await?,
-        coalesced,
-    })
+    }
 }
 
 pub(crate) async fn start(

@@ -205,6 +205,9 @@ async fn status(ctx: Ctx, _: NoInput) -> Result<Reply, ApiError> {
         "addons": ctx.core.runtime.addon_kinds(),
         "backup": ctx.core.config.backup_location(),
         "upload_max_bytes": c.max_upload_bytes,
+        // What `lacho build` builds a package for this server with.
+        "lacho": lacho_runtime::LACHO_BUILD,
+        "target": crate::package::host_target(),
         "setup_needed": !accounts::has_user(&ctx.core.db).await?,
         "sign_in": "magic_link",
         "plugins": ctx.core.surface.plugins,

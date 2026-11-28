@@ -1,4 +1,6 @@
+mod build;
 mod client;
+mod mcp;
 mod server;
 mod settings;
 
@@ -49,7 +51,8 @@ enum Command {
         #[arg(long)]
         data: Option<String>,
     },
-    /// Upload a directory and deploy it.
+    /// Upload a directory and deploy it. The server builds it, or, with
+    /// `--build-here`, this machine builds it and the server only installs it.
     Deploy {
         app: String,
         #[arg(default_value = ".")]
@@ -57,6 +60,25 @@ enum Command {
         /// Return once the deploy is queued.
         #[arg(long)]
         no_wait: bool,
+        /// Build here, for the server's CPU and the app's addons, and send
+        /// the built package: the server compiles nothing.
+        #[arg(long)]
+        build_here: bool,
+    },
+    /// Build an app here as a deploy builds it on the server, and pack it
+    /// for `lacho deploy` (a directory with `lacho-package.json`).
+    Build {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Where the package goes.
+        #[arg(long, default_value = "lacho-package")]
+        out: PathBuf,
+        /// Engines to link in, comma separated (sqlite,postgres,valkey).
+        #[arg(long, value_delimiter = ',')]
+        addons: Vec<String>,
+        /// CPU to compile for: x86_64, aarch64, or a target triple. Default: this machine.
+        #[arg(long)]
+        target: Option<String>,
     },
     /// Back up addon files for an app, or the platform database when no app is given.
     Backup {
@@ -101,6 +123,23 @@ fn return_freed_memory() {
     }
 }
 
+/// The build cache name for a project: its directory's name.
+fn app_name(dir: &std::path::Path) -> String {
+    dir.canonicalize()
+        .ok()
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "app".into())
+}
+
+/// `x86_64` and `aarch64` (or `arm64`) mean Linux on that CPU.
+fn triple(target: &str) -> String {
+    match target {
+        "x86_64" | "amd64" => "x86_64-unknown-linux-gnu".into(),
+        "aarch64" | "arm64" => "aarch64-unknown-linux-gnu".into(),
+        other => other.into(),
+    }
+}
+
 fn main() -> ExitCode {
     return_freed_memory();
     let cli = Cli::parse();
@@ -141,7 +180,15 @@ async fn run(cli: Cli) -> Result<bool> {
         settings::Settings::load(&settings::locate(cli.config.clone())?)
     };
     let command = cli.command.unwrap_or(Command::Serve);
+    // Builds use the [builder] of lacho.toml when there is one.
+    let config_path = cli.config.clone();
+    let local_settings = move || settings::locate(config_path.clone()).ok().and_then(|p| settings::Settings::load(&p).ok());
     match command {
+        Command::Build { dir, out, addons, target } => {
+            let app = app_name(&dir);
+            let args = build::BuildArgs { dir, out, addons, target: target.map(|t| triple(&t)), app };
+            build::build(&args, local_settings().as_ref()).await.map(|_| true)
+        }
         Command::Serve => server::serve(load()?).await.map(|_| true),
         Command::Migrate => {
             let s = load()?;
@@ -175,7 +222,7 @@ async fn run(cli: Cli) -> Result<bool> {
             let (url, token) = client_target(cli.url, cli.token, cli.config)?;
             let c = client::Client::new(&url, token)?;
             match client_cmd {
-                Command::Mcp => c.mcp_stdio().await.map(|_| true),
+                Command::Mcp => c.mcp_stdio(local_settings()).await.map(|_| true),
                 Command::Ops => {
                     for op in c.ops().await? {
                         println!(
@@ -196,7 +243,10 @@ async fn run(cli: Cli) -> Result<bool> {
                     }
                     Ok(true)
                 }
-                Command::Deploy { app, dir, no_wait } => c.deploy(&app, &dir, !no_wait).await,
+                Command::Deploy { app, dir, no_wait, build_here: false } => c.deploy(&app, &dir, !no_wait).await,
+                Command::Deploy { app, dir, no_wait, build_here: true } => {
+                    build::deploy_here(&c, &app, &dir, !no_wait, local_settings().as_ref(), None).await
+                }
                 Command::Backup { app, addon } => {
                     let mut args = serde_json::Map::new();
                     let name = if let Some(app) = app {
@@ -239,7 +289,7 @@ async fn run(cli: Cli) -> Result<bool> {
                 Command::Logs { app, limit, follow } => {
                     c.logs(&app, limit, follow).await.map(|_| true)
                 }
-                Command::Serve | Command::Migrate | Command::Check => unreachable!(),
+                Command::Serve | Command::Migrate | Command::Check | Command::Build { .. } => unreachable!(),
             }
         }
     }

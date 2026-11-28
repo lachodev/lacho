@@ -39,6 +39,31 @@ The box needs Node and a Rust toolchain on the service `PATH`. For Rust apps tha
 
 Go apps are off until `[builder]` names a Go: `go = true` and `go_bin = "/path/to/go/bin/go"`. A stock Go release works (tested with 1.26.10); the server patches the few runtime files it needs in an overlay at build time and stops with a message when a Go version's files do not look as expected. The dashboard and every app are built there on deploy.
 
+## Build here, run there
+
+A deploy builds the app on the server: Rust apps build their standard library from source, which needs a gigabyte or more of memory for a moment, and about 0.9 GB of disk per Rust app for the build cache. A small server can skip all of that: build on your machine and send the result.
+
+```bash
+lacho --url http://127.0.0.1:3001 deploy my-app ./my-app --build-here
+```
+
+`--build-here` asks the server for its Lacho version, its CPU and the app's addons, builds the app here exactly as a deploy there would (from a copy of the project), links the engines in, compiles it for the server's CPU, and uploads that package. The server installs it as it is: no Rust, Go or npm is needed there, and nothing is compiled. Over SSH, forward the API port first (`ssh -L 3001:127.0.0.1:3001 server`), or run `lacho mcp` on the server (`ssh server lacho mcp`).
+
+An AI client does the same through `lacho mcp` run on your machine: besides the server's tools it has `deploy_folder` (`app`, `dir`, `build_here`, default true), which builds the folder here and sends it. Point it at the server with a tunnel and the platform key:
+
+```json
+{ "command": "lacho", "args": ["--url", "http://127.0.0.1:3001", "mcp"], "env": { "LACHO_TOKEN": "<platform key>" } }
+```
+
+with `ssh -N -L 3001:127.0.0.1:3001 server` running. Only the platform key brings compiled code; with an organization key the server compiles the app itself, and needs the build tools for it.
+
+`lacho build ./my-app --addons postgres --target x86_64` makes the package alone (a directory with `lacho-package.json`); `lacho deploy my-app <that directory>` sends it.
+
+- A package runs only on the Lacho that built it: the server refuses one built by another version or commit.
+- The compiled code in a package runs as it is, so only the operator's platform key may deploy it. From anyone else the server drops the compiled code and compiles the app itself.
+- When the app's addons changed since the build, or the server's engine builds differ, the server links and compiles the app itself.
+- Source deploys work as before on a server that has the build tools.
+
 ## Mail
 
 Sign-in links go by mail through any provider that takes SMTP (Resend, Amazon SES, Postmark, Mailgun, SendGrid, a server of your own):

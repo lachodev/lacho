@@ -25,11 +25,15 @@ lacho check
 lacho ops
 lacho call apps.list org=acme
 lacho deploy my-app ./my-app
+lacho deploy my-app ./my-app --build-here
+lacho build ./my-app --addons postgres --target x86_64
 lacho logs my-app
 lacho mcp
 ```
 
-`lacho mcp` reads JSON-RPC on stdin and forwards it to `POST /v1/mcp`. The caller sends `Authorization: Bearer` with the platform key, a session, or an organization API key.
+`lacho deploy` uploads the folder and the server builds it. With `--build-here` this machine builds it for the server's CPU and the app's addons, and the server only installs it: a small server needs no compilers. `lacho mcp` run on your machine has the same as the tool `deploy_folder`. Server sizes, DNS and the rest of going live: [`docs/GO_LIVE.md`](docs/GO_LIVE.md); install, mail and backups: [`docs/PACKAGING.md`](docs/PACKAGING.md).
+
+`lacho mcp` reads JSON-RPC on stdin and forwards it to `POST /v1/mcp`; `deploy_folder` it answers itself, since the folder is on this machine. The caller sends `Authorization: Bearer` with the platform key, a session, or an organization API key.
 
 ## Layout
 

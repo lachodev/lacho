@@ -65,7 +65,7 @@ pub struct Manifest {
 }
 
 /// Static-serving options recorded with a deploy.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DeployOptions {
     #[serde(default)]
     pub spa: bool,
@@ -127,10 +127,11 @@ pub(crate) fn install(
 
     let built = (|| -> Result<Manifest> {
         let guest_src = stage.join("guest.wasm");
-        let guest = if guest_src.is_file() {
-            Some(compile_guest(engine, linker, &guest_src, &release, attached)?)
-        } else {
-            None
+        let guest = match take_built(engine, linker, stage, &release, attached)? {
+            Some(guest) => Some(guest),
+            None if guest_src.is_file() => Some(compile_guest(engine, linker, &guest_src, &release, attached)?),
+            None if stage.join(GUEST_RAW).is_file() => Some(compile_guest(engine, linker, &stage.join(GUEST_RAW), &release, attached)?),
+            None => None,
         };
         let vfs_chunks = move_dir(&stage.join("vfs-chunks"), &release.join("vfs-chunks"))?;
         if vfs_chunks && !release.join("vfs-chunks/index.json").is_file() {
@@ -207,23 +208,15 @@ fn is_component(wasm: &[u8]) -> bool {
     wasm.len() >= 8 && wasm[..4] == *b"\0asm" && wasm[4..8] == [0x0d, 0x00, 0x01, 0x00]
 }
 
-fn compile_raw(
-    engine: &Engine,
-    linker: &Linker<HostState>,
-    raw: Vec<u8>,
-    release: &Path,
-    attached: &[String],
-) -> Result<GuestManifest> {
-    if is_component(&raw) {
+/// The guest as it runs: the engines in `attached` linked in, on the app's
+/// shared memory, with the exports an image needs.
+fn prepare_raw(raw: &[u8], attached: &[String]) -> Result<Vec<u8>> {
+    if is_component(raw) {
         bail!("guest.wasm is a WASI component; Lacho runs core wasm modules (wasm32-wasip1)");
     }
-    let mut attached: Vec<String> = attached.to_vec();
-    attached.sort();
-    attached.dedup();
-    fs::write(release.join(GUEST_RAW), &raw)?;
-    fs::write(release.join(MERGED_FOR), serde_json::to_vec(&attached)?)?;
+    let raw = raw.to_vec();
     let stitched = match crate::merge::find_toolchain() {
-        Some(tc) => crate::merge::prepare_shared_guest(&raw, &tc, &attached)
+        Some(tc) => crate::merge::prepare_shared_guest(&raw, &tc, attached)
             .with_context(|| format!("prepare shared-memory guest from {}", tc.display()))?,
         None => {
             if !attached.is_empty() {
@@ -239,7 +232,27 @@ fn compile_raw(
     } else {
         stitched
     };
-    let prepared = snapshot::with_snapshot_exports(&stitched).context("prepare guest module")?;
+    snapshot::with_snapshot_exports(&stitched).context("prepare guest module")
+}
+
+fn sorted(attached: &[String]) -> Vec<String> {
+    let mut attached = attached.to_vec();
+    attached.sort();
+    attached.dedup();
+    attached
+}
+
+fn compile_raw(
+    engine: &Engine,
+    linker: &Linker<HostState>,
+    raw: Vec<u8>,
+    release: &Path,
+    attached: &[String],
+) -> Result<GuestManifest> {
+    let attached = sorted(attached);
+    let prepared = prepare_raw(&raw, &attached)?;
+    fs::write(release.join(GUEST_RAW), &raw)?;
+    fs::write(release.join(MERGED_FOR), serde_json::to_vec(&attached)?)?;
     let module = Module::from_binary(engine, &prepared).wt().context("compile guest module")?;
     guest::validate_module(linker, &module)?;
     let runtime_id = hex::encode(Sha256::digest(&prepared));
@@ -252,6 +265,84 @@ fn compile_raw(
         runtime_id,
         wasm_bytes: prepared.len() as u64,
     })
+}
+
+/// A guest built somewhere else ([`package_guest`]): its linked module and,
+/// when `native` is set, its compiled code, taken as they are when they were
+/// linked for the app's engines and compiled for this server. `None` when
+/// they were not: the server links and compiles it again.
+///
+/// Compiled code runs as it is, so only the operator's deploys may bring it
+/// (the upload drops it otherwise).
+fn take_built(
+    engine: &Engine,
+    linker: &Linker<HostState>,
+    stage: &Path,
+    release: &Path,
+    attached: &[String],
+) -> Result<Option<GuestManifest>> {
+    let (prepared, raw, merged, native) =
+        (stage.join(BUILT_GUEST), stage.join(GUEST_RAW), stage.join(MERGED_FOR), stage.join("guest.cwasm"));
+    if !prepared.is_file() || !raw.is_file() || !merged.is_file() {
+        return Ok(None);
+    }
+    let linked_for: Vec<String> = serde_json::from_slice(&fs::read(&merged)?).context("read merged.json")?;
+    let engines = fs::read_to_string(stage.join(ENGINES_ID)).unwrap_or_default();
+    if engines.trim() != crate::merge::engines_id() {
+        tracing::info!("built guest was linked with other engine builds than this server's: linking it again here");
+        return Ok(None);
+    }
+    if linked_for != sorted(attached) {
+        tracing::info!("built guest was linked for {linked_for:?}, the app has {attached:?}: linking it again here");
+        return Ok(None);
+    }
+    let bytes = fs::read(&prepared)?;
+    let module = if native.is_file() {
+        // SAFETY: compiled code only reaches a stage from the operator (the
+        // upload removes it for anyone else); Wasmtime refuses code compiled
+        // by another version, configuration or CPU.
+        match unsafe { Module::deserialize_file(engine, &native) } {
+            Ok(m) => Some(m),
+            Err(e) => {
+                tracing::info!("built guest's compiled code does not fit this server ({e:#}): compiling it here");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let module = match module {
+        Some(m) => m,
+        None => Module::from_binary(engine, &bytes).wt().context("compile guest module")?,
+    };
+    guest::validate_module(linker, &module)?;
+    fs::copy(&raw, release.join(GUEST_RAW))?;
+    fs::copy(&merged, release.join(MERGED_FOR))?;
+    fs::write(release.join("guest.wasm"), &bytes)?;
+    fs::write(release.join("guest.cwasm"), module.serialize().wt().context("serialize compiled guest")?)?;
+    Ok(Some(GuestManifest {
+        runtime_id: hex::encode(Sha256::digest(&bytes)),
+        wasm_bytes: bytes.len() as u64,
+    }))
+}
+
+/// A linked guest in a built package (`lacho build`), beside `guest.raw.wasm`.
+pub const BUILT_GUEST: &str = "guest.linked.wasm";
+/// The engine builds a packaged guest was linked with ([`crate::merge::engines_id`]).
+const ENGINES_ID: &str = "engines.id";
+
+/// Link `raw` for `attached` and compile it for `engine`'s target, into
+/// `out`, as a deploy on the server would: what `lacho build` packs.
+pub fn package_guest(engine: &Engine, raw: &[u8], attached: &[String], out: &Path) -> Result<()> {
+    let attached = sorted(attached);
+    let prepared = prepare_raw(raw, &attached)?;
+    let native = engine.precompile_module(&prepared).wt().context("compile guest module")?;
+    fs::write(out.join(GUEST_RAW), raw)?;
+    fs::write(out.join(MERGED_FOR), serde_json::to_vec(&attached)?)?;
+    fs::write(out.join(BUILT_GUEST), &prepared)?;
+    fs::write(out.join("guest.cwasm"), native)?;
+    fs::write(out.join(ENGINES_ID), crate::merge::engines_id())?;
+    Ok(())
 }
 
 /// Re-link the current release's guest when the app's attached addons changed
@@ -475,6 +566,57 @@ mod tests {
             app.join("releases/d2").exists(),
             "one previous release is kept"
         );
+        fs::remove_dir_all(app).unwrap();
+    }
+
+    /// A guest with the exports an SDK guest has; `tag` names one more.
+    fn sdk_guest(tag: &str) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(module (memory (export "memory") 1)
+                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
+                (func (export "lacho_start")) (func (export "lacho_wake")) (func (export "lacho_cancel"))
+                (func (export "{tag}")))"#
+        ))
+        .unwrap()
+    }
+
+    /// A package built for this server is installed with its compiled code
+    /// as it is: nothing is compiled. One built for another CPU, or with
+    /// code that does not load, is compiled here instead.
+    #[test]
+    fn a_built_package_is_installed_without_compiling() {
+        let (engine, linker) = engine_and_linker();
+        let app = tmp("built");
+        let stage = app.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        package_guest(&engine, &sdk_guest("built_a"), &[], &stage).unwrap();
+        assert!(stage.join(BUILT_GUEST).is_file() && stage.join("guest.cwasm").is_file());
+        // The compiled code of another module stands in for the package's:
+        // what is installed is that code, so it was not compiled again.
+        let other = engine.precompile_module(&sdk_guest("built_b")).unwrap();
+        fs::write(stage.join("guest.cwasm"), other).unwrap();
+        install(&engine, &linker, &app, "d1", &stage, &DeployOptions::default(), &[]).unwrap();
+        let installed = load_module(&engine, &app).unwrap();
+        assert!(installed.get_export("built_b").is_some(), "the package's compiled code was taken as it is");
+
+        // Built for the other CPU: compiled here, from the package's module.
+        let other_cpu = if cfg!(target_arch = "x86_64") { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" };
+        let cross = crate::build_engine_for(1, Some(other_cpu)).unwrap();
+        let stage = app.join("stage2");
+        fs::create_dir_all(&stage).unwrap();
+        package_guest(&cross, &sdk_guest("built_c"), &[], &stage).unwrap();
+        install(&engine, &linker, &app, "d2", &stage, &DeployOptions::default(), &[]).unwrap();
+        let installed = load_module(&engine, &app).unwrap();
+        assert!(installed.get_export("built_c").is_some());
+
+        // Linked for other engines than the app has: linked and compiled here.
+        let stage = app.join("stage3");
+        fs::create_dir_all(&stage).unwrap();
+        package_guest(&engine, &sdk_guest("built_d"), &[], &stage).unwrap();
+        fs::write(stage.join(MERGED_FOR), br#"["valkey"]"#).unwrap();
+        fs::write(stage.join("guest.cwasm"), b"not compiled code").unwrap();
+        install(&engine, &linker, &app, "d3", &stage, &DeployOptions::default(), &[]).unwrap();
+        assert!(load_module(&engine, &app).unwrap().get_export("built_d").is_some());
         fs::remove_dir_all(app).unwrap();
     }
 

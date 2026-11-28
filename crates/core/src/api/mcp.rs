@@ -37,8 +37,9 @@ GitHub repo (owner/name or a github.com URL), branch, and directory. apps_unlink
 removes it. apps_get includes snapshot: true when a folder upload is stored.
 
 A deploy with no source fetches the linked repo. source type snapshot builds that stored \
-folder. Shipping a new folder is not a tool: the same key runs `lacho deploy <app> <directory>` \
-or POSTs a .tar.gz to /v1/apps/<app>/deploys/upload. That stores one snapshot, clears a linked \
+folder. Through `lacho mcp` on your machine, deploy_folder ships a folder of that machine \
+(built there by default, so the server compiles nothing); without it the same key runs \
+`lacho deploy <app> <directory>` or POSTs a .tar.gz to /v1/apps/<app>/deploys/upload. That stores one snapshot, clears a linked \
 repo, and builds. The next snapshot deploy builds it again until a new upload replaces it.
 ";
 

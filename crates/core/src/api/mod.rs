@@ -439,6 +439,9 @@ async fn upload_deploy(
                 return Err(ApiError::bad_request(format!("invalid archive: {e:#}")));
             }
         };
+        if !ctx.is_platform() {
+            crate::package::drop_native(&dir);
+        }
         let label = format!("upload ({files} files)");
         let _guard = ctx.core.build_lock.clone().lock_owned().await;
         let snapshot = match ctx

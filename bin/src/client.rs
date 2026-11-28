@@ -5,8 +5,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use reqwest::{Method, StatusCode};
-use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use serde_json::{Map, Value};
 
 pub struct Client {
     http: reqwest::Client,
@@ -26,7 +25,7 @@ impl Client {
         })
     }
 
-    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let req = self.http.request(method, format!("{}{path}", self.base));
         match &self.token {
             Some(t) => req.bearer_auth(t),
@@ -34,7 +33,7 @@ impl Client {
         }
     }
 
-    async fn send(&self, req: reqwest::RequestBuilder) -> Result<(StatusCode, Value)> {
+    pub(crate) async fn send(&self, req: reqwest::RequestBuilder) -> Result<(StatusCode, Value)> {
         let resp = req
             .send()
             .await
@@ -117,6 +116,12 @@ impl Client {
 
     /// Upload `dir` as a .tar.gz deploy and follow it to the end.
     pub async fn deploy(&self, app: &str, dir: &Path, follow: bool) -> Result<bool> {
+        self.deploy_into(app, dir, follow, None).await
+    }
+
+    /// [`Self::deploy`], with the deploy's log lines kept in `lines` instead
+    /// of printed (MCP speaks on stdout).
+    pub async fn deploy_into(&self, app: &str, dir: &Path, follow: bool, mut lines: Option<&mut Vec<String>>) -> Result<bool> {
         let archive = tokio::task::spawn_blocking({
             let dir = dir.to_path_buf();
             move || pack(&dir)
@@ -137,29 +142,37 @@ impl Client {
             .context("no job id in reply")?
             .to_string();
         if !follow {
-            println!("{}", serde_json::to_string_pretty(&started)?);
+            match lines.as_deref_mut() {
+                Some(lines) => lines.push(format!("deploy {job} queued")),
+                None => println!("{}", serde_json::to_string_pretty(&started)?),
+            }
             return Ok(true);
         }
-        let last = self.follow_job(&job).await?;
+        let last = self.follow_job(&job, lines.as_deref_mut()).await?;
         let status = last["deploy"]["status"].as_str().unwrap_or("unknown");
-        match status {
-            "live" => eprintln!("live"),
-            _ => eprintln!(
-                "{status}: {}",
-                last["deploy"]["error_message"].as_str().unwrap_or("")
-            ),
+        let end = match status {
+            "live" => "live".to_string(),
+            _ => format!("{status}: {}", last["deploy"]["error_message"].as_str().unwrap_or("")),
+        };
+        match lines {
+            Some(lines) => lines.push(end),
+            None => eprintln!("{end}"),
         }
         Ok(last["ok"] == true)
     }
 
-    /// Print job log lines as they arrive; return the final snapshot.
-    pub async fn follow_job(&self, job: &str) -> Result<Value> {
+    /// Follow a job's log to its end and return its final snapshot. Each
+    /// line goes to `lines` when given, else to stdout.
+    async fn follow_job(&self, job: &str, mut lines: Option<&mut Vec<String>>) -> Result<Value> {
         let mut last = Value::Null;
         self.sse(&format!("/v1/jobs/{}/events", encode(job)), |name, data| {
             match name {
                 "log" => {
                     if let Some(line) = data["line"].as_str() {
-                        println!("{line}");
+                        match lines.as_deref_mut() {
+                            Some(lines) => lines.push(line.to_string()),
+                            None => println!("{line}"),
+                        }
                     }
                 }
                 "status" => {
@@ -274,59 +287,6 @@ impl Client {
         Ok(())
     }
 
-    /// MCP over stdio: one JSON-RPC message per line, forwarded to `/v1/mcp`.
-    pub async fn mcp_stdio(&self) -> Result<()> {
-        let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        let mut out = tokio::io::stdout();
-        while let Some(line) = lines.next_line().await? {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let msg: Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(e) => {
-                    write_line(
-                        &mut out,
-                        &rpc_error(Value::Null, -32700, &format!("parse error: {e}")),
-                    )
-                    .await?;
-                    continue;
-                }
-            };
-            let id = msg.get("id").cloned();
-            let reply = match self
-                .send(self.request(Method::POST, "/v1/mcp").json(&msg))
-                .await
-            {
-                Ok((StatusCode::ACCEPTED, _)) => None,
-                Ok((status, body)) if status.is_success() => Some(body),
-                Ok((status, body)) => id.map(|id| {
-                    let msg = body["error"]["message"]
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| status.to_string());
-                    rpc_error(id, -32000, &msg)
-                }),
-                Err(e) => id.map(|id| rpc_error(id, -32000, &format!("{e:#}"))),
-            };
-            if let Some(reply) = reply.filter(|r| !r.is_null()) {
-                write_line(&mut out, &reply).await?;
-            }
-        }
-        Ok(())
-    }
-}
-
-async fn write_line(out: &mut tokio::io::Stdout, v: &Value) -> Result<()> {
-    let mut s = serde_json::to_string(v)?;
-    s.push('\n');
-    out.write_all(s.as_bytes()).await?;
-    out.flush().await?;
-    Ok(())
-}
-
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 fn encode(s: &str) -> String {
@@ -404,6 +364,7 @@ fn add_dir<W: std::io::Write>(tar: &mut tar::Builder<W>, root: &Path, rel: &Path
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn args_are_strings_or_json() {

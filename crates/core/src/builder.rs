@@ -207,6 +207,32 @@ pub fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).display().to_string()
 }
 
+/// `src` into `dst`, without its installed packages and git history (a
+/// build installs its own). `dist`, `target` and the like stay: an upload
+/// may bring its app already built there.
+pub async fn copy_source(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    fn copy(src: &Path, dst: &Path) -> anyhow::Result<()> {
+        std::fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
+        for entry in std::fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_str(), Some("node_modules" | ".git")) {
+                continue;
+            }
+            let ty = entry.file_type()?;
+            let to = dst.join(&name);
+            if ty.is_dir() {
+                copy(&entry.path(), &to)?;
+            } else if ty.is_file() {
+                std::fs::copy(entry.path(), &to).with_context(|| format!("copy {}", entry.path().display()))?;
+            }
+        }
+        Ok(())
+    }
+    let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
+    tokio::task::spawn_blocking(move || copy(&src, &dst)).await.context("copy task panicked")?
+}
+
 pub async fn copy_dir(src: &Path, dst: &Path) -> anyhow::Result<()> {
     let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
     tokio::task::spawn_blocking(move || copy_dir_blocking(&src, &dst))

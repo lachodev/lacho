@@ -121,7 +121,7 @@ async fn run_deploy(core: &Core, job: &DeployJob) -> anyhow::Result<()> {
             // target): it is built from a copy in the app's work folder.
             let copy = work.join("source");
             let _ = tokio::fs::remove_dir_all(&copy).await;
-            copy_source(root, &copy)
+            crate::builder::copy_source(root, &copy)
                 .await
                 .with_context(|| format!("copy {}", root.display()))?;
             let built = deploy_project(core, job, &copy, &stage).await;
@@ -147,32 +147,6 @@ async fn run_deploy(core: &Core, job: &DeployJob) -> anyhow::Result<()> {
     .await;
     let _ = tokio::fs::remove_dir_all(&stage).await;
     result
-}
-
-/// `src` into `dst`, without its installed packages and git history (a
-/// build installs its own). `dist`, `target` and the like stay: an upload
-/// may bring its app already built there.
-async fn copy_source(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
-    fn copy(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
-        std::fs::create_dir_all(dst).with_context(|| format!("create {}", dst.display()))?;
-        for entry in std::fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if matches!(name.to_str(), Some("node_modules" | ".git")) {
-                continue;
-            }
-            let ty = entry.file_type()?;
-            let to = dst.join(&name);
-            if ty.is_dir() {
-                copy(&entry.path(), &to)?;
-            } else if ty.is_file() {
-                std::fs::copy(entry.path(), &to).with_context(|| format!("copy {}", entry.path().display()))?;
-            }
-        }
-        Ok(())
-    }
-    let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
-    tokio::task::spawn_blocking(move || copy(&src, &dst)).await.context("copy task panicked")?
 }
 
 /// Build `project_root` into a stage and make it the live release.
@@ -201,21 +175,32 @@ pub async fn deploy_project(
             line,
         );
     };
-    on_log("build started");
-    let built = core
-        .builder
-        .build(BuildRequest {
-            org_id: &job.org_id,
-            app_id: &job.app_id,
-            deploy_id: &job.deploy_id,
-            project_root,
-            stage,
-            env: &env,
-            server: job.server.as_deref(),
-            ui: job.ui.as_deref(),
-            on_log: Some(&on_log),
-        })
-        .await;
+    // A package from `lacho build` is installed as it was built.
+    let built = match crate::package::read(project_root)? {
+        Some(package) => {
+            on_log(&format!(
+                "built package from lacho build (Lacho {}, for {}): not building here",
+                package.lacho, package.target
+            ));
+            crate::package::stage(project_root, stage, &package).await
+        }
+        None => {
+            on_log("build started");
+            core.builder
+                .build(BuildRequest {
+                    org_id: &job.org_id,
+                    app_id: &job.app_id,
+                    deploy_id: &job.deploy_id,
+                    project_root,
+                    stage,
+                    env: &env,
+                    server: job.server.as_deref(),
+                    ui: job.ui.as_deref(),
+                    on_log: Some(&on_log),
+                })
+                .await
+        }
+    };
     let app_id = job.app_id.clone();
     let build_ms = started.elapsed().as_millis() as u64;
     let _ = core

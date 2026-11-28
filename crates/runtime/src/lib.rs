@@ -45,7 +45,11 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, Linker, PoolingAlloca
 
 pub use app_id::{validate_app_id, validate_app_id_reason, MAX_APP_ID_LEN};
 pub use app_logs::LogLine;
-pub use artifacts::{valid_deploy_id, DeployOptions, GuestManifest, Manifest};
+pub use artifacts::{package_guest, valid_deploy_id, DeployOptions, GuestManifest, Manifest, BUILT_GUEST};
+
+/// This Lacho's version and commit (`0.2.0+abc1234`). A built package
+/// carries the one it was built with; a server takes only its own.
+pub const LACHO_BUILD: &str = env!("LACHO_BUILD");
 pub use egress::{EgressBlocklistConfig, EgressConfig, LocalOrigin};
 pub use env_crypto::generate_key as generate_env_key;
 pub use guest::{GuestFailure, MemoryPart};
@@ -162,11 +166,21 @@ fn memory_slots(max_instances: u32) -> u32 {
 }
 
 pub fn build_engine(max_instances: u32) -> Result<Engine> {
+    build_engine_for(max_instances, None)
+}
+
+/// [`build_engine`] compiling for `target` (a target triple such as
+/// `x86_64-unknown-linux-gnu`) instead of this machine: what `lacho build`
+/// compiles a server's guest with.
+pub fn build_engine_for(max_instances: u32, target: Option<&str>) -> Result<Engine> {
     // A guest opening a file, or asking an open file its type, is answered on
     // its executor thread: microseconds, where the blocking pool costs more
     // than the call. Reads, writes and syncs keep going to the pool.
     wasmtime_wasi::filesystem::set_inline_metadata(true);
     let mut config = Config::new();
+    if let Some(target) = target {
+        config.target(target).wt().with_context(|| format!("compile for {target}"))?;
+    }
     config.wasm_component_model(true);
     config.wasm_component_model_async(true);
     config.wasm_component_model_async_stackful(true);
