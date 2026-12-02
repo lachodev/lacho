@@ -3150,8 +3150,10 @@ dependencies = [
  "lacho-core",
  "lacho-runtime",
  "lacho-web",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

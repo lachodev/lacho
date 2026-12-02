@@ -1890,6 +1890,11 @@ fn app_wasi(
     for (key, value) in env {
         builder.env(key, value);
     }
+    // Go starts in `PWD` (else the first preopen, `.`, which its paths do
+    // not match): the app's folder, as `/data`, so relative paths open there.
+    if !env.contains_key("PWD") {
+        builder.env("PWD", "/data");
+    }
     if !args.is_empty() {
         builder.args(args);
     }

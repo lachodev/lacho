@@ -4402,12 +4402,23 @@ async fn a_framework_program_runs_with_its_env_files_and_commands() {
     // The first request after the deploy wakes from the deploy's memory
     // image; a guest thread printing then must not stall the app.
     assert_eq!(get(&rt, "program-app", "/thread-log"), "joined 50");
-    let logged: Vec<String> = rt
-        .logs("program-app", 500)
-        .unwrap()
-        .into_iter()
-        .map(|l| l.msg)
-        .collect();
+    // Console output is written to the app log after the response, on
+    // another thread.
+    let started = std::time::Instant::now();
+    let logged: Vec<String> = loop {
+        let lines: Vec<String> = rt
+            .logs("program-app", 500)
+            .unwrap()
+            .into_iter()
+            .map(|l| l.msg)
+            .collect();
+        let all = lines.iter().any(|m| m.contains("thread line 49"))
+            && lines.iter().any(|m| m.contains("thread err 49"));
+        if all || started.elapsed() > std::time::Duration::from_secs(5) {
+            break lines;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     assert!(logged.iter().any(|m| m.contains("thread line 49")), "{logged:?}");
     assert!(logged.iter().any(|m| m.contains("thread err 49")), "{logged:?}");
     assert_eq!(get(&rt, "program-app", "/env"), "hi from env");

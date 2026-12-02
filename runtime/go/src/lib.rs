@@ -102,6 +102,8 @@ impl Language for GoLanguage {
         write_stubs_overlay(&goroot, &stubs_wasm)?;
         let http_server = shim_dir.join("http_server.go");
         write_http_server_overlay(&goroot, &http_server)?;
+        let lookup_unix = shim_dir.join("lookup_unix.go");
+        write_lookup_overlay(&goroot, &lookup_unix)?;
         let overlay = shim_dir.join("overlay.json");
         let body = serde_json::json!({
             "Replace": {
@@ -113,6 +115,7 @@ impl Language for GoLanguage {
                 goroot.join("src/runtime/mem_wasm.go").display().to_string(): mem_wasm.display().to_string(),
                 goroot.join("src/runtime/mem_sbrk.go").display().to_string(): mem_sbrk.display().to_string(),
                 goroot.join("src/net/http/server.go").display().to_string(): http_server.display().to_string(),
+                goroot.join("src/net/lookup_unix.go").display().to_string(): lookup_unix.display().to_string(),
                 goroot.join("src/runtime/os_wasm.go").display().to_string(): os_wasm.display().to_string(),
             }
         });
@@ -536,6 +539,60 @@ fn patch_http_server(src: &str) -> anyhow::Result<String> {
     Ok(src
         .replacen(RST_DELAY_STOCK, &named, 1)
         .replacen(RST_SLEEP_STOCK, RST_SLEEP_LACHO, 1))
+}
+
+const LOOKUP_HOST_STOCK: &str = "func (r *Resolver) lookupHost(ctx context.Context, host string) (addrs []string, err error) {
+\torder, conf := systemConf().hostLookupOrder(r, host)
+\tif order == hostLookupCgo {
+\t\treturn cgoLookupHost(ctx, host)
+\t}
+\treturn r.goLookupHostOrder(ctx, host, order, conf)
+}";
+
+const LOOKUP_IP_STOCK: &str = "func (r *Resolver) lookupIP(ctx context.Context, network, host string) (addrs []IPAddr, err error) {
+\torder, conf := systemConf().hostLookupOrder(r, host)
+\tif order == hostLookupCgo {
+\t\treturn cgoLookupIP(ctx, network, host)
+\t}
+\tips, _, err := r.goLookupIPCNAMEOrder(ctx, network, host, order, conf)
+\treturn ips, err
+}";
+
+/// No name service here, and none is needed: a connection's address is not
+/// used, its bytes say where it goes (a TLS server name, an HTTP request's
+/// host). A name gets one address, as in the Rust guests.
+const LOOKUP_LACHO: &str = "func (r *Resolver) lookupHost(ctx context.Context, host string) (addrs []string, err error) {
+\tif host == \"localhost\" {
+\t\treturn []string{\"127.0.0.1\"}, nil
+\t}
+\treturn []string{\"0.0.0.0\"}, nil
+}
+
+func (r *Resolver) lookupIP(ctx context.Context, network, host string) (addrs []IPAddr, err error) {
+\tif host == \"localhost\" {
+\t\treturn []IPAddr{{IP: IPv4(127, 0, 0, 1)}}, nil
+\t}
+\treturn []IPAddr{{IP: IPv4zero}}, nil
+}";
+
+fn patch_lookup(src: &str) -> anyhow::Result<String> {
+    if src.matches(LOOKUP_HOST_STOCK).count() != 1 || src.matches(LOOKUP_IP_STOCK).count() != 1 {
+        bail!("net/lookup_unix.go: lookupHost or lookupIP is not the expected stock code");
+    }
+    Ok(src
+        .replacen(LOOKUP_IP_STOCK, "", 1)
+        .replacen(LOOKUP_HOST_STOCK, LOOKUP_LACHO, 1))
+}
+
+fn write_lookup_overlay(goroot: &Path, dest: &Path) -> anyhow::Result<()> {
+    let src_path = goroot.join("src/net/lookup_unix.go");
+    let src = std::fs::read_to_string(&src_path)
+        .with_context(|| format!("read {}", src_path.display()))?;
+    let patched = patch_lookup(&src)?;
+    if std::fs::read_to_string(dest).ok().as_deref() != Some(patched.as_str()) {
+        std::fs::write(dest, patched).with_context(|| format!("write {}", dest.display()))?;
+    }
+    Ok(())
 }
 
 fn write_http_server_overlay(goroot: &Path, dest: &Path) -> anyhow::Result<()> {

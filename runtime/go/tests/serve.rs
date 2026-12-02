@@ -2295,3 +2295,211 @@ func main() {
 	http.ListenAndServe(":8080", nil)
 }
 "#;
+
+const GO_TLS_MAIN: &str = r#"package main
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	_ "embed"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+)
+
+//go:embed ca.pem
+var caPEM []byte
+
+func main() {
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(caPEM)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
+	get := func(w http.ResponseWriter, url string) {
+		resp, err := client.Get(url)
+		if err != nil {
+			fmt.Fprintf(w, "error: %v", err)
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		fmt.Fprintf(w, "%d %s", resp.StatusCode, body)
+	}
+	http.HandleFunc("/https", func(w http.ResponseWriter, r *http.Request) {
+		get(w, "https://tls.test:8443/hello")
+	})
+	http.HandleFunc("/blocked", func(w http.ResponseWriter, r *http.Request) {
+		get(w, "https://blocked.test:8443/hello")
+	})
+	http.HandleFunc("/env", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(os.Getenv("GREETING")))
+	})
+	http.HandleFunc("/view", func(w http.ResponseWriter, r *http.Request) {
+		page, err := os.ReadFile("resources/views/page.html")
+		if err != nil {
+			fmt.Fprintf(w, "error: %v", err)
+			return
+		}
+		w.Write(page)
+	})
+	http.ListenAndServe(":8080", nil)
+}
+"#;
+
+/// A Go program's own TLS (crypto/tls in net/http) reaches a server through
+/// the host; a name the egress rules block is refused. It reads its
+/// settings from the environment and files it ships beside its code.
+#[tokio::test]
+async fn go_https_env_and_files() {
+    let tls_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/c-deps-app/tls");
+    let root = tmp("go-tls");
+    write(
+        &root,
+        &[
+            ("go.mod", "module example.com/gotls\n\ngo 1.24\n"),
+            ("main.go", GO_TLS_MAIN),
+            ("ca.pem", &std::fs::read_to_string(tls_dir.join("ca.pem")).unwrap()),
+            ("resources/views/page.html", "<h1>go view</h1>\n"),
+        ],
+    );
+    let stage = tmp("go-tls-stage");
+    let env = HashMap::new();
+    let cache = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-go");
+    let out = SourceBuilder::new(cache.clone())
+        .language(Arc::new(GoLanguage::new(cache, Some(GoConfig::default()))))
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: "go-tls",
+            deploy_id: "d",
+            project_root: &root,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap();
+    assert!(out.log.contains("files: resources"), "{}", out.log);
+    let run = tmp("go-tls-run");
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: run.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig {
+            blocklist: lacho_runtime::EgressBlocklistConfig {
+                config_base: run.clone(),
+                static_hosts: vec!["blocked.test".into()],
+                files: vec![],
+                urls: vec![],
+                refresh_ms: 0,
+            },
+            allow: vec![],
+        },
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap();
+    rt.bind_app("go-tls", "org").unwrap();
+    rt.install_env_key("go-tls", &lacho_runtime::generate_env_key()).unwrap();
+    rt.set_env(
+        "go-tls",
+        HashMap::from([("GREETING".to_string(), "hi from env".to_string())]),
+    )
+    .unwrap();
+    rt.deploy("go-tls", "d1", &stage, &out.options).unwrap();
+    rt.register_stream_origin(["tls.test"], tls_test_server());
+    let get = |path: &str| {
+        let reply = rt
+            .serve(
+                "go-tls",
+                lacho_runtime::Request {
+                    method: "GET".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: vec![("host".into(), "go-tls.test".into())],
+                    body: vec![],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        let body = String::from_utf8_lossy(&reply.body).into_owned();
+        assert_eq!(reply.status, 200, "{path}: {body}");
+        body
+    };
+    assert_eq!(get("/env"), "hi from env");
+    assert_eq!(get("/view"), "<h1>go view</h1>\n");
+    for _ in 0..3 {
+        assert_eq!(get("/https"), "200 hello from tls.test");
+    }
+    let blocked = get("/blocked");
+    assert!(
+        blocked.starts_with("error: ") && blocked.to_lowercase().contains("connection refused"),
+        "{blocked}"
+    );
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::remove_dir_all(run);
+}
+
+/// A TLS server for `tls.test` (the fixture's test CA) on 127.0.0.1: each
+/// connection gets one HTTP response and is closed.
+fn tls_test_server() -> std::net::SocketAddr {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/c-deps-app/tls");
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(dir.join("server.pem"))
+        .unwrap()
+        .map(|c| c.unwrap())
+        .collect();
+    let key = PrivateKeyDer::from_pem_file(dir.join("server.key")).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let body = "hello from tls.test";
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(reply.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+    });
+    addr
+}

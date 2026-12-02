@@ -73,6 +73,17 @@ func lachoValkey(id int32, ptr *byte, n int32, out *byte, outCap int32, nOut *in
 //go:wasmimport lacho_host postgres_wire
 func lachoPostgres(id int32, ptr *byte, n int32, out *byte, outCap int32, nOut *int32) int32
 
+// The program's own TLS: bytes pass through to the server its ClientHello
+// names. 0 sent, -1 refused or failed.
+//
+//go:wasmimport lacho_host stream_write
+func lachoStreamWrite(id int32, port int32, ptr *byte, n int32) int32
+
+// n bytes read; -2 nothing yet; -3 the server closed; -1 failed.
+//
+//go:wasmimport lacho_host stream_read
+func lachoStreamRead(id int32, out *byte, outCap int32) int32
+
 // The poller is the only goroutine that blocks in the host. Every other
 // goroutine parks on a channel, so a dial in one handler leaves the rest running.
 
@@ -184,6 +195,8 @@ type fakeNetFD struct {
 	sent         bool
 	started      bool
 	hungUp       bool // the host was told this dialed connection is closed
+	stream       bool // a TLS connection: bytes go through as they are
+	port         int  // the port the program dialed
 	flushed      int
 	round        int
 	mu           sync.Mutex
@@ -235,7 +248,7 @@ func socket(_ context.Context, network string, family, sotype, _ int, _ bool, la
 	}
 	fd.laddr = local
 	fd.raddr = remote
-	fd.fakeNetFD = &fakeNetFD{fd: fd, kind: kindDial, id: id}
+	fd.fakeNetFD = &fakeNetFD{fd: fd, kind: kindDial, id: id, port: remote.Port}
 	return fd, nil
 }
 
@@ -303,6 +316,11 @@ func (ffd *fakeNetFD) Read(p []byte) (int, error) {
 	if ffd.kind == kindDial {
 		if err := ffd.exchange(); err != nil {
 			return 0, err
+		}
+		if ffd.stream && ffd.readAt >= len(ffd.incoming) {
+			if err := ffd.streamRecv(); err != nil {
+				return 0, err
+			}
 		}
 	}
 	if ffd.readAt < len(ffd.incoming) {
@@ -470,6 +488,9 @@ func (ffd *fakeNetFD) exchange() error {
 	if ffd.kind != kindDial {
 		return nil
 	}
+	if ffd.isStream() {
+		return ffd.streamSend()
+	}
 	payload := ffd.pending()
 	if len(payload) == 0 {
 		return nil
@@ -531,6 +552,75 @@ func (ffd *fakeNetFD) exchange() error {
 		ffd.started = true
 		return nil
 	}
+}
+
+// isStream reports a TLS connection: its first bytes are a handshake record.
+func (ffd *fakeNetFD) isStream() bool {
+	return ffd.stream || (!ffd.started && ffd.flushed == 0 && ffd.round == 0 &&
+		len(ffd.outgoing) > 0 && ffd.outgoing[0] == 0x16)
+}
+
+// streamSend hands what the program wrote to the host. The ClientHello goes
+// once it is whole: the host reads the server's name from it.
+func (ffd *fakeNetFD) streamSend() error {
+	if !ffd.stream {
+		if !tlsRecordComplete(ffd.outgoing) {
+			return nil
+		}
+		ffd.stream = true
+		ffd.started = true
+	}
+	if len(ffd.outgoing) == 0 {
+		return nil
+	}
+	if lachoStreamWrite(ffd.id, int32(ffd.port), &ffd.outgoing[0], int32(len(ffd.outgoing))) != 0 {
+		return os.NewSyscallError("write", syscall.ECONNREFUSED)
+	}
+	ffd.outgoing = ffd.outgoing[:0]
+	return nil
+}
+
+// streamRecv waits for what the server sends. The wait is registered before
+// asking, so a wake that comes in between is not lost.
+func (ffd *fakeNetFD) streamRecv() error {
+	buf := make([]byte, 64*1024)
+	for {
+		ch := registerDial(ffd.id)
+		n := lachoStreamRead(ffd.id, &buf[0], int32(len(buf)))
+		switch {
+		case n >= 0:
+			ffd.incoming = buf[:n]
+			ffd.readAt = 0
+			return nil
+		case n == -3:
+			return nil
+		case n != -2:
+			return os.NewSyscallError("read", syscall.ECONNRESET)
+		}
+		ffd.mu.Lock()
+		deadline := ffd.readDeadline
+		ffd.mu.Unlock()
+		if deadline.IsZero() {
+			<-ch
+			continue
+		}
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ch:
+			timer.Stop()
+		case <-timer.C:
+			return os.ErrDeadlineExceeded
+		}
+	}
+}
+
+// tlsRecordComplete reports a whole TLS record at the start of b.
+func tlsRecordComplete(b []byte) bool {
+	return len(b) >= 5 && len(b) >= 5+int(b[3])<<8+int(b[4])
 }
 
 func (ffd *fakeNetFD) pending() []byte {
