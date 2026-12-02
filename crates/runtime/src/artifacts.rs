@@ -138,6 +138,7 @@ pub(crate) fn install(
             bail!("vfs-chunks/ has no index.json");
         }
         let static_dir = move_dir(&stage.join("static"), &release.join("static"))?;
+        move_dir(&stage.join(FILES), &release.join(FILES))?;
         if guest.is_none() && !static_dir {
             bail!("deploy has neither guest.wasm nor static/");
         }
@@ -181,10 +182,40 @@ pub(crate) fn install(
         }
     };
     swap_current(app_dir, deploy_id)?;
+    put_files(&release.join(FILES), &app_dir.join(FILES))
+        .context("put the release's files in the app's folder")?;
     // The memory image belongs to the previous program.
     let _ = snapshot::invalidate(app_dir);
     prune_releases(app_dir, deploy_id);
     Ok(manifest)
+}
+
+/// The program's files in a release (`lacho.json` `files`), and the app's
+/// own folder the program sees as `.`.
+const FILES: &str = "files";
+
+/// Replace each top-level entry of the release's files in the app's folder.
+/// What the program wrote elsewhere (`storage/`, a database file) stays.
+fn put_files(release_files: &Path, app_files: &Path) -> Result<()> {
+    if !release_files.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(app_files)?;
+    for entry in fs::read_dir(release_files)? {
+        let entry = entry?;
+        let to = app_files.join(entry.file_name());
+        match fs::symlink_metadata(&to) {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(&to)?,
+            Ok(_) => fs::remove_file(&to)?,
+            Err(_) => {}
+        }
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else {
+            fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
 }
 
 /// Raw guest as built, kept so a policy change can re-link engines.

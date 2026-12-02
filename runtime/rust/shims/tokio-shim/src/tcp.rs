@@ -292,6 +292,40 @@ impl TcpStream {
         })
     }
 
+    /// A dialed connection as a `std::net::TcpStream`, so a client can set
+    /// socket options on it through `socket2` and hand it back (`redis`
+    /// does). It carries the dial id as `TcpSocket` takes it. Only before
+    /// anything was written: the bytes written so far live in this stream.
+    pub fn into_std(self) -> io::Result<std::net::TcpStream> {
+        let fd = match &*self.mode() {
+            Mode::Dial { id, outgoing, sent: 0, .. } if outgoing.is_empty() => {
+                (*id as i32) | (1 << 30)
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "into_std on a connection already in use",
+                ))
+            }
+        };
+        let mut this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used again; its drop (which hangs the
+        // connection up) is skipped, and its mutex is dropped once here.
+        unsafe { std::ptr::drop_in_place(&mut this.mode) };
+        // SAFETY: the number names the host connection, as `as_raw_fd` gives it.
+        Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+    }
+
+    /// The connection a `std::net::TcpStream` from `into_std` names.
+    pub fn from_std(stream: std::net::TcpStream) -> io::Result<TcpStream> {
+        let id = TcpSocket::from_std_stream(stream).id;
+        Ok(TcpStream {
+            local: SocketAddr::from(([127, 0, 0, 1], 0)),
+            peer: SocketAddr::from(([127, 0, 0, 1], 0)),
+            mode: Mutex::new(Mode::dial(id)),
+        })
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local)
     }

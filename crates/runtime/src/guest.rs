@@ -1234,6 +1234,44 @@ pub(crate) struct Warm {
     closed: bool,
 }
 
+/// A one-off run of a socket guest: the program started with `args` instead
+/// of serving, and its exit code once it ends.
+pub(crate) struct ProgramRun {
+    /// `argv`, the program's name first.
+    pub args: Vec<String>,
+    exit: Mutex<Option<i32>>,
+    ended: std::sync::Condvar,
+}
+
+impl ProgramRun {
+    pub(crate) fn new(args: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            args,
+            exit: Mutex::new(None),
+            ended: std::sync::Condvar::new(),
+        })
+    }
+
+    /// The first code given is the one kept.
+    fn finish(&self, code: i32) {
+        let mut exit = self.exit.lock().expect("program run poisoned");
+        if exit.is_none() {
+            *exit = Some(code);
+        }
+        self.ended.notify_all();
+    }
+
+    /// The exit code, or `None` when `timeout` passed first.
+    pub(crate) fn wait(&self, timeout: Duration) -> Option<i32> {
+        let exit = self.exit.lock().expect("program run poisoned");
+        let (exit, _) = self
+            .ended
+            .wait_timeout_while(exit, timeout, |e| e.is_none())
+            .expect("program run poisoned");
+        *exit
+    }
+}
+
 pub(crate) struct WakeInput<'a> {
     pub engine: &'a Engine,
     pub app_id: &'a str,
@@ -1244,6 +1282,9 @@ pub(crate) struct WakeInput<'a> {
     pub budget: AppMemoryBudget,
     pub env: HashMap<String, String>,
     pub fetch_ctx: FetchCallContext,
+    /// Start the program for a one-off run instead of serving. It wakes
+    /// from files, never from memory images.
+    pub run: Option<Arc<ProgramRun>>,
 }
 
 /// Snap labels for the guest's reusable transfer slot.
@@ -1266,6 +1307,7 @@ impl Warm {
             budget,
             mut env,
             fetch_ctx,
+            run,
         } = input;
         let started = Instant::now();
         let deploy_id = guest
@@ -1275,8 +1317,8 @@ impl Warm {
         let memory_probe = budget.fork();
 
         let snap_bytes = snapshot::image_bytes_on_disk(durable_dir) as usize;
-        let restore_images =
-            snap_bytes == 0 || budget.remaining().saturating_sub(RESTORE_HEADROOM) >= snap_bytes;
+        let restore_images = run.is_none()
+            && (snap_bytes == 0 || budget.remaining().saturating_sub(RESTORE_HEADROOM) >= snap_bytes);
         if snap_bytes > 0 && !restore_images {
             tracing::info!(
                 "{app_id}: skipped snapshots ({snap_bytes} bytes) to leave memory headroom"
@@ -1363,6 +1405,7 @@ impl Warm {
                     &ops,
                     restore_images,
                     app_memory,
+                    run,
                 )
                 .inspect_err(|_| addons.prepare_drop())?,
             ),
@@ -1592,6 +1635,11 @@ impl Warm {
     }
 
     /// Flush addon files (RDB, Postgres checkpoint, SQLite WAL) without sleeping.
+    /// What the guest printed since the last take.
+    pub(crate) fn take_guest_output(&self) -> String {
+        self.guest.as_ref().map(|g| g.logs.take()).unwrap_or_default()
+    }
+
     pub(crate) fn flush_addons(&mut self) -> Result<()> {
         let addons = &self.addons;
         off_tokio(|| addons.flush_files())
@@ -1676,6 +1724,15 @@ impl Warm {
 }
 
 impl LoadedGuest {
+    /// A normal program serving its own socket (`axum::serve`), not an SDK
+    /// guest with a task entry.
+    pub(crate) fn is_socket(&self) -> bool {
+        match &self.code {
+            GuestCode::Shared { .. } => true,
+            GuestCode::Core(pre) => is_socket_guest(pre.module()),
+        }
+    }
+
     /// Socket guest deployed onto the app's shared memory.
     pub(crate) fn shared_module(&self) -> Option<&Module> {
         match &self.code {
@@ -1736,6 +1793,8 @@ fn app_wasi(
     logs: LogCapture,
     blocking: bool,
     clock: crate::clock::AppClock,
+    env: &HashMap<String, String>,
+    args: &[String],
 ) -> Result<WasiP1Ctx> {
     let files = durable_dir.join("files");
     std::fs::create_dir_all(&files).with_context(|| format!("create {}", files.display()))?;
@@ -1748,6 +1807,14 @@ fn app_wasi(
     // stall every other guest on that lane.
     builder.allow_blocking_current_thread(blocking);
     builder.stdout(logs.clone()).stderr(logs);
+    // A socket guest is a normal program: it reads its settings with
+    // `std::env::var`. (An SDK guest gets them in its boot task instead.)
+    for (key, value) in env {
+        builder.env(key, value);
+    }
+    if !args.is_empty() {
+        builder.args(args);
+    }
     if guest_stderr_to_host() {
         builder.inherit_stdout().inherit_stderr();
     }
@@ -1774,6 +1841,7 @@ impl GuestInstance {
         ops: &Arc<OpEnv>,
         restore_images: bool,
         app_memory: Option<crate::addons::AppMemory>,
+        run: Option<Arc<ProgramRun>>,
     ) -> Result<Self> {
         if let GuestCode::Shared { module, linker } = &loaded.code {
             let app = app_memory.context("shared-memory guest without the app's memory")?;
@@ -1789,6 +1857,8 @@ impl GuestInstance {
                 budget,
                 ops,
                 restore_images,
+                env,
+                run,
             );
         }
         let GuestCode::Core(pre) = &loaded.code else {
@@ -1803,11 +1873,16 @@ impl GuestInstance {
                 budget,
                 ops,
                 restore_images,
+                env,
+                run,
             );
+        }
+        if run.is_some() {
+            bail!("this guest runs commands through its command handler, not as a program");
         }
         let logs = LogCapture::default();
         let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files"));
-        let wasi = app_wasi(durable_dir, logs.clone(), true, hub.clock())?;
+        let wasi = app_wasi(durable_dir, logs.clone(), true, hub.clock(), &HashMap::new(), &[])?;
         let mut store = Store::new(
             pre.module().engine(),
             HostState {
@@ -2076,6 +2151,8 @@ fn spawn_socket_guest(
     budget: AppMemoryBudget,
     ops: &Arc<OpEnv>,
     restore_images: bool,
+    env: HashMap<String, String>,
+    run: Option<Arc<ProgramRun>>,
 ) -> Result<GuestInstance> {
     let logs = LogCapture::default();
     let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files"));
@@ -2090,7 +2167,7 @@ fn spawn_socket_guest(
     crate::guest_exec::spawn(&lane, Box::new(move || {
         tokio::task::spawn_local(async move {
             let guard = SocketStop(Arc::clone(&hub_thread));
-            if let Err(e) = run_socket_guest(
+            let result = run_socket_guest(
                 pre,
                 budget,
                 durable.clone(),
@@ -2100,10 +2177,17 @@ fn spawn_socket_guest(
                 hub_thread,
                 logs_thread,
                 restore_images,
+                env,
+                run.clone(),
             )
-            .await
-            {
-                note_guest_stop(&durable, &e);
+            .await;
+            if let Err(e) = &result {
+                note_guest_stop(&durable, e);
+            }
+            if let Some(run) = &run {
+                // An exit code from `proc_exit` came first; this is a return
+                // from `main` (0) or a trap (1).
+                run.finish(if result.is_ok() { 0 } else { 1 });
             }
             drop(guard);
         });
@@ -2410,9 +2494,15 @@ async fn run_socket_guest(
     hub: Arc<crate::sock::SockHub>,
     logs: LogCapture,
     restore_images: bool,
+    env: HashMap<String, String>,
+    run: Option<Arc<ProgramRun>>,
 ) -> Result<()> {
-    hub.enable_core_snapshot();
-    let wasi = app_wasi(&durable, logs.clone(), false, hub.clock())?;
+    // A one-off run ends; it is never paused into a memory image.
+    if run.is_none() {
+        hub.enable_core_snapshot();
+    }
+    let args = run.as_ref().map(|r| r.args.clone()).unwrap_or_default();
+    let wasi = app_wasi(&durable, logs.clone(), false, hub.clock(), &env, &args)?;
     let engine = pre.module().engine().clone();
     let mut store = Store::new(
         &engine,
@@ -2580,6 +2670,10 @@ async fn run_socket_guest(
             }
             Err(e) => {
                 if hub.took_idle_dump() {
+                    return Ok(());
+                }
+                if let (Some(run), Some(exit)) = (&run, e.downcast_ref::<wasmtime_wasi::I32Exit>()) {
+                    run.finish(exit.0);
                     return Ok(());
                 }
                 let text = format!("{e:#}").to_ascii_lowercase();

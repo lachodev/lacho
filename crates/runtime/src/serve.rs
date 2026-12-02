@@ -464,6 +464,36 @@ impl Runtime {
         }
     }
 
+    /// A one-off run of `args`: a socket guest starts as a program with
+    /// them; an SDK guest gets them in its command handler. Returns the exit
+    /// code and the output.
+    pub fn run_args(
+        &self,
+        app_id: &str,
+        args: &[String],
+        timeout_ms: u64,
+    ) -> Result<(i32, String), ServeError> {
+        let dir = self.app_dir(app_id).map_err(ServeError::Internal)?;
+        let guest = self
+            .load_guest(app_id, &dir)?
+            .ok_or(ServeError::NotDeployed)?;
+        if guest.is_socket() {
+            self.admit(app_id)?;
+            let out = self.run_program(app_id, args, Duration::from_millis(timeout_ms));
+            self.inner.orgs.record_request(app_id, 0);
+            return out;
+        }
+        let input = serde_json::to_vec(args).map_err(|e| ServeError::Internal(e.into()))?;
+        let out = self.run_command(app_id, &input, timeout_ms)?;
+        Ok(match lacho_guest_io::parse_response(&out) {
+            Ok((status, _, body, _)) => (
+                if status == 200 { 0 } else { 1 },
+                String::from_utf8_lossy(&body).into_owned(),
+            ),
+            Err(e) => (1, format!("invalid command output: {e}")),
+        })
+    }
+
     /// Run the app's command handler with `input` (a one-off run).
     pub fn run_command(
         &self,

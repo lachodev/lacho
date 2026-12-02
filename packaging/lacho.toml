@@ -28,6 +28,10 @@ valkey = "/opt/lacho/addons/lacho-valkey.wasm"
 
 [builder]
 rust = true
+# Crates with C code (ring, a C allocator) need clang and a WASI sysroot:
+# wasi-sdk's share/wasi-sysroot. Default: /opt/wasi-sdk/share/wasi-sysroot.
+# wasi_sysroot = "/opt/wasi-sdk/share/wasi-sysroot"
+# llvm_bin = "/opt/wasi-sdk/bin"                    # clang and llvm-ar
 # go = true
 # go_bin = "/opt/lacho/go/bin/go"
 

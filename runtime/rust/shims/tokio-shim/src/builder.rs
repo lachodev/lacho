@@ -56,6 +56,6 @@ impl Builder {
     pub fn build(&mut self) -> io::Result<crate::exec::Runtime> {
         #[cfg(feature = "time")]
         self.inner.enable_time();
-        self.inner.build().map(crate::exec::Runtime::new)
+        self.inner.build().map(crate::exec::Runtime::from_inner)
     }
 }

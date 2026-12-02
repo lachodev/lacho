@@ -295,15 +295,15 @@ pub fn spawn_run(core: Core, job: RunJob) {
             db::mark_run_running(&core.db, &job.run_id).await?;
             core.events
                 .status(JobKind::Run, &job.run_id, &job.app_id, "running");
-            let input = serde_json::to_vec(&job.args)?;
             let app = job.app_id.clone();
+            let args = job.args.clone();
             let out = core
                 .rt(move |rt| {
-                    rt.run_command(&app, &input, RUN_TIMEOUT_MS)
+                    rt.run_args(&app, &args, RUN_TIMEOUT_MS)
                         .map_err(|e| anyhow::anyhow!("{e}"))
                 })
                 .await?;
-            Ok::<_, anyhow::Error>(decode_command_output(&out))
+            Ok::<_, anyhow::Error>(out)
         })
         .await;
         let (status, finished) = match joined {
@@ -344,16 +344,6 @@ pub fn spawn_run(core: Core, job: RunJob) {
 }
 
 /// The command entrypoint answers with a guest-io response: 200 = exit 0.
-fn decode_command_output(out: &[u8]) -> (i32, String) {
-    match lacho_guest_io::parse_response(out) {
-        Ok((status, _, body, _)) => {
-            let code = if status == 200 { 0 } else { 1 };
-            (code, String::from_utf8_lossy(&body).into_owned())
-        }
-        Err(e) => (1, format!("invalid command output: {e}")),
-    }
-}
-
 /// Split a command line into arguments, honouring single and double quotes.
 pub fn split_command(line: &str) -> anyhow::Result<Vec<String>> {
     let mut args = Vec::new();

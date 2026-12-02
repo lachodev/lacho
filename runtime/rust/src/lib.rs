@@ -192,6 +192,7 @@ impl Builder for SourceBuilder {
         if let Some(idx) = server {
             self.compile(idx, root, req.stage, req.app_id, &mut log, req.on_log)
                 .await?;
+            lacho_core::builder::stage_files(root, &project, req.stage, &mut log).await?;
         }
 
         Ok(BuildOutput {

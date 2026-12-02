@@ -4315,3 +4315,147 @@ fn ends_ready(raw: &[u8]) -> bool {
     last == b'Z'
 }
 "#;
+
+/// Build a fixture under `test/fixtures` with the Rust builder into a new stage.
+async fn build_fixture(name: &str, cfg: lacho_builder::RustConfig) -> (PathBuf, String) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures").join(name);
+    let stage = tmp(&format!("{name}-stage"));
+    let env = HashMap::new();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("builder-{name}"));
+    let out = SourceBuilder::new(cache)
+        .with_rust(cfg)
+        .build(BuildRequest {
+            org_id: "o",
+            app_id: name,
+            deploy_id: "d",
+            project_root: &fixture,
+            stage: &stage,
+            env: &env,
+            server: None,
+            ui: None,
+            on_log: None,
+        })
+        .await
+        .unwrap();
+    (stage, out.log)
+}
+
+fn fixture_runtime(root: &Path) -> lacho_runtime::Runtime {
+    lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig::default(),
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap()
+}
+
+fn get(rt: &lacho_runtime::Runtime, app: &str, path: &str) -> String {
+    let reply = rt
+        .serve(
+            app,
+            lacho_runtime::Request {
+                method: "GET".into(),
+                path: path.into(),
+                query: String::new(),
+                headers: vec![],
+                body: vec![],
+            },
+        )
+        .unwrap();
+    let body = String::from_utf8_lossy(&reply.body).into_owned();
+    assert_eq!(reply.status, 200, "{path}: {body}");
+    body
+}
+
+/// A program as a framework writes one (Laravel for Rust): its own tokio
+/// runtime, tokio's files, processes and signals, settings from
+/// `std::env`, files it ships beside its code, crates with nothing for
+/// wasm32 of their own, and one-off runs of the same program with arguments.
+#[tokio::test]
+async fn a_framework_program_runs_with_its_env_files_and_commands() {
+    let (stage, log) = build_fixture("program-app", lacho_builder::RustConfig::default()).await;
+    assert!(log.contains("files: resources"), "{log}");
+    assert!(stage.join("files/resources/views/page.html").is_file());
+
+    let root = tmp("program-app-run");
+    let rt = fixture_runtime(&root);
+    rt.bind_app("program-app", "org").unwrap();
+    rt.install_env_key("program-app", &lacho_runtime::generate_env_key())
+        .unwrap();
+    rt.set_env(
+        "program-app",
+        HashMap::from([("GREETING".to_string(), "hi from env".to_string())]),
+    )
+    .unwrap();
+    rt.deploy("program-app", "d1", &stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    rt.register_origin(
+        ["api.test"],
+        Arc::new(|_req| Ok((200, r#"{"content-type":"text/plain"}"#.into(), b"pong".to_vec()))),
+    );
+
+    assert_eq!(get(&rt, "program-app", "/env"), "hi from env");
+    assert_eq!(get(&rt, "program-app", "/view"), "<h1>shipped view</h1>\n");
+    assert_eq!(get(&rt, "program-app", "/fs"), r#"world 11 ["b.txt"] true false"#);
+    assert_eq!(get(&rt, "program-app", "/process"), "Unsupported");
+    assert_eq!(get(&rt, "program-app", "/tasks"), "7");
+    let std = get(&rt, "program-app", "/std");
+    assert!(std.starts_with("HTTP/1.1 200") && std.ends_with("pong"), "{std}");
+    assert_eq!(get(&rt, "program-app", "/crates"), "80x24 false true linked");
+
+    // A one-off run: the same program with arguments, its output and exit
+    // code; what it wrote is there for the app afterwards.
+    let (code, out) = rt
+        .run_args("program-app", &["seed".into(), "first".into()], 60_000)
+        .unwrap();
+    assert_eq!((code, out.as_str()), (0, "seeded first\n"));
+    assert_eq!(get(&rt, "program-app", "/seeded"), "first");
+    let (code, out) = rt
+        .run_args("program-app", &["seed".into(), "second".into(), "fail".into()], 60_000)
+        .unwrap();
+    assert_eq!((code, out.as_str()), (3, "seeded second\n"));
+    assert_eq!(get(&rt, "program-app", "/seeded"), "second");
+    assert_eq!(get(&rt, "program-app", "/env"), "hi from env");
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Crates with C code (`ring`, a C allocator) compile for wasm32 with the
+/// WASI sysroot and LLVM's clang and `llvm-ar`, and run.
+#[tokio::test]
+async fn crates_with_c_code_build_and_run() {
+    let mut cfg = lacho_builder::RustConfig::default();
+    if cfg.wasi_sysroot.is_none() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.toolchain/wasi-sysroot-27.0");
+        assert!(
+            here.join("include").is_dir(),
+            "needs a WASI sysroot: LACHO_WASI_SYSROOT, wasi-sdk, or {}",
+            here.display()
+        );
+        cfg.wasi_sysroot = Some(here);
+    }
+    assert!(
+        cfg.llvm_bin.is_some(),
+        "needs LLVM's llvm-ar (and clang): LACHO_LLVM_BIN, wasi-sdk, or llvm on PATH"
+    );
+    let (stage, _) = build_fixture("c-deps-app", cfg).await;
+    let root = tmp("c-deps-app-run");
+    let rt = fixture_runtime(&root);
+    rt.bind_app("c-deps-app", "org").unwrap();
+    rt.deploy("c-deps-app", "d1", &stage, &lacho_runtime::DeployOptions::default())
+        .unwrap();
+    assert_eq!(
+        get(&rt, "c-deps-app", "/sha"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::remove_dir_all(root);
+}

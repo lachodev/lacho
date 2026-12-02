@@ -214,6 +214,12 @@ struct BuilderFile {
     sdk: Option<PathBuf>,
     /// Per-build limit for cargo, e.g. `"10m"`.
     rust_timeout: Option<String>,
+    /// WASI sysroot (wasi-sdk's `share/wasi-sysroot`) for crates with C
+    /// code; default `LACHO_WASI_SYSROOT`, `WASI_SYSROOT`, or `/opt/wasi-sdk`.
+    wasi_sysroot: Option<PathBuf>,
+    /// LLVM `bin` with `clang` and `llvm-ar` for those crates; default
+    /// `LACHO_LLVM_BIN`, wasi-sdk's `bin`, or the first `llvm-ar` on `PATH`.
+    llvm_bin: Option<PathBuf>,
     /// Build `go.mod` projects.
     #[serde(default)]
     go: bool,
@@ -489,6 +495,12 @@ impl Settings {
                 };
             }
             cfg.sdk = b.sdk.as_deref().map(at);
+            if let Some(dir) = &b.wasi_sysroot {
+                cfg.wasi_sysroot = Some(at(dir));
+            }
+            if let Some(dir) = &b.llvm_bin {
+                cfg.llvm_bin = Some(at(dir));
+            }
             if let Some(t) = &b.rust_timeout {
                 cfg.timeout = std::time::Duration::from_millis(
                     parse_duration_ms(t).context("[builder].rust_timeout")?,

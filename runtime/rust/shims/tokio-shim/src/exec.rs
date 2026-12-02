@@ -462,6 +462,14 @@ impl<T> JoinHandle<T> {
     }
 }
 
+impl<T> std::fmt::Debug for JoinHandle<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinHandle")
+            .field("finished", &self.is_finished())
+            .finish()
+    }
+}
+
 impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
 
@@ -551,6 +559,17 @@ impl JoinError {
     pub fn is_panic(&self) -> bool {
         false
     }
+
+    /// Never called: `is_panic` is false. Tokio's signature, for code that
+    /// resumes a task's panic.
+    pub fn into_panic(self) -> Box<dyn std::any::Any + Send + 'static> {
+        Box::new("task failed")
+    }
+
+    pub fn try_into_panic(self) -> Result<Box<dyn std::any::Any + Send + 'static>, JoinError> {
+        Err(self)
+    }
+
 }
 
 impl From<JoinError> for std::io::Error {
@@ -579,12 +598,24 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub(crate) fn new(inner: tokio_real::runtime::Runtime) -> Self {
+    pub(crate) fn from_inner(inner: tokio_real::runtime::Runtime) -> Self {
         let handle = Handle {
             inner: inner.handle().clone(),
         };
         Self { inner, handle }
     }
+
+    /// Tokio's `Runtime::new`: the multi-thread runtime with everything on,
+    /// which is this one executor here.
+    pub fn new() -> std::io::Result<Self> {
+        crate::builder::Builder::new_multi_thread().enable_all().build()
+    }
+
+    /// Nothing is left to wait for once `block_on` returned: tasks run on
+    /// this executor only while something polls them.
+    pub fn shutdown_timeout(self, _timeout: std::time::Duration) {}
+
+    pub fn shutdown_background(self) {}
 
     pub fn handle(&self) -> &Handle {
         &self.handle

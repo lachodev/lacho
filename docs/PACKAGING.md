@@ -64,6 +64,21 @@ with `ssh -N -L 3001:127.0.0.1:3001 server` running. Only the platform key bring
 - When the app's addons changed since the build, or the server's engine builds differ, the server links and compiles the app itself.
 - Source deploys work as before on a server that has the build tools.
 
+## Rust programs and frameworks
+
+A Rust app can be a normal program: its own `main`, its own tokio runtime, `axum::serve` on a `TcpListener`. Frameworks build apps this way, [Laravel for Rust](https://laravel.com/rust) among them (tested with its starter app, 0.1.4).
+
+- **Settings** come from the app's environment variables (`lacho call env.update ...`), read with `std::env::var`. Laravel needs `APP_KEY` (`base64:` and 32 random bytes), `DB_CONNECTION=postgres` and a `DATABASE_URL`. Any address works, e.g. `postgres://postgres@127.0.0.1/postgres`: the bytes go to the app's Postgres addon.
+- **Files the program reads while it runs** (templates, a Vite manifest) ship with the release and go into the app's folder, at the same paths, when it goes live. By default these are `resources/` and `public/`; `"files": ["templates", "config/app.toml"]` in `lacho.json` names others. What the program writes elsewhere (`storage/`, uploads) stays across deploys.
+- **One-off commands** run the same program with arguments, e.g. Laravel's migrations: `lacho call runs.create app=my-app command="migrate --force"`. The app pauses while the command runs, so one program at a time has its database files; the run reports the exit code and what the program printed.
+- **Crates with C code** (`ring`, `mimalloc`) need clang, `llvm-ar` and a WASI sysroot on the machine that builds: [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) in `/opt/wasi-sdk` has all three. Otherwise set `LACHO_WASI_SYSROOT` and `LACHO_LLVM_BIN` (Homebrew's `llvm` is found by itself), or `[builder] wasi_sysroot` and `llvm_bin` on a server.
+- **The frontend** builds with Node before the deploy: run `npm ci && npm run build` so `public/build/` exists, then `lacho deploy my-app . --build-here`.
+
+Not there yet:
+- **Outbound HTTPS from inside the program.** The host carries plain HTTP outward, so a TLS client in the app (an HTTP client, S3, SQS, a mail API) builds but cannot connect.
+- **Second processes.** A queue worker (`queue:work`), the scheduler (`schedule:run` from cron) and `shell`/`exec` tasks have nowhere to run: an app is one program serving requests. Use the `database` or `redis` queue with work done in requests, or run the command as a one-off run.
+- **WebSockets** (Laravel's Reverb).
+
 ## Mail
 
 Sign-in links go by mail through any provider that takes SMTP (Resend, Amazon SES, Postmark, Mailgun, SendGrid, a server of your own):

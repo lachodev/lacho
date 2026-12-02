@@ -38,10 +38,12 @@ const LIBSQLITE3_SHIM: &[(&str, &str)] = &[
 const TOKIO_SHIM: &[(&str, &str)] = &[
     ("builder.rs", include_str!("../shims/tokio-shim/src/builder.rs")),
     ("exec.rs", include_str!("../shims/tokio-shim/src/exec.rs")),
+    ("fs.rs", include_str!("../shims/tokio-shim/src/fs.rs")),
     ("file_host.rs", include_str!("../shims/tokio-shim/src/file_host.rs")),
     ("host.rs", include_str!("../shims/tokio-shim/src/host.rs")),
     ("lib.rs", include_str!("../shims/tokio-shim/src/lib.rs")),
     ("park.rs", include_str!("../shims/tokio-shim/src/park.rs")),
+    ("process.rs", include_str!("../shims/tokio-shim/src/process.rs")),
     ("tcp.rs", include_str!("../shims/tokio-shim/src/tcp.rs")),
     ("time.rs", include_str!("../shims/tokio-shim/src/time.rs")),
 ];
@@ -62,6 +64,13 @@ pub struct RustConfig {
     /// Local `lacho-sdk` checkout patched over the crates.io one.
     pub sdk: Option<PathBuf>,
     pub timeout: Duration,
+    /// WASI libc headers and libraries for crates with C code (`ring`, a C
+    /// allocator). Without one, those crates do not compile for wasm.
+    pub wasi_sysroot: Option<PathBuf>,
+    /// An LLVM `bin` with `clang` and `llvm-ar` for those crates: a system
+    /// `ar` (macOS's) writes wasm objects into an archive the linker cannot
+    /// read.
+    pub llvm_bin: Option<PathBuf>,
 }
 
 impl Default for RustConfig {
@@ -70,8 +79,45 @@ impl Default for RustConfig {
             cargo: "cargo".into(),
             sdk: None,
             timeout: Duration::from_secs(600),
+            wasi_sysroot: wasi_sysroot_from_env(),
+            llvm_bin: llvm_bin_from_env(),
         }
     }
+}
+
+/// `LACHO_LLVM_BIN`, else the first of: wasi-sdk's `bin`, a `PATH` entry, or
+/// Homebrew's LLVM, that has `llvm-ar`.
+fn llvm_bin_from_env() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("LACHO_LLVM_BIN") {
+        return Some(PathBuf::from(dir));
+    }
+    let sdk = std::env::var_os("WASI_SDK_PATH")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([PathBuf::from("/opt/wasi-sdk")])
+        .map(|sdk| sdk.join("bin"));
+    let path: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let brew = ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"].map(PathBuf::from);
+    sdk.chain(path)
+        .chain(brew)
+        .find(|dir| dir.join("llvm-ar").is_file())
+}
+
+/// `LACHO_WASI_SYSROOT` or `WASI_SYSROOT`, else the one a wasi-sdk install
+/// ships (`WASI_SDK_PATH`, or `/opt/wasi-sdk`).
+fn wasi_sysroot_from_env() -> Option<PathBuf> {
+    let named = ["LACHO_WASI_SYSROOT", "WASI_SYSROOT"]
+        .iter()
+        .filter_map(|k| std::env::var_os(k))
+        .map(PathBuf::from);
+    let sdk = std::env::var_os("WASI_SDK_PATH")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([PathBuf::from("/opt/wasi-sdk")])
+        .map(|sdk| sdk.join("share/wasi-sysroot"));
+    named.chain(sdk).find(|dir| dir.join("include").is_dir())
 }
 
 pub async fn build(
@@ -93,6 +139,19 @@ pub async fn build(
     }
     let socket = is_socket_guest(root);
     let target = if socket { SOCKET_TARGET } else { TARGET };
+    if let Some(sysroot) = &cfg.wasi_sysroot {
+        // The `cc` crate passes it to clang as `--sysroot`.
+        cmd.env("WASI_SYSROOT", sysroot);
+    }
+    if let Some(bin) = &cfg.llvm_bin {
+        // For the program's target only: the build machine's own C keeps its
+        // compiler.
+        let target = if socket { SOCKET_TARGET } else { TARGET }.replace('-', "_");
+        cmd.env(format!("AR_{target}"), bin.join("llvm-ar"));
+        if bin.join("clang").is_file() {
+            cmd.env(format!("CC_{target}"), bin.join("clang"));
+        }
+    }
     cmd.env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_TERM_COLOR", "never")
         .arg("build")
@@ -128,6 +187,21 @@ pub async fn build(
         .as_ref()
         .and_then(|meta| resolved_pkg(meta, "home"))
         .filter(|(_, src)| home_is_unix_only(src));
+    // rustls-native-certs has no store to read on wasm32.
+    let native_certs = meta
+        .as_ref()
+        .and_then(|meta| resolved_pkg(meta, "rustls-native-certs"))
+        .filter(|(_, src)| native_certs_lack_wasi(src));
+    // crossterm (tables and prompts in a console) has no terminal on wasm32.
+    let crossterm = meta
+        .as_ref()
+        .and_then(|meta| resolved_pkg(meta, "crossterm"))
+        .filter(|(_, src)| crossterm_lacks_wasi(src));
+    // symlink (tracing-appender's latest-log link) knows Unix and Windows.
+    let symlink = meta
+        .as_ref()
+        .and_then(|meta| resolved_pkg(meta, "symlink"))
+        .filter(|(_, src)| symlink_lacks_wasi(src));
     // wasite 1 reads the environment through WASI preview 2.
     let wasite = meta
         .as_ref()
@@ -137,8 +211,14 @@ pub async fn build(
         .as_ref()
         .and_then(|meta| resolved_pkg(meta, "libsqlite3-sys"));
     // The shims are `[patch]`ed in, which rewrites Cargo.lock: put it back.
-    let host_api =
-        socket || socket2.is_some() || sqlite.is_some() || wasite.is_some() || home.is_some();
+    let host_api = socket
+        || socket2.is_some()
+        || sqlite.is_some()
+        || wasite.is_some()
+        || home.is_some()
+        || native_certs.is_some()
+        || crossterm.is_some()
+        || symlink.is_some();
     let _lock = host_api.then(|| LockRestore::capture(&root.join("Cargo.lock")));
     if !host_api && root.join("Cargo.lock").is_file() {
         cmd.arg("--locked");
@@ -179,6 +259,27 @@ pub async fn build(
         let patched = prepare_home(target_dir, version, src)?;
         cmd.arg("--config").arg(format!(
             "patch.crates-io.home.path={}",
+            serde_json::to_string(&patched.to_string_lossy())?
+        ));
+    }
+    if let Some((version, src)) = &native_certs {
+        let patched = prepare_native_certs(target_dir, version, src)?;
+        cmd.arg("--config").arg(format!(
+            "patch.crates-io.rustls-native-certs.path={}",
+            serde_json::to_string(&patched.to_string_lossy())?
+        ));
+    }
+    if let Some((version, src)) = &crossterm {
+        let patched = prepare_crossterm(target_dir, version, src)?;
+        cmd.arg("--config").arg(format!(
+            "patch.crates-io.crossterm.path={}",
+            serde_json::to_string(&patched.to_string_lossy())?
+        ));
+    }
+    if let Some((version, src)) = &symlink {
+        let patched = prepare_symlink(target_dir, version, src)?;
+        cmd.arg("--config").arg(format!(
+            "patch.crates-io.symlink.path={}",
             serde_json::to_string(&patched.to_string_lossy())?
         ));
     }
@@ -740,6 +841,166 @@ fn prepare_home(target_dir: &Path, version: &str, src: &Path) -> anyhow::Result<
     }
     copy_dir(src, &dest)?;
     replace_in_sources(&dest, HOME_UNIX_ONLY, HOME_HERE_TOO)?;
+    Ok(dest)
+}
+
+const NATIVE_CERTS_MACOS: &str = "#[cfg(target_os = \"macos\")]\nuse macos as platform;\n";
+
+/// The program's certificate store on wasm32: Mozilla's roots. With it, the
+/// crates that use one (the AWS SDK's client) compile. The host's outbound
+/// path takes plain HTTP, so a TLS connection made inside the program still
+/// fails when it is dialed.
+const NATIVE_CERTS_WASI: &str = r#"
+#[cfg(target_os = "wasi")]
+mod platform {
+    pub(crate) fn load_native_certs() -> crate::CertificateResult {
+        crate::CertificateResult {
+            certs: webpki_root_certs::TLS_SERVER_ROOT_CERTS.to_vec(),
+            errors: Vec::new(),
+        }
+    }
+}
+"#;
+
+fn native_certs_lack_wasi(src: &Path) -> bool {
+    std::fs::read_to_string(src.join("src/lib.rs")).is_ok_and(|lib| {
+        lib.contains(NATIVE_CERTS_MACOS) && !lib.contains("target_os = \"wasi\"")
+    })
+}
+
+/// A copy of `rustls-native-certs` with a store on wasm32.
+fn prepare_native_certs(target_dir: &Path, version: &str, src: &Path) -> anyhow::Result<PathBuf> {
+    let dest = target_dir.join(format!("lacho-rustls-native-certs-{version}"));
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).ok();
+    }
+    copy_dir(src, &dest)?;
+    replace_in_sources(
+        &dest,
+        NATIVE_CERTS_MACOS,
+        &format!("{NATIVE_CERTS_MACOS}{NATIVE_CERTS_WASI}"),
+    )?;
+    let manifest_path = dest.join("Cargo.toml");
+    let mut manifest = std::fs::read_to_string(&manifest_path)?;
+    manifest.push_str(
+        "\n[target.'cfg(target_os = \"wasi\")'.dependencies.webpki-root-certs]\nversion = \"1\"\n",
+    );
+    std::fs::write(&manifest_path, manifest)?;
+    Ok(dest)
+}
+
+const CROSSTERM_RAW_UNIX: &str = "    #[cfg(unix)]\n    {\n        Ok(sys::is_raw_mode_enabled())\n    }";
+const CROSSTERM_RAW_HERE_TOO: &str =
+    "    #[cfg(any(unix, target_os = \"wasi\"))]\n    {\n        Ok(sys::is_raw_mode_enabled())\n    }";
+
+/// A program on wasm32 writes to a log, not a terminal: no raw mode, and the
+/// size a terminal has when it does not say.
+const CROSSTERM_WASI: &str = r#"
+#[cfg(target_os = "wasi")]
+#[cfg(feature = "events")]
+pub use self::wasi::supports_keyboard_enhancement;
+#[cfg(target_os = "wasi")]
+pub(crate) use self::wasi::{
+    disable_raw_mode, enable_raw_mode, is_raw_mode_enabled, size, window_size,
+};
+
+#[cfg(target_os = "wasi")]
+mod wasi {
+    use std::io;
+
+    use crate::terminal::WindowSize;
+
+    fn no_terminal() -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, "no terminal on wasm32")
+    }
+
+    pub(crate) fn is_raw_mode_enabled() -> bool {
+        false
+    }
+
+    pub(crate) fn enable_raw_mode() -> io::Result<()> {
+        Err(no_terminal())
+    }
+
+    pub(crate) fn disable_raw_mode() -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn size() -> io::Result<(u16, u16)> {
+        Ok((80, 24))
+    }
+
+    pub(crate) fn window_size() -> io::Result<WindowSize> {
+        Err(no_terminal())
+    }
+
+    #[cfg(feature = "events")]
+    pub fn supports_keyboard_enhancement() -> io::Result<bool> {
+        Ok(false)
+    }
+}
+"#;
+
+/// A crossterm source with its line endings as `\n` (it ships `\r\n`).
+fn read_lf(path: &Path) -> std::io::Result<String> {
+    Ok(std::fs::read_to_string(path)?.replace("\r\n", "\n"))
+}
+
+fn crossterm_lacks_wasi(src: &Path) -> bool {
+    let terminal = read_lf(&src.join("src/terminal.rs"));
+    let sys = read_lf(&src.join("src/terminal/sys.rs"));
+    matches!((terminal, sys), (Ok(t), Ok(s)) if t.contains(CROSSTERM_RAW_UNIX) && !s.contains("wasi"))
+}
+
+/// A copy of `crossterm` whose terminal functions compile for the program.
+fn prepare_crossterm(target_dir: &Path, version: &str, src: &Path) -> anyhow::Result<PathBuf> {
+    let dest = target_dir.join(format!("lacho-crossterm-{version}"));
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).ok();
+    }
+    copy_dir(src, &dest)?;
+    let terminal = dest.join("src/terminal.rs");
+    let text = read_lf(&terminal)?.replace(CROSSTERM_RAW_UNIX, CROSSTERM_RAW_HERE_TOO);
+    std::fs::write(&terminal, text)?;
+    let sys = dest.join("src/terminal/sys.rs");
+    let text = read_lf(&sys)? + CROSSTERM_WASI;
+    std::fs::write(&sys, text)?;
+    Ok(dest)
+}
+
+const SYMLINK_PLATFORMS: &str = "#[cfg(any(target_os = \"redox\", unix, windows))]";
+const SYMLINK_PLATFORMS_WASI: &str =
+    "#[cfg(any(target_os = \"redox\", unix, windows, target_os = \"wasi\"))]";
+const SYMLINK_WASI: &str = r#"
+#[cfg(target_os = "wasi")]
+mod internal {
+    pub use std::fs::remove_file as remove_symlink_dir;
+    pub use std::fs::remove_file as remove_symlink_auto;
+    pub use std::os::wasi::fs::{
+        symlink_path as symlink_auto, symlink_path as symlink_dir, symlink_path as symlink_file,
+    };
+}
+"#;
+
+fn symlink_lacks_wasi(src: &Path) -> bool {
+    std::fs::read_to_string(src.join("src/lib.rs"))
+        .is_ok_and(|lib| lib.contains(SYMLINK_PLATFORMS) && !lib.contains("wasi"))
+}
+
+/// A copy of `symlink` with WASI's symlinks.
+fn prepare_symlink(target_dir: &Path, version: &str, src: &Path) -> anyhow::Result<PathBuf> {
+    let dest = target_dir.join(format!("lacho-symlink-{version}"));
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).ok();
+    }
+    copy_dir(src, &dest)?;
+    let lib = dest.join("src/lib.rs");
+    // `symlink_path` is not stable on WASI yet; socket guests build with
+    // RUSTC_BOOTSTRAP (for `-Zbuild-std`), so the feature can be named.
+    let text = "#![cfg_attr(target_os = \"wasi\", feature(wasi_ext))]\n".to_string()
+        + &std::fs::read_to_string(&lib)?.replace(SYMLINK_PLATFORMS, SYMLINK_PLATFORMS_WASI)
+        + SYMLINK_WASI;
+    std::fs::write(&lib, text)?;
     Ok(dest)
 }
 
@@ -1659,5 +1920,71 @@ features = ["all"]
         listed.sort();
         assert_eq!(listed, on_disk);
     }
-}
 
+    /// A fake crate at a fresh temp folder with `files` in it.
+    fn fake_crate(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lacho-fake-{name}-{}-{nanos}", std::process::id()));
+        for (path, text) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn native_certs_get_a_store_on_wasi() {
+        let lib = "#[cfg(target_os = \"macos\")]\nmod macos;\n#[cfg(target_os = \"macos\")]\nuse macos as platform;\n\npub fn load_native_certs() {}\n";
+        let src = fake_crate("certs", &[("src/lib.rs", lib), ("Cargo.toml", "[package]\nname = \"rustls-native-certs\"\n")]);
+        assert!(super::native_certs_lack_wasi(&src));
+        let out = super::prepare_native_certs(&src.with_extension("out"), "0.8.5", &src).unwrap();
+        let lib = std::fs::read_to_string(out.join("src/lib.rs")).unwrap();
+        assert!(lib.contains("use macos as platform;\n\n#[cfg(target_os = \"wasi\")]\nmod platform {"), "{lib}");
+        assert!(lib.contains("webpki_root_certs::TLS_SERVER_ROOT_CERTS"), "{lib}");
+        let manifest = std::fs::read_to_string(out.join("Cargo.toml")).unwrap();
+        assert!(
+            manifest.ends_with("[target.'cfg(target_os = \"wasi\")'.dependencies.webpki-root-certs]\nversion = \"1\"\n"),
+            "{manifest}"
+        );
+        assert!(!super::native_certs_lack_wasi(&out), "patched once");
+        let _ = std::fs::remove_dir_all(src.with_extension("out"));
+        let _ = std::fs::remove_dir_all(src);
+    }
+
+    #[test]
+    fn crossterm_with_crlf_gets_a_terminal_on_wasi() {
+        // crossterm ships its sources with `\r\n`.
+        let terminal = "pub fn is_raw_mode_enabled() -> io::Result<bool> {\r\n    #[cfg(unix)]\r\n    {\r\n        Ok(sys::is_raw_mode_enabled())\r\n    }\r\n\r\n    #[cfg(windows)]\r\n    {\r\n        sys::is_raw_mode_enabled()\r\n    }\r\n}\r\n";
+        let sys = "#[cfg(unix)]\r\nmod unix;\r\n";
+        let src = fake_crate("crossterm", &[("src/terminal.rs", terminal), ("src/terminal/sys.rs", sys)]);
+        assert!(super::crossterm_lacks_wasi(&src));
+        let out = super::prepare_crossterm(&src.with_extension("out"), "0.29.0", &src).unwrap();
+        let terminal = std::fs::read_to_string(out.join("src/terminal.rs")).unwrap();
+        assert!(terminal.contains(super::CROSSTERM_RAW_HERE_TOO), "{terminal}");
+        let sys = std::fs::read_to_string(out.join("src/terminal/sys.rs")).unwrap();
+        assert!(sys.starts_with("#[cfg(unix)]\nmod unix;\n"), "{sys}");
+        assert!(sys.contains("mod wasi {"), "{sys}");
+        assert!(!super::crossterm_lacks_wasi(&out), "patched once");
+        let _ = std::fs::remove_dir_all(src.with_extension("out"));
+        let _ = std::fs::remove_dir_all(src);
+    }
+
+    #[test]
+    fn symlink_gets_wasi_links() {
+        let lib = "//! Symlinks.\n\n#[cfg(any(target_os = \"redox\", unix))]\nmod internal {}\n\n#[cfg(any(target_os = \"redox\", unix, windows))]\npub fn symlink_file() {}\n";
+        let src = fake_crate("symlink", &[("src/lib.rs", lib)]);
+        assert!(super::symlink_lacks_wasi(&src));
+        let out = super::prepare_symlink(&src.with_extension("out"), "0.1.0", &src).unwrap();
+        let lib = std::fs::read_to_string(out.join("src/lib.rs")).unwrap();
+        assert!(lib.starts_with("#![cfg_attr(target_os = \"wasi\", feature(wasi_ext))]\n//! Symlinks."), "{lib}");
+        assert!(lib.contains(super::SYMLINK_PLATFORMS_WASI), "{lib}");
+        assert!(lib.contains("symlink_path as symlink_file"), "{lib}");
+        assert!(!super::symlink_lacks_wasi(&out), "patched once");
+        let _ = std::fs::remove_dir_all(src.with_extension("out"));
+        let _ = std::fs::remove_dir_all(src);
+    }
+}

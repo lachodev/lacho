@@ -115,6 +115,56 @@ pub struct ProjectFile {
     /// Directory of the web project, relative to the project root.
     #[serde(default)]
     pub ui: Option<String>,
+    /// Project files the program reads while it runs (templates, a build
+    /// manifest), relative to the project root. They go into the app's
+    /// folder, at the same paths, when the release goes live. Default for a
+    /// program: `resources/` and `public/`, those present.
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+}
+
+/// Where a build puts the files of `ProjectFile::files`.
+pub const STAGE_FILES: &str = "files";
+/// What a program gets when `lacho.json` names no files.
+const DEFAULT_FILES: &[&str] = &["resources", "public"];
+
+/// Copy the files the program reads at runtime into `stage/files`.
+pub async fn stage_files(
+    root: &Path,
+    project: &ProjectFile,
+    stage: &Path,
+    log: &mut String,
+) -> anyhow::Result<()> {
+    let named = project.files.is_some();
+    let list: Vec<String> = match &project.files {
+        Some(list) => list.clone(),
+        None => DEFAULT_FILES.iter().map(|s| s.to_string()).collect(),
+    };
+    let mut copied = Vec::new();
+    for entry in &list {
+        let src = inside(root, entry)?;
+        let rel_path = rel(root, &src);
+        let dst = stage.join(STAGE_FILES).join(&rel_path);
+        if src.is_dir() {
+            copy_dir(&src, &dst).await?;
+        } else if src.is_file() {
+            if let Some(parent) = dst.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::copy(&src, &dst)
+                .await
+                .with_context(|| format!("copy {}", src.display()))?;
+        } else if named {
+            bail!("lacho.json files: {entry} is not in the project");
+        } else {
+            continue;
+        }
+        copied.push(rel_path);
+    }
+    if !copied.is_empty() {
+        log.push_str(&format!("files: {}\n", copied.join(", ")));
+    }
+    Ok(())
 }
 
 impl ProjectFile {
@@ -152,6 +202,7 @@ impl Builder for PrebuiltBuilder {
                 .await
                 .with_context(|| format!("copy {}", src.display()))?;
             log.push_str(&format!("guest: {}\n", rel(req.project_root, src)));
+            stage_files(req.project_root, &project, req.stage, &mut log).await?;
         }
 
         let static_src = match &project.static_dir {

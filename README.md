@@ -2,7 +2,7 @@
 
 Lacho runs apps, the public edge, the API, and the dashboard from one binary.
 
-An app is a WebAssembly guest. A Rust app uses the SDK and [axum](https://github.com/tokio-rs/axum). A Go app is a `go.mod` module. The edge sends `https://{app}.{public_base}` to that guest. Concurrent requests stay in flight: a wait on a file, a query, a fetch, or a sleep leaves the others running. SQLite, Postgres, and Valkey run beside the app as addons. The dashboard is itself an app, deployed from `dashboard/` on first start.
+An app is a WebAssembly guest. A Rust app uses the SDK and [axum](https://github.com/tokio-rs/axum), or is a normal program serving with `axum::serve` (frameworks such as Laravel for Rust; see [docs/PACKAGING.md](docs/PACKAGING.md#rust-programs-and-frameworks)). A Go app is a `go.mod` module. The edge sends `https://{app}.{public_base}` to that guest. Concurrent requests stay in flight: a wait on a file, a query, a fetch, or a sleep leaves the others running. SQLite, Postgres, and Valkey run beside the app as addons. The dashboard is itself an app, deployed from `dashboard/` on first start.
 
 GitHub is optional. Create an app and deploy a directory, or link a repository and deploy on push.
 

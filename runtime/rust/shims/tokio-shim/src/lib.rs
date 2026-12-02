@@ -37,7 +37,10 @@ mod file_host;
 pub use tokio_real::io;
 
 #[cfg(all(target_os = "wasi", feature = "macros"))]
-pub use tokio_real::{pin, select};
+pub use tokio_real::{join, pin, select, try_join};
+
+#[cfg(all(target_os = "wasi", feature = "rt"))]
+pub use tokio_real::task_local;
 
 #[cfg(all(target_os = "wasi", feature = "macros"))]
 #[doc(hidden)]
@@ -70,72 +73,17 @@ pub use tokio_real::sync;
 pub mod time;
 
 #[cfg(all(target_os = "wasi", feature = "fs"))]
-pub mod fs {
-    use std::io;
-    use std::path::{Path, PathBuf};
-    use std::task::{Context, Poll};
+pub mod fs;
 
-    use lacho_platform_host::HostBytes;
+#[cfg(all(target_os = "wasi", feature = "process"))]
+pub mod process;
 
-    pub async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-        let path = path.as_ref().to_string_lossy().into_owned();
-        let id = match lacho_platform_host::file_io(1, path.as_bytes(), 0, &[], 8 * 1024 * 1024) {
-            Ok((3, id, _)) => id,
-            Ok((0, _, bytes)) => return Ok(bytes),
-            _ => return Err(io::Error::other("file read failed")),
-        };
-        std::future::poll_fn(|cx| {
-            crate::park::register(cx.waker());
-            match lacho_platform_host::io_poll(id) {
-                Ok(HostBytes::Ready(bytes)) => Poll::Ready(Ok(bytes)),
-                Ok(HostBytes::Pending(_)) => Poll::Pending,
-                Err(()) => Poll::Ready(Err(io::Error::other("file read failed"))),
-            }
-        })
-        .await
-    }
-
-    pub async fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
-        let path = path.as_ref().to_string_lossy().into_owned();
-        let contents = contents.as_ref();
-        let id = match lacho_platform_host::file_io(2, path.as_bytes(), 0, contents, 0) {
-            Ok((3, id, _)) => id,
-            Ok((0, _, _)) => return Ok(()),
-            _ => return Err(io::Error::other("file write failed")),
-        };
-        std::future::poll_fn(|cx| {
-            crate::park::register(cx.waker());
-            match lacho_platform_host::io_poll(id) {
-                Ok(HostBytes::Ready(_)) => Poll::Ready(Ok(())),
-                Ok(HostBytes::Pending(_)) => Poll::Pending,
-                Err(()) => Poll::Ready(Err(io::Error::other("file write failed"))),
-            }
-        })
-        .await
-    }
-
-    /// Directory entry. sqlx turns on `tokio-stream/fs`, which names these types.
-    #[derive(Debug)]
-    pub struct DirEntry {
-        path: PathBuf,
-    }
-
-    impl DirEntry {
-        pub fn path(&self) -> PathBuf {
-            self.path.clone()
-        }
-    }
-
-    #[derive(Debug)]
-    pub struct ReadDir;
-
-    impl ReadDir {
-        pub fn poll_next_entry(
-            &mut self,
-            _cx: &mut Context<'_>,
-        ) -> Poll<io::Result<Option<DirEntry>>> {
-            Poll::Ready(Ok(None))
-        }
+/// The host stops an app; no signal reaches it. Shutdown code that waits on
+/// Ctrl+C builds and waits for good.
+#[cfg(all(target_os = "wasi", feature = "signal"))]
+pub mod signal {
+    pub async fn ctrl_c() -> std::io::Result<()> {
+        std::future::pending().await
     }
 }
 

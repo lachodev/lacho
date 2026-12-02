@@ -133,6 +133,8 @@ pub(crate) struct Inner {
 
 /// Tables in a guest with every engine linked in (guest, SQLite, Valkey, Postgres).
 const ONE_WASM_TABLES: u32 = 4;
+/// Funcref entries a table may have.
+const TABLE_ELEMENTS_MAX: usize = 100_000;
 /// Threads one app's module may run on at once (guest + engines, with room
 /// for more Postgres backends).
 const THREADS_PER_APP: u32 = 8;
@@ -213,9 +215,14 @@ pub fn build_engine_for(max_instances: u32, target: Option<&str>) -> Result<Engi
     // One-wasm guests carry a funcref table per merged engine: guest +
     // SQLite + Valkey + Postgres.
     pool.max_tables_per_module(ONE_WASM_TABLES);
-    // Postgres alone is ~25k functions; the merged vmctx is ~1.2MiB.
-    pool.max_core_instance_size(2 * 1024 * 1024);
+    // Postgres alone is ~25k functions; the merged vmctx is ~1.2MiB. A
+    // framework's guest with Postgres (Laravel for Rust) is ~2.2MiB.
+    pool.max_core_instance_size(4 * 1024 * 1024);
     pool.total_tables(modules.saturating_mul(ONE_WASM_TABLES));
+    // A framework's guest has many functions reached through its table
+    // (Laravel for Rust: 28k entries); Wasmtime's default stops at 20k. The
+    // slots are reserved address space; a module touches what it declares.
+    pool.table_elements(TABLE_ELEMENTS_MAX);
     pool.total_gc_heaps(modules);
     pool.max_memory_size(WASM32_MAX_LINEAR_MEMORY as usize);
     pool.max_unused_warm_slots(max_instances);

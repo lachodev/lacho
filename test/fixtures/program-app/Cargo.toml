@@ -1,0 +1,17 @@
+[package]
+name = "program-app"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# A program as frameworks write one (Laravel for Rust): its own runtime,
+# tokio's files, processes and signals, `std::env`, files it ships, and
+# crates with nothing for wasm32 of their own.
+[dependencies]
+axum = "0.7"
+crossterm = { version = "0.29", default-features = false }
+rustls-native-certs = "0.8"
+symlink = "0.1"
+tokio = { version = "1", features = ["full"] }

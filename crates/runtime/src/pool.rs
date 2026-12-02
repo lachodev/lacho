@@ -215,6 +215,7 @@ impl Runtime {
             budget,
             env,
             fetch_ctx,
+            run: None,
         });
         let warm = match warm {
             Ok(w) => w,
@@ -417,6 +418,70 @@ impl Runtime {
         let gate = self.gate(app_id);
         let _gate = gate.lock().expect("gate poisoned");
         self.remove_slot(app_id, None);
+    }
+
+    /// Run the app's program once with `args` (after its name), as a socket
+    /// guest's one-off command such as `migrate`. The app is held meanwhile:
+    /// its warm instance closes first and requests wait, so one program at a
+    /// time has its engines' files. Returns the exit code and what it printed.
+    pub(crate) fn run_program(
+        &self,
+        app_id: &str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<(i32, String), ServeError> {
+        let dir = self.app_dir(app_id).map_err(ServeError::Internal)?;
+        let guest = self
+            .load_guest(app_id, &dir)?
+            .ok_or(ServeError::NotDeployed)?;
+        self.exclusive(app_id, true, |dir| {
+            let limits = policy::effective(dir, self.inner.cfg.defaults.clone())?;
+            let budget = self.inner.orgs.budget_for_app(app_id)?;
+            let env = if secrets::has_key(dir) {
+                secrets::load(dir, app_id)?
+            } else {
+                HashMap::new()
+            };
+            let fetch_ctx = FetchCallContext {
+                app_id: app_id.to_string(),
+                durable_dir: dir.to_path_buf(),
+                limits: limits.clone(),
+                last_used_ms: crate::new_last_used(),
+                gate: Arc::clone(&self.inner.egress),
+                orgs: Some(Arc::clone(&self.inner.orgs)),
+            };
+            let argv = std::iter::once(app_id.to_string())
+                .chain(args.iter().cloned())
+                .collect();
+            let run = crate::guest::ProgramRun::new(argv);
+            let mut warm = Warm::wake(WakeInput {
+                engine: &self.inner.engine,
+                app_id,
+                durable_dir: dir,
+                limits,
+                guest: Some(guest),
+                addon_modules: &self.inner.addon_modules,
+                budget,
+                env,
+                fetch_ctx,
+                run: Some(Arc::clone(&run)),
+            })?;
+            let code = run.wait(timeout);
+            let output = warm.take_guest_output();
+            // What the program wrote reaches the engines' files before the
+            // next wake opens them.
+            let flushed = warm.flush_addons();
+            drop(warm);
+            flushed.context("flush addons after the run")?;
+            match code {
+                Some(code) => Ok((code, output)),
+                None => anyhow::bail!(
+                    "the command did not finish in {}s; it was stopped\n{output}",
+                    timeout.as_secs()
+                ),
+            }
+        })
+        .map_err(ServeError::Internal)
     }
 
     /// Drop the warm slot and its guest image so the next request boots the
