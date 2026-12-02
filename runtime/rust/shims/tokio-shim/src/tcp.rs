@@ -19,6 +19,8 @@ use crate::park;
 const CLASS_POSTGRES: i32 = 1;
 const CLASS_VALKEY: i32 = 2;
 const CLASS_HTTP: i32 = 3;
+/// The app's own TLS: a stream through the host to the server it names.
+const CLASS_TLS: i32 = 4;
 
 pub trait ToSocketAddrs {
     fn to_socket_addr(&self) -> io::Result<SocketAddr>;
@@ -139,7 +141,7 @@ impl TcpSocket {
         Ok(TcpStream {
             local: SocketAddr::from(([127, 0, 0, 1], 0)),
             peer: addr,
-            mode: Mutex::new(Mode::dial(self.id)),
+            mode: Mutex::new(Mode::dial(self.id, addr.port())),
         })
     }
 }
@@ -203,6 +205,8 @@ enum Mode {
     },
     Dial {
         id: u32,
+        /// The port the program connected to (0 when it is not known).
+        port: u16,
         outgoing: Vec<u8>,
         incoming: Vec<u8>,
         read_at: usize,
@@ -223,9 +227,10 @@ enum Mode {
 }
 
 impl Mode {
-    fn dial(id: u32) -> Mode {
+    fn dial(id: u32, port: u16) -> Mode {
         Mode::Dial {
             id,
+            port,
             outgoing: Vec::new(),
             incoming: Vec::new(),
             read_at: 0,
@@ -288,7 +293,7 @@ impl TcpStream {
         Ok(TcpStream {
             local: SocketAddr::from(([127, 0, 0, 1], 0)),
             peer,
-            mode: Mutex::new(Mode::dial(id as u32)),
+            mode: Mutex::new(Mode::dial(id as u32, peer.port())),
         })
     }
 
@@ -298,7 +303,7 @@ impl TcpStream {
     /// anything was written: the bytes written so far live in this stream.
     pub fn into_std(self) -> io::Result<std::net::TcpStream> {
         let fd = match &*self.mode() {
-            Mode::Dial { id, outgoing, sent: 0, .. } if outgoing.is_empty() => {
+            Mode::Dial { id, outgoing, sent: 0, class: 0, .. } if outgoing.is_empty() => {
                 (*id as i32) | (1 << 30)
             }
             _ => {
@@ -322,7 +327,8 @@ impl TcpStream {
         Ok(TcpStream {
             local: SocketAddr::from(([127, 0, 0, 1], 0)),
             peer: SocketAddr::from(([127, 0, 0, 1], 0)),
-            mode: Mutex::new(Mode::dial(id)),
+            // The port did not come along; TLS's own is assumed.
+            mode: Mutex::new(Mode::dial(id, 0)),
         })
     }
 
@@ -450,6 +456,17 @@ impl Mode {
             // connection before writing. Wait until the response has been sent.
             Mode::Accepted { sent: false, .. } => wait(self),
             Mode::Accepted { .. } => Poll::Ready(Ok(Avail::Eof)),
+            Mode::Dial { .. } if self.is_stream() => {
+                match self.exchange().and_then(|()| self.stream_recv()) {
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return wait(self),
+                    Err(e) => return Poll::Ready(Err(e)),
+                    Ok(()) => {}
+                }
+                if arrived(self) {
+                    return Poll::Ready(Ok(Avail::Data));
+                }
+                Poll::Ready(Ok(Avail::Eof))
+            }
             Mode::Dial { .. } => {
                 match self.exchange() {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => return wait(self),
@@ -572,6 +589,9 @@ impl Mode {
     /// Send what is written on a dialed connection, once it is a whole
     /// message, and take the reply. `WouldBlock` while the host works on it.
     fn exchange(&mut self) -> io::Result<()> {
+        if self.is_stream() {
+            return self.stream_send();
+        }
         let Mode::Dial {
             id,
             outgoing,
@@ -582,6 +602,7 @@ impl Mode {
             class,
             closed,
             reader,
+            ..
         } = self
         else {
             return Ok(());
@@ -636,6 +657,103 @@ impl Mode {
         }
         Ok(())
     }
+}
+
+impl Mode {
+    /// A TLS connection: it began with a ClientHello (a handshake record).
+    /// Its bytes go through the host as a stream, not as exchanges.
+    fn is_stream(&self) -> bool {
+        match self {
+            Mode::Dial { class, .. } if *class == CLASS_TLS => true,
+            Mode::Dial {
+                class: 0,
+                sent: 0,
+                round: 0,
+                outgoing,
+                ..
+            } => outgoing.first() == Some(&0x16),
+            _ => false,
+        }
+    }
+
+    /// Hand what the program wrote to the host. The ClientHello goes once it
+    /// is whole: the host reads the server's name from it.
+    fn stream_send(&mut self) -> io::Result<()> {
+        let Mode::Dial {
+            id,
+            port,
+            outgoing,
+            class,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        if *class == 0 {
+            if !tls_record_complete(outgoing) {
+                return Ok(());
+            }
+            *class = CLASS_TLS;
+        }
+        if outgoing.is_empty() {
+            return Ok(());
+        }
+        lacho_platform_host::stream_write(*id as i32, *port, outgoing).map_err(|()| {
+            io::Error::new(
+                ErrorKind::ConnectionRefused,
+                "the host refused or lost this TLS connection; the app's logs say why",
+            )
+        })?;
+        outgoing.clear();
+        Ok(())
+    }
+
+    /// Take what the server sent. `WouldBlock` while nothing has arrived.
+    fn stream_recv(&mut self) -> io::Result<()> {
+        let Mode::Dial {
+            id,
+            incoming,
+            read_at,
+            class,
+            closed,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        if *read_at < incoming.len() || *closed {
+            return Ok(());
+        }
+        if *class != CLASS_TLS {
+            // The ClientHello is not whole yet: the next write wakes the reader.
+            return Err(io::Error::new(ErrorKind::WouldBlock, "pending"));
+        }
+        let mut buf = vec![0u8; 64 * 1024];
+        match lacho_platform_host::stream_read(*id as i32, &mut buf) {
+            lacho_platform_host::StreamRead::Data(n) => {
+                incoming.clear();
+                incoming.extend_from_slice(&buf[..n]);
+                *read_at = 0;
+                Ok(())
+            }
+            lacho_platform_host::StreamRead::Eof => {
+                *closed = true;
+                Ok(())
+            }
+            lacho_platform_host::StreamRead::Pending => {
+                Err(io::Error::new(ErrorKind::WouldBlock, "pending"))
+            }
+            lacho_platform_host::StreamRead::Failed => Err(io::Error::new(
+                ErrorKind::ConnectionReset,
+                "the TLS connection failed; the app's logs say why",
+            )),
+        }
+    }
+}
+
+/// A whole TLS record is at the start of `bytes`.
+fn tls_record_complete(bytes: &[u8]) -> bool {
+    bytes.len() >= 5 && bytes.len() >= 5 + u16::from_be_bytes([bytes[3], bytes[4]]) as usize
 }
 
 /// The messages of a Postgres stream after startup: (type, body).

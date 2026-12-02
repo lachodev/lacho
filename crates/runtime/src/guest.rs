@@ -198,6 +198,52 @@ impl StdoutStream for LogCapture {
             buffer: Arc::clone(&self.buffer),
         })
     }
+
+    /// A write lands in the buffer at once, as stdio's does. The default
+    /// adapter hands writes to a tokio task on the app's lane; a guest
+    /// thread writing a log line while the lane is blocked inside the guest
+    /// then waits for good, and the app hangs.
+    fn p2_stream(&self) -> Box<dyn wasmtime_wasi::p2::OutputStream> {
+        Box::new(LogOutput {
+            buffer: Arc::clone(&self.buffer),
+        })
+    }
+}
+
+/// Guest stdout/stderr written straight into the capture buffer.
+struct LogOutput {
+    buffer: Arc<Mutex<BytesMut>>,
+}
+
+impl wasmtime_wasi::p2::OutputStream for LogOutput {
+    fn write(&mut self, bytes: bytes::Bytes) -> wasmtime_wasi::p2::StreamResult<()> {
+        let mut slot = self.buffer.lock().expect("log capture poisoned");
+        if slot.len() < LOG_CAPTURE_CAP {
+            let room = LOG_CAPTURE_CAP - slot.len();
+            slot.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> wasmtime_wasi::p2::StreamResult<()> {
+        Ok(())
+    }
+
+    fn check_write(&mut self) -> wasmtime_wasi::p2::StreamResult<usize> {
+        Ok(1024 * 1024)
+    }
+}
+
+impl wasmtime_wasi::p2::Pollable for LogOutput {
+    fn ready<'a, 'b>(
+        &'a mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'b>>
+    where
+        'a: 'b,
+        Self: 'b,
+    {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// The guest's memory: its own, or the app's shared one (threaded module).
@@ -620,6 +666,38 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
                 Ok(id) => Ok(id as i32),
                 Err(_) => Ok(-1),
             }
+        },
+    )?;
+    // A TLS connection: bytes pass through to the server its ClientHello
+    // names. 0 sent, -1 refused or failed.
+    linker.func_wrap(
+        "lacho_host",
+        "stream_write",
+        |mut c: Caller<'_, HostState>, id: i32, port: i32, ptr: i32, len: i32| -> wasmtime::Result<i32> {
+            let bytes = guest_bytes(&mut c, ptr, len)?;
+            let hub = c.data().hub.clone();
+            let port = u16::try_from(port).unwrap_or(0);
+            Ok(if hub.stream_write(id as u32, port, &bytes) { 0 } else { -1 })
+        },
+    )?;
+    // n bytes read; -2 nothing yet (wait); -3 the server closed; -1 failed.
+    linker.func_wrap(
+        "lacho_host",
+        "stream_read",
+        |mut c: Caller<'_, HostState>, id: i32, out_ptr: i32, out_cap: i32| -> wasmtime::Result<i32> {
+            if out_cap <= 0 {
+                return Err(wasmtime::Error::msg("negative length"));
+            }
+            let read = c.data().hub.stream_read(id as u32, out_cap as usize);
+            Ok(match read {
+                crate::tls_relay::StreamRead::Data(bytes) => {
+                    write_guest(&mut c, out_ptr, &bytes)?;
+                    bytes.len() as i32
+                }
+                crate::tls_relay::StreamRead::Pending => -2,
+                crate::tls_relay::StreamRead::Eof => -3,
+                crate::tls_relay::StreamRead::Failed => -1,
+            })
         },
     )?;
     linker.func_wrap(

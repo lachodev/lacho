@@ -73,9 +73,9 @@ A Rust app can be a normal program: its own `main`, its own tokio runtime, `axum
 - **One-off commands** run the same program with arguments, e.g. Laravel's migrations: `lacho call runs.create app=my-app command="migrate --force"`. The app pauses while the command runs, so one program at a time has its database files; the run reports the exit code and what the program printed.
 - **Crates with C code** (`ring`, `mimalloc`) need clang, `llvm-ar` and a WASI sysroot on the machine that builds: [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) in `/opt/wasi-sdk` has all three. Otherwise set `LACHO_WASI_SYSROOT` and `LACHO_LLVM_BIN` (Homebrew's `llvm` is found by itself), or `[builder] wasi_sysroot` and `llvm_bin` on a server.
 - **The frontend** builds with Node before the deploy: run `npm ci && npm run build` so `public/build/` exists, then `lacho deploy my-app . --build-here`.
+- **Outbound HTTPS** is the program's own: its TLS library (rustls) encrypts and checks the server's certificate against Mozilla's roots. The host reads only the server name from the TLS ClientHello, applies the app's egress rules to it (egress on, rate, blocked hosts, the platform blocklist; private addresses only through `[egress] allow`), connects, and passes the bytes through. Laravel's HTTP client, S3, SQS and mail APIs go out this way. Plain `http://` still goes through the host's fetch.
 
 Not there yet:
-- **Outbound HTTPS from inside the program.** The host carries plain HTTP outward, so a TLS client in the app (an HTTP client, S3, SQS, a mail API) builds but cannot connect.
 - **Second processes.** A queue worker (`queue:work`), the scheduler (`schedule:run` from cron) and `shell`/`exec` tasks have nowhere to run: an app is one program serving requests. Use the `database` or `redis` queue with work done in requests, or run the command as a one-off run.
 - **WebSockets** (Laravel's Reverb).
 

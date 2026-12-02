@@ -30,6 +30,7 @@ mod snapshot;
 mod sock;
 mod sqlite_door;
 mod sqlite_job;
+mod tls_relay;
 mod vfs;
 mod workers;
 
@@ -510,6 +511,17 @@ impl Runtime {
         handler: LocalOrigin,
     ) {
         self.inner.egress.register_origin(hosts, handler);
+    }
+
+    /// Send apps' TLS connections for these hostnames to `addr` instead of
+    /// the address DNS gives (a service on the operator's network, a test
+    /// server).
+    pub fn register_stream_origin(
+        &self,
+        hosts: impl IntoIterator<Item = impl Into<String>>,
+        addr: std::net::SocketAddr,
+    ) {
+        self.inner.egress.register_stream_origin(hosts, addr);
     }
 
     // ------------------------------------------------------------------

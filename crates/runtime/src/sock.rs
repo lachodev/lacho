@@ -133,6 +133,8 @@ pub(crate) struct SockHub {
     /// Closed connections whose database session is not ended yet.
     hangups: Arc<std::sync::atomic::AtomicUsize>,
     clock: crate::clock::AppClock,
+    /// The app's TLS connections out, by dial id.
+    streams: Mutex<HashMap<u32, Arc<crate::tls_relay::Relay>>>,
 }
 
 const LABEL_CLOCK: &str = "clock_ns";
@@ -181,6 +183,7 @@ impl SockHub {
             marks: Mutex::new((None, None, None)),
             hangups: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             clock: crate::clock::AppClock::new(),
+            streams: Mutex::new(HashMap::new()),
         })
     }
 
@@ -841,6 +844,10 @@ impl SockHub {
     /// session per connection ends it, on a host thread.
     pub(crate) fn hang_up(self: &Arc<Self>, id: u32) {
         self.inner.lock().expect("socket hub poisoned").dial.remove(&id);
+        if let Some(relay) = self.streams.lock().expect("streams poisoned").remove(&id) {
+            relay.close();
+            return;
+        }
         if let Some(ops) = self.ops.clone() {
             // The app is busy until the session is ended: an image taken
             // before that would hold a session nobody owns.
@@ -981,7 +988,65 @@ impl SockHub {
         }
         g.dial.clear();
         g.jobs.clear();
+        drop(g);
+        for (_, relay) in self.streams.lock().expect("streams poisoned").drain() {
+            relay.close();
+        }
         self.wake_waiters();
+    }
+
+    /// Send `bytes` on TLS connection `id`. The first bytes are its
+    /// ClientHello: the server it names, at `port`, is admitted by egress
+    /// and connected to on a host thread. `false` when refused or failed;
+    /// the app's logs say why.
+    pub(crate) fn stream_write(self: &Arc<Self>, id: u32, port: u16, bytes: &[u8]) -> bool {
+        if self.closed() {
+            return false;
+        }
+        if let Some(relay) = self.streams.lock().expect("streams poisoned").get(&id) {
+            return relay.send(bytes);
+        }
+        let Some(ops) = self.ops.as_ref() else {
+            return false;
+        };
+        let ctx = &ops.fetch;
+        let refuse = |why: String| {
+            let line = format!("{} TLS connection refused: {why}", ctx.app_id);
+            tracing::info!("{line}");
+            if !ctx.durable_dir.as_os_str().is_empty() {
+                let _ = crate::app_logs::append(&ctx.durable_dir, "error", "host", &line);
+            }
+            false
+        };
+        let Some(server) = crate::tls_relay::server_name(bytes) else {
+            return refuse("its ClientHello names no server (SNI)".into());
+        };
+        // The app named no port (it resolved a name): TLS's own.
+        let port = if port == 0 { 443 } else { port };
+        let target = match ctx.gate.admit_stream(ctx, &server, port) {
+            Ok(target) => target,
+            Err(e) => return refuse(format!("{server}:{port}: {e:#}")),
+        };
+        let hub = Arc::downgrade(self);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(hub) = hub.upgrade() {
+                hub.inner.lock().expect("socket hub poisoned").io_ready = true;
+                hub.wake_waiters();
+            }
+        });
+        let relay = crate::tls_relay::Relay::open(target, ctx.clone(), server, wake);
+        let sent = relay.send(bytes);
+        self.streams.lock().expect("streams poisoned").insert(id, relay);
+        sent
+    }
+
+    /// Up to `cap` bytes the server sent on TLS connection `id`.
+    pub(crate) fn stream_read(&self, id: u32, cap: usize) -> crate::tls_relay::StreamRead {
+        match self.streams.lock().expect("streams poisoned").get(&id) {
+            Some(relay) => relay.read(cap),
+            // Not open here: the app woke from an image taken while it was.
+            None => crate::tls_relay::StreamRead::Failed,
+        }
     }
 
     /// Wait for the guest's reply on the calling thread: it parks until the

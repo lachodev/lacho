@@ -10,6 +10,11 @@ pub fn is_blocked_ip_literal(host: &str) -> bool {
     let Ok(ip) = host.parse::<IpAddr>() else {
         return false;
     };
+    is_blocked_ip(ip)
+}
+
+/// Private, loopback, link-local and CGNAT addresses: the host's own network.
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();

@@ -7,8 +7,11 @@ publish = false
 [workspace]
 
 # Crates with C code: compiled for wasm32 with the WASI sysroot and LLVM.
+# rustls on ring is the app's own TLS, out through the host.
 [dependencies]
 axum = "0.7"
 mimalloc = "0.1"
 ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

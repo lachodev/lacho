@@ -2,6 +2,9 @@
 
 mod blocklist;
 mod ssrf;
+mod stream;
+
+pub(crate) use stream::StreamTarget;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -43,6 +46,7 @@ pub struct EgressGate {
     blocklist: Arc<SharedBlocklist>,
     allow: Arc<Vec<String>>,
     origins: Mutex<HashMap<String, LocalOrigin>>,
+    streams: stream::StreamOrigins,
     per_app: Mutex<HashMap<String, RateWindow>>,
 }
 
@@ -192,6 +196,7 @@ impl EgressGate {
             blocklist,
             allow,
             origins: Mutex::new(HashMap::new()),
+            streams: stream::StreamOrigins::default(),
             per_app: Mutex::new(HashMap::new()),
         })
     }
@@ -506,5 +511,39 @@ mod tests {
             .to_string();
         assert!(err.contains("rate limit"), "{err}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tls_connections_follow_the_fetch_rules() {
+        let gate = Arc::new(gate());
+        let admit = |host: &str, port: u16| {
+            let mut ctx = ctx(Arc::clone(&gate));
+            ctx.limits.egress_requests_per_minute = 100;
+            gate.admit_stream(&ctx, host, port)
+        };
+        let err = admit("localhost", 443).err().expect("blocklisted");
+        assert!(format!("{err:#}").contains("blocked"), "{err:#}");
+        let err = admit("10.0.0.1", 443).err().expect("private literal");
+        assert!(format!("{err:#}").contains("SSRF"), "{err:#}");
+        // The allow list lets the operator's own service through.
+        assert!(matches!(
+            admit("127.0.0.1", 3002).unwrap(),
+            StreamTarget::Public { private_ok: true, .. }
+        ));
+        // A registered origin is the address given.
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        gate.register_stream_origin(["svc.test"], addr);
+        assert!(matches!(admit("SVC.test", 443).unwrap(), StreamTarget::Registered(a) if a == addr));
+    }
+
+    #[test]
+    fn a_name_with_only_private_addresses_is_refused() {
+        let target = StreamTarget::Public {
+            host: "127.0.0.1".into(),
+            port: 443,
+            private_ok: false,
+        };
+        let err = target.connect(Duration::from_millis(200)).err().expect("private");
+        assert!(format!("{err:#}").contains("no public address"), "{err:#}");
     }
 }

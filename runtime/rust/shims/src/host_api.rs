@@ -31,6 +31,10 @@ extern "C" {
     fn host_valkey_wire(id: i32, ptr: *const u8, len: i32, out: *mut u8, cap: i32, n_out: *mut i32) -> i32;
     #[link_name = "wait_dial"]
     fn host_wait_dial(id: i32) -> i32;
+    #[link_name = "stream_write"]
+    fn host_stream_write(id: i32, port: i32, ptr: *const u8, len: i32) -> i32;
+    #[link_name = "stream_read"]
+    fn host_stream_read(id: i32, out: *mut u8, cap: i32) -> i32;
     #[link_name = "sqlite_exec"]
     fn host_sqlite_exec(
         sql: *const u8,
@@ -193,6 +197,35 @@ pub fn exchange(id: i32, class: i32, bytes: &[u8]) -> Result<Exchange, ()> {
 
 pub fn wait_dial(id: i32) -> i32 {
     unsafe { host_wait_dial(id) }
+}
+
+/// Send on a TLS connection; the first bytes are its ClientHello, and the
+/// host connects to the server it names at `port`. `Err` when refused or
+/// failed (the app's logs say why).
+pub fn stream_write(id: i32, port: u16, bytes: &[u8]) -> Result<(), ()> {
+    match unsafe { host_stream_write(id, port as i32, bytes.as_ptr(), bytes.len() as i32) } {
+        0 => Ok(()),
+        _ => Err(()),
+    }
+}
+
+pub enum StreamRead {
+    Data(usize),
+    /// Nothing yet: poll again after `wait`.
+    Pending,
+    /// The server closed the connection.
+    Eof,
+    Failed,
+}
+
+/// Read what the server sent on a TLS connection into `buf`.
+pub fn stream_read(id: i32, buf: &mut [u8]) -> StreamRead {
+    match unsafe { host_stream_read(id, buf.as_mut_ptr(), buf.len() as i32) } {
+        n if n >= 0 => StreamRead::Data(n as usize),
+        -2 => StreamRead::Pending,
+        -3 => StreamRead::Eof,
+        _ => StreamRead::Failed,
+    }
 }
 
 pub enum HostBytes {

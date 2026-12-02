@@ -308,6 +308,11 @@ pub async fn build(
     }
     if socket {
         let (sysroot, wrapper, rustc) = prepare_file_std(target_dir).await?;
+        // Cargo does not watch the sources of `-Zbuild-std` crates: a std
+        // built before the patches changed would stay. The patches' version
+        // in the flags makes a change rebuild std and what is built on it.
+        flags.push("-C".to_string());
+        flags.push(format!("metadata={FILE_STD_STAMP}"));
         // The host enters `lacho_resume` after an idle pause and resets the shadow
         // stack pointer, so both are exported.
         flags.push("-C".to_string());
@@ -846,10 +851,9 @@ fn prepare_home(target_dir: &Path, version: &str, src: &Path) -> anyhow::Result<
 
 const NATIVE_CERTS_MACOS: &str = "#[cfg(target_os = \"macos\")]\nuse macos as platform;\n";
 
-/// The program's certificate store on wasm32: Mozilla's roots. With it, the
-/// crates that use one (the AWS SDK's client) compile. The host's outbound
-/// path takes plain HTTP, so a TLS connection made inside the program still
-/// fails when it is dialed.
+/// The program's certificate store on wasm32: Mozilla's roots, as a browser
+/// has them. The program's TLS (the AWS SDK's client, reqwest) checks servers
+/// against them; the host only passes the bytes through.
 const NATIVE_CERTS_WASI: &str = r#"
 #[cfg(target_os = "wasi")]
 mod platform {
@@ -1092,7 +1096,7 @@ async fn cargo_metadata(cfg: &RustConfig, root: &Path) -> anyhow::Result<serde_j
     serde_json::from_slice(&out.stdout).context("parse cargo metadata")
 }
 
-const FILE_STD_STAMP: &str = "lacho-std-file-11";
+const FILE_STD_STAMP: &str = "lacho-std-file-12";
 
 /// Socket guests build std from a private sysroot copy so `std::fs` reads and
 /// writes park on the host instead of blocking inside `libc::read`.
@@ -1142,6 +1146,11 @@ async fn prepare_file_std(target_dir: &Path) -> anyhow::Result<(PathBuf, PathBuf
             &real.join("lib/rustlib/src/rust/library/std/src/sys/thread/unix.rs"),
             &dest.join("lib/rustlib/src/rust/library/std/src/sys/thread/unix.rs"),
             patch_thread_sleep,
+        )?;
+        patch_std_file(
+            &real.join("lib/rustlib/src/rust/library/std/src/sys/net/connection/wasip1.rs"),
+            &dest.join("lib/rustlib/src/rust/library/std/src/sys/net/connection/wasip1.rs"),
+            patch_net_lookup,
         )?;
         std::fs::write(&stamp, &want)?;
     }
@@ -1299,6 +1308,49 @@ fn patch_thread_sleep(src: &str) -> anyhow::Result<String> {
         bail!("std thread sleep has an unexpected shape");
     }
     Ok(src.replacen(from, to, 1))
+}
+
+const STD_LOOKUP_UNSUPPORTED: &str = "pub struct LookupHost(!);
+
+impl Iterator for LookupHost {
+    type Item = SocketAddr;
+    fn next(&mut self) -> Option<SocketAddr> {
+        self.0
+    }
+}
+
+pub fn lookup_host(_host: &str, _port: u16) -> io::Result<LookupHost> {
+    unsupported()
+}";
+
+/// A name's address on wasm32, as the tokio shim's `lookup_host` gives it:
+/// one address, with the port. A connection's address is not used; its
+/// bytes say where it goes (a TLS server name, an HTTP request's host).
+const STD_LOOKUP_ONE: &str = "pub struct LookupHost(Option<SocketAddr>);
+
+impl Iterator for LookupHost {
+    type Item = SocketAddr;
+    fn next(&mut self) -> Option<SocketAddr> {
+        self.0.take()
+    }
+}
+
+pub fn lookup_host(host: &str, port: u16) -> io::Result<LookupHost> {
+    let ip = if host == \"localhost\" {
+        crate::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse().unwrap_or(crate::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    };
+    Ok(LookupHost(Some(SocketAddr::new(ip, port))))
+}";
+
+/// `std::net` names resolve on wasm32 (reqwest and hyper look names up
+/// with std before they connect).
+fn patch_net_lookup(src: &str) -> anyhow::Result<String> {
+    if !src.contains(STD_LOOKUP_UNSUPPORTED) {
+        bail!("std's wasip1 lookup_host is not as this build knows it");
+    }
+    Ok(src.replace(STD_LOOKUP_UNSUPPORTED, STD_LOOKUP_ONE))
 }
 
 fn patch_fd_unix(src: &str) -> anyhow::Result<String> {

@@ -4399,6 +4399,17 @@ async fn a_framework_program_runs_with_its_env_files_and_commands() {
         Arc::new(|_req| Ok((200, r#"{"content-type":"text/plain"}"#.into(), b"pong".to_vec()))),
     );
 
+    // The first request after the deploy wakes from the deploy's memory
+    // image; a guest thread printing then must not stall the app.
+    assert_eq!(get(&rt, "program-app", "/thread-log"), "joined 50");
+    let logged: Vec<String> = rt
+        .logs("program-app", 500)
+        .unwrap()
+        .into_iter()
+        .map(|l| l.msg)
+        .collect();
+    assert!(logged.iter().any(|m| m.contains("thread line 49")), "{logged:?}");
+    assert!(logged.iter().any(|m| m.contains("thread err 49")), "{logged:?}");
     assert_eq!(get(&rt, "program-app", "/env"), "hi from env");
     assert_eq!(get(&rt, "program-app", "/view"), "<h1>shipped view</h1>\n");
     assert_eq!(get(&rt, "program-app", "/fs"), r#"world 11 ["b.txt"] true false"#);
@@ -4407,6 +4418,7 @@ async fn a_framework_program_runs_with_its_env_files_and_commands() {
     let std = get(&rt, "program-app", "/std");
     assert!(std.starts_with("HTTP/1.1 200") && std.ends_with("pong"), "{std}");
     assert_eq!(get(&rt, "program-app", "/crates"), "80x24 false true linked");
+    assert_eq!(get(&rt, "program-app", "/lookup"), "0.0.0.0:443");
 
     // A one-off run: the same program with arguments, its output and exit
     // code; what it wrote is there for the app afterwards.
@@ -4447,7 +4459,26 @@ async fn crates_with_c_code_build_and_run() {
     );
     let (stage, _) = build_fixture("c-deps-app", cfg).await;
     let root = tmp("c-deps-app-run");
-    let rt = fixture_runtime(&root);
+    let rt = lacho_runtime::Runtime::new(lacho_runtime::RuntimeConfig {
+        data_root: root.join("data"),
+        max_instances: 2,
+        warm_max: 2,
+        host_memory_bytes: None,
+        defaults: lacho_runtime::EffectiveLimits::builtin_defaults(),
+        egress: lacho_runtime::EgressConfig {
+            blocklist: lacho_runtime::EgressBlocklistConfig {
+                config_base: root.clone(),
+                static_hosts: vec!["blocked.test".into()],
+                files: vec![],
+                urls: vec![],
+                refresh_ms: 0,
+            },
+            allow: vec![],
+        },
+        addon_wasm: HashMap::new(),
+        module_cache: None,
+    })
+    .unwrap();
     rt.bind_app("c-deps-app", "org").unwrap();
     rt.deploy("c-deps-app", "d1", &stage, &lacho_runtime::DeployOptions::default())
         .unwrap();
@@ -4455,7 +4486,80 @@ async fn crates_with_c_code_build_and_run() {
         get(&rt, "c-deps-app", "/sha"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+
+    // The app's own TLS (rustls) reaches a server through the host, which
+    // passes the bytes through to the name in its ClientHello.
+    let server = tls_test_server();
+    rt.register_stream_origin(["tls.test"], server);
+    for _ in 0..3 {
+        let reply = get(&rt, "c-deps-app", "/https");
+        assert!(
+            reply.starts_with("HTTP/1.1 200 OK\r\n") && reply.ends_with("\r\n\r\nhello from tls.test"),
+            "{reply}"
+        );
+    }
+    // A name the egress rules block is refused before any connection.
+    let refused = get(&rt, "c-deps-app", "/blocked");
+    assert!(refused.starts_with("error: the host refused or lost this TLS connection"), "{refused}");
     rt.shutdown();
     let _ = std::fs::remove_dir_all(&stage);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// A TLS server for `tls.test` (the fixture's test CA) on 127.0.0.1: each
+/// connection gets one HTTP response and is closed.
+fn tls_test_server() -> std::net::SocketAddr {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/c-deps-app/tls");
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(dir.join("server.pem"))
+        .unwrap()
+        .map(|c| c.unwrap())
+        .collect();
+    let key = PrivateKeyDer::from_pem_file(dir.join("server.key")).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let mut tls = acceptor.accept(tcp).await.unwrap();
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = tls.read(&mut buf).await.unwrap();
+                        assert!(n > 0, "request ended early");
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    assert!(req.starts_with(b"GET /hello HTTP/1.1\r\n"));
+                    let body = "hello from tls.test";
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    tls.write_all(reply.as_bytes()).await.unwrap();
+                    tls.shutdown().await.unwrap();
+                });
+            }
+        });
+    });
+    addr
 }

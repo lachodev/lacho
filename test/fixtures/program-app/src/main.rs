@@ -44,6 +44,8 @@ async fn serve() -> u8 {
         .route("/process", get(process))
         .route("/tasks", get(tasks))
         .route("/std", get(std_roundtrip))
+        .route("/lookup", get(lookup))
+        .route("/thread-log", get(thread_log))
         .route("/crates", get(crates));
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
     axum::serve(listener, app)
@@ -135,4 +137,26 @@ async fn crates() -> String {
         .and_then(|()| std::fs::read_to_string("latest.txt"))
         .unwrap_or_else(|e| e.to_string());
     format!("{size} {raw} {} {link}", roots > 100)
+}
+
+/// A name through `std::net`, as reqwest and hyper resolve one.
+async fn lookup() -> String {
+    use std::net::ToSocketAddrs;
+    match ("api.test", 443).to_socket_addrs() {
+        Ok(addrs) => addrs.map(|a| a.to_string()).collect::<Vec<_>>().join(","),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Another thread of the program prints while the request's own thread
+/// blocks on it (as a logging worker's writes and a lock or join meet).
+async fn thread_log() -> String {
+    let worker = std::thread::spawn(|| {
+        for i in 0..50 {
+            println!("thread line {i}");
+            eprintln!("thread err {i}");
+        }
+        50
+    });
+    format!("joined {}", worker.join().unwrap())
 }
