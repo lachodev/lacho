@@ -1,5 +1,5 @@
 //! Turn a checked-out project into a runtime stage directory
-//! (`guest.wasm`, `static/`, `vfs-chunks/`).
+//! (`guest.wasm`, `static/`).
 
 use std::path::{Path, PathBuf};
 

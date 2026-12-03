@@ -626,6 +626,7 @@ fn cancelled(flag: &AtomicBool) -> bool {
 
 /// Copy exported memories + mutable globals into a buffer. Does not touch disk.
 /// Checks `cancel` between chunks so inbound traffic can abort.
+#[cfg(test)]
 pub fn dump<T: 'static>(
     store: &mut impl AsContextMut<Data = T>,
     instance: &Instance,

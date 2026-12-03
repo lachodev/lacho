@@ -1284,8 +1284,8 @@ fn hyper_style(
 }
 
 /// One HTTP request reaches the app, and from that request the app uses
-/// socket2 for Postgres, Valkey, and an outbound fetch. SQLite is the same
-/// HTTP path through the SDK guest, which is how that addon is called.
+/// socket2 for Postgres, Valkey, and an outbound fetch. SQLite is reached
+/// through rusqlite in the axum fixture, a second program.
 #[tokio::test]
 async fn http_reaches_sqlite_postgres_and_valkey() {
     let socket_root = tmp("stack-app");

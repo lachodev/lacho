@@ -1,37 +1,18 @@
-//! Host operations a guest submits (`lacho_guest_io::abi::OP_*`). They run
-//! off the guest; the result goes back with `lacho_wake`.
+//! Host operations behind a guest's socket calls (`lacho_guest_io::abi::OP_*`):
+//! an outbound fetch or an addon call. They run off the guest's lane.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use lacho_guest_io::abi;
 
 use crate::addons::AddonBundle;
 use crate::egress::{self, FetchCallContext};
-use crate::vfs::{self, VfsStore};
-
-/// Longest `OP_SLEEP` a guest may ask for.
-const MAX_SLEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What a submitted operation needs from its app.
 pub(crate) struct OpEnv {
     pub app_id: String,
     pub fetch: FetchCallContext,
     pub addons: Arc<AddonBundle>,
-    pub vfs: Option<Arc<VfsStore>>,
-}
-
-/// `OP_SLEEP` payload: milliseconds as a little-endian u64.
-pub(crate) fn sleep_for(kind: i32, payload: &[u8]) -> Option<Duration> {
-    if kind != abi::OP_SLEEP {
-        return None;
-    }
-    let ms = payload
-        .get(..8)
-        .and_then(|b| b.try_into().ok())
-        .map(u64::from_le_bytes)
-        .unwrap_or(0);
-    Some(Duration::from_millis(ms).min(MAX_SLEEP))
 }
 
 /// Run one operation to completion. Blocks; never call it with a guest lock held.
@@ -65,11 +46,6 @@ pub(crate) fn run(env: &OpEnv, kind: i32, payload: &[u8]) -> (i32, Vec<u8>) {
                     (abi::STATUS_ERROR, reason.into_bytes())
                 }
             }
-        }
-        abi::OP_VFS => vfs::run_vfs(env.vfs.as_deref(), payload),
-        abi::OP_SLEEP => {
-            std::thread::sleep(sleep_for(kind, payload).unwrap_or_default());
-            (abi::STATUS_OK, Vec::new())
         }
         other => (
             abi::STATUS_ERROR,

@@ -9,74 +9,13 @@ use lacho_runtime::{
     ServeError, UsageLimits,
 };
 
-const RESP_AT: usize = 1024;
-const SLEEP_AT: usize = 3000;
-const OPS_AT: usize = 4096;
-
-/// A guest that counts requests in a mutable global and writes the count
-/// (mod 10) into the last byte of a fixed guest-io response.
-/// A request body ending in `!` traps; `~` spins forever; `s` waits on a
-/// 200ms host timer before it answers.
+/// A normal program serving HTTP through the socket host, written by hand
+/// (`test/fixtures/socket-counter.wat`): it answers `count=N`; a request
+/// body ending in `!` traps, `~` spins forever, `s` waits on a 200ms host
+/// timer before it answers. Run with an argument, it prints `count=N`.
 fn counter_guest() -> Vec<u8> {
-    let resp = lacho_guest_io::encode_response(
-        200,
-        &[("content-type".into(), "text/plain".into())],
-        b"count=0",
-        "",
-    );
-    let data: String = resp.iter().map(|b| format!("\\{b:02x}")).collect();
-    let sleep: String = 200u64
-        .to_le_bytes()
-        .iter()
-        .map(|b| format!("\\{b:02x}"))
-        .collect();
-    let last = RESP_AT + resp.len() - 1;
-    let len = resp.len();
-    wat::parse_str(format!(
-        r#"(module
-            (import "lacho_host" "submit" (func $submit (param i32 i32 i32) (result i32)))
-            (import "lacho_host" "finish" (func $finish (param i32 i32 i32 i32)))
-            (memory (export "memory") 2)
-            (global $heap (mut i32) (i32.const 65536))
-            (global $count (mut i32) (i32.const 0))
-            (data (i32.const {RESP_AT}) "{data}")
-            (data (i32.const {SLEEP_AT}) "{sleep}")
-            (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-                (local $p i32)
-                (local.set $p (global.get $heap))
-                (global.set $heap (i32.add (global.get $heap) (local.get 3)))
-                (local.get $p))
-            (func $answer (param $task i32)
-                (global.set $count (i32.add (global.get $count) (i32.const 1)))
-                (i32.store8 (i32.const {last})
-                    (i32.add (i32.const 48) (i32.rem_u (global.get $count) (i32.const 10))))
-                (call $finish (local.get $task) (i32.const 0) (i32.const {RESP_AT}) (i32.const {len})))
-            (func (export "lacho_start") (param $task i32) (param $kind i32) (param $ptr i32) (param $len i32)
-                (local $last i32)
-                (local $op i32)
-                (if (i32.eqz (local.get $kind)) (then
-                    (call $finish (local.get $task) (i32.const 0) (i32.const 0) (i32.const 0))
-                    (return)))
-                (if (i32.eq (local.get $kind) (i32.const 2)) (then
-                    (call $finish (local.get $task) (i32.const 0) (i32.const {RESP_AT}) (i32.const {len}))
-                    (return)))
-                (local.set $last
-                    (i32.load8_u (i32.sub (i32.add (local.get $ptr) (local.get $len)) (i32.const 1))))
-                (if (i32.eq (local.get $last) (i32.const 33)) (then unreachable))
-                (if (i32.eq (local.get $last) (i32.const 126)) (then (loop $spin (br $spin))))
-                (if (i32.eq (local.get $last) (i32.const 115)) (then
-                    (local.set $op (call $submit (i32.const 4) (i32.const {SLEEP_AT}) (i32.const 8)))
-                    (i32.store
-                        (i32.add (i32.const {OPS_AT}) (i32.shl (i32.and (local.get $op) (i32.const 1023)) (i32.const 2)))
-                        (local.get $task))
-                    (return)))
-                (call $answer (local.get $task)))
-            (func (export "lacho_wake") (param $op i32) (param i32 i32 i32)
-                (call $answer (i32.load
-                    (i32.add (i32.const {OPS_AT}) (i32.shl (i32.and (local.get $op) (i32.const 1023)) (i32.const 2))))))
-            (func (export "lacho_cancel") (param i32)))"#
-    ))
-    .unwrap()
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/socket-counter.wat");
+    wat::parse_file(path).unwrap()
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -322,10 +261,7 @@ fn invalid_deploy_keeps_the_live_release() {
 
     let bad_import = wat::parse_str(
         r#"(module (import "env" "nope" (func)) (memory (export "memory") 1)
-            (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 0))
-            (func (export "lacho_start") (param i32 i32 i32 i32))
-            (func (export "lacho_wake") (param i32 i32 i32 i32))
-            (func (export "lacho_cancel") (param i32)))"#,
+            (func (export "_start")))"#,
     )
     .unwrap();
     assert!(rt
@@ -424,10 +360,9 @@ fn command_runs_in_the_guest() {
         &DeployOptions::default(),
     )
     .unwrap();
-    let out = rt.run_command("app1", b"migrate", 5_000).unwrap();
-    let (status, _, body, _) = lacho_guest_io::parse_response(&out).unwrap();
-    assert_eq!(status, 200);
-    assert_eq!(body, b"count=0");
+    let (code, out) = rt.run_args("app1", &["migrate".to_string()], 5_000).unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("count=0"), "{out}");
     let _ = std::fs::remove_dir_all(root);
 }
 

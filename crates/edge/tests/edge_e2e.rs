@@ -6,8 +6,6 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use lacho_core::certs::Http01Publisher;
@@ -57,45 +55,35 @@ fn addon_wasm() -> HashMap<String, PathBuf> {
         .collect()
 }
 
-/// `test/fixtures/axum-app` built for wasm32-wasip1. `LACHO_WASM_CARGO`
-/// picks the cargo binary.
-fn axum_wasm() -> &'static [u8] {
-    static WASM: OnceLock<Vec<u8>> = OnceLock::new();
-    WASM.get_or_init(|| {
-        let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("axum-app");
-        let mut cmd = match std::env::var("LACHO_WASM_CARGO") {
-            Ok(cargo) => Command::new(cargo),
-            Err(_) => {
-                let mut c = Command::new("rustup");
-                c.args(["run", "stable", "cargo"]);
-                c
-            }
-        };
-        for var in [
-            "RUSTC",
-            "RUSTC_WRAPPER",
-            "RUSTFLAGS",
-            "CARGO_TARGET_DIR",
-            "CARGO_BUILD_TARGET",
-        ] {
-            cmd.env_remove(var);
-        }
-        let status = cmd
-            .args([
-                "build",
-                "--release",
-                "--target",
-                "wasm32-wasip1",
-                "--manifest-path",
-            ])
-            .arg(engine_dir().join("test/fixtures/axum-app/Cargo.toml"))
-            .arg("--target-dir")
-            .arg(&target_dir)
-            .status()
-            .expect("run cargo for the axum fixture");
-        assert!(status.success(), "building the axum fixture failed");
-        std::fs::read(target_dir.join("wasm32-wasip1/release/axum_app.wasm")).unwrap()
+/// `test/fixtures/axum-app`, a normal axum program, built by Lacho's Rust
+/// builder as a deploy would build it.
+async fn axum_wasm() -> &'static [u8] {
+    static WASM: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
+    WASM.get_or_init(|| async {
+        use lacho_core::builder::{BuildRequest, Builder};
+        let stage = std::env::temp_dir().join(format!("lacho-edge-axum-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&stage).unwrap();
+        let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("builder-axum-app");
+        let builder = lacho_builder::SourceBuilder::new(cache).with_rust(lacho_builder::RustConfig::default());
+        builder
+            .build(BuildRequest {
+                org_id: "o",
+                app_id: "shop",
+                deploy_id: "d",
+                project_root: &engine_dir().join("test/fixtures/axum-app"),
+                stage: &stage,
+                env: &HashMap::new(),
+                server: None,
+                ui: None,
+                on_log: None,
+            })
+            .await
+            .expect("build the axum fixture");
+        let wasm = std::fs::read(stage.join("guest.wasm")).unwrap();
+        let _ = std::fs::remove_dir_all(&stage);
+        wasm
     })
+    .await
 }
 
 fn free_port() -> SocketAddr {
@@ -375,34 +363,9 @@ fn tls_probe_h1(addr: SocketAddr, sni: &str) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// Answers every request with 200 `ok`, and exits 0 as a command.
 fn ok_guest() -> Vec<u8> {
-    let resp = lacho_guest_io::encode_response(
-        200,
-        &[("content-type".into(), "text/plain".into())],
-        b"ok",
-        "",
-    );
-    let data: String = resp.iter().map(|b| format!("\\{b:02x}")).collect();
-    let len = resp.len();
-    wat::parse_str(format!(
-        r#"(module
-            (import "lacho_host" "finish" (func $finish (param i32 i32 i32 i32)))
-            (memory (export "memory") 2)
-            (global $heap (mut i32) (i32.const 65536))
-            (data (i32.const 1024) "{data}")
-            (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-                (local $p i32)
-                (local.set $p (global.get $heap))
-                (global.set $heap (i32.add (global.get $heap) (local.get 3)))
-                (local.get $p))
-            (func (export "lacho_start") (param $task i32) (param $kind i32) (param i32 i32)
-                (if (i32.eqz (local.get $kind))
-                    (then (call $finish (local.get $task) (i32.const 0) (i32.const 0) (i32.const 0)))
-                    (else (call $finish (local.get $task) (i32.const 0) (i32.const 1024) (i32.const {len})))))
-            (func (export "lacho_wake") (param i32 i32 i32 i32))
-            (func (export "lacho_cancel") (param i32)))"#
-    ))
-    .unwrap()
+    wat::parse_file(engine_dir().join("test/fixtures/socket-ok.wat")).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -573,7 +536,7 @@ async fn acme_redirect_and_tls() {
 async fn axum_app_with_addons_serves_concurrent_requests() {
     let e = start(false).await;
     let org = e.org().await;
-    let wasm = tokio::task::spawn_blocking(axum_wasm).await.unwrap();
+    let wasm = axum_wasm().await;
     let dir = e.project("shop", &[("guest.wasm", wasm)]);
     e.deploy(&org, "shop", &dir).await;
     let kinds: Vec<AddonSpec> = addon_wasm().keys().map(|k| AddonSpec::new(k)).collect();

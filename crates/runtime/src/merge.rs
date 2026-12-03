@@ -537,7 +537,7 @@ pub fn prepare_shared_guest(guest: &[u8], toolchain: &std::path::Path, attached:
         .map(String::as_str)
         .filter(|k| slot_of(k).is_some())
         .collect();
-    if !crate::guest::wasm_is_socket_guest(guest) {
+    if !crate::guest::wasm_exports_start(guest) {
         return Ok(guest.to_vec());
     }
     if kinds.is_empty() {

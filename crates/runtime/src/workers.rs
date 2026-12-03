@@ -1,4 +1,4 @@
-//! Threads that run guest operations off the guest, and a timer for `OP_SLEEP`.
+//! Threads that run guest operations off the guest, and a timer.
 //!
 //! Operations block (egress, addon calls), so each one gets a worker. Workers
 //! are reused and exit after sitting idle; the pool grows up to a cap.

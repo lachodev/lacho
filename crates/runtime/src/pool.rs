@@ -14,7 +14,7 @@ use crate::egress::FetchCallContext;
 use crate::guest::{LoadedGuest, MemoryPart, WakeInput, Warm};
 use crate::limits::EffectiveLimits;
 use crate::serve::ServeError;
-use crate::{artifacts, now_ms, orgs, policy, secrets, snapshot, vfs, Runtime};
+use crate::{artifacts, now_ms, orgs, policy, secrets, snapshot, Runtime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WakeMode {
@@ -318,15 +318,8 @@ impl Runtime {
             }
         }
         let load = || -> Result<LoadedGuest> {
-            let wasm_path = artifacts::current_dir(dir).join("guest.wasm");
             let code = {
-                let bytes = std::fs::read(&wasm_path)
-                    .with_context(|| format!("read {}", wasm_path.display()))?;
-                let linker = if crate::guest::wasm_is_socket_guest(&bytes) {
-                    &self.inner.guest_linker
-                } else {
-                    &self.inner.linker
-                };
+                let linker = &self.inner.guest_linker;
                 let engine = &self.inner.engine;
                 let module = artifacts::load_module(engine, dir)?;
                 if crate::guest::imports_shared_memory(&module) {
@@ -339,17 +332,10 @@ impl Runtime {
                     crate::guest::GuestCode::Core(pre)
                 }
             };
-            let vfs = if manifest.vfs_chunks {
-                let chunks = artifacts::current_dir(dir).join("vfs-chunks");
-                Some(Arc::new(vfs::load_vfs_store(&chunks).context("load vfs")?))
-            } else {
-                None
-            };
             Ok(LoadedGuest {
                 deploy_id: manifest.deploy_id.clone(),
                 runtime_id: gm.runtime_id.clone(),
                 code,
-                vfs,
             })
         };
         let loaded = Arc::new(load().map_err(ServeError::Internal)?);
@@ -592,7 +578,7 @@ impl Runtime {
                         map.remove(app_id);
                     }
                 }
-                w.close(None);
+                w.close();
             }
             self.drop_slot(slot);
             self.inner.metrics.evictions.fetch_add(1, Ordering::Relaxed);
@@ -644,7 +630,7 @@ impl Runtime {
                     } else {
                         tracing::info!("{app_id}: sleep without image; work still in flight");
                     }
-                    w.close(None);
+                    w.close();
                     break;
                 }
             }

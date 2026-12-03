@@ -9,7 +9,6 @@ mod addons;
 mod app_id;
 mod app_logs;
 mod artifacts;
-mod cabi_xfer;
 mod clock;
 mod egress;
 mod env_crypto;
@@ -31,7 +30,6 @@ mod sock;
 mod sqlite_door;
 mod sqlite_job;
 mod tls_relay;
-mod vfs;
 mod workers;
 
 use std::collections::HashMap;
@@ -116,9 +114,7 @@ pub struct Runtime {
 pub(crate) struct Inner {
     pub cfg: RuntimeConfig,
     pub engine: Engine,
-    /// Turn-style SDK guests. Host imports return before the call unwinds.
-    pub linker: Linker<HostState>,
-    /// Socket guests. `wait` and WASI polls are futures on this linker.
+    /// Guest imports. `wait` and WASI polls are futures on this linker.
     pub guest_linker: Linker<HostState>,
     pub addon_modules: addons::AddonModules,
     pub egress: Arc<egress::EgressGate>,
@@ -234,8 +230,7 @@ pub fn build_engine_for(max_instances: u32, target: Option<&str>) -> Result<Engi
 impl Runtime {
     pub fn new(cfg: RuntimeConfig) -> Result<Self> {
         let engine = build_engine(cfg.max_instances)?;
-        let linker = guest::build_linker(&engine)?;
-        let guest_linker = guest::build_socket_linker(&engine)?;
+        let guest_linker = guest::build_linker(&engine)?;
         let cache = cfg
             .module_cache
             .clone()
@@ -252,7 +247,6 @@ impl Runtime {
             inner: Arc::new(Inner {
                 cfg,
                 engine,
-                linker,
                 guest_linker,
                 addon_modules,
                 egress,

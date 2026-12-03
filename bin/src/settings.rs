@@ -210,7 +210,8 @@ struct BuilderFile {
     rust: bool,
     /// Cargo binary; default `cargo` on `PATH`.
     cargo: Option<PathBuf>,
-    /// Local `lacho-sdk` checkout used instead of the crates.io release.
+    /// No longer read: Rust apps are normal programs and need no SDK. Still
+    /// accepted, so a file that sets it keeps loading.
     sdk: Option<PathBuf>,
     /// Per-build limit for cargo, e.g. `"10m"`.
     rust_timeout: Option<String>,
@@ -494,7 +495,9 @@ impl Settings {
                     c.clone()
                 };
             }
-            cfg.sdk = b.sdk.as_deref().map(at);
+            if b.sdk.is_some() {
+                tracing::warn!("[builder] sdk is no longer used (Rust apps need no SDK); remove it");
+            }
             if let Some(dir) = &b.wasi_sysroot {
                 cfg.wasi_sysroot = Some(at(dir));
             }

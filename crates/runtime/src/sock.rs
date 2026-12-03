@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -113,6 +112,7 @@ pub(crate) struct SockHub {
     delay_ms: AtomicU64,
     /// Core `_start` guests dump from inside `wait`.
     core_snapshot: AtomicBool,
+    failure: Mutex<Option<crate::guest::GuestFailure>>,
     /// The guest has called `wait` at least once: it is up and listening.
     reached_wait: AtomicBool,
     idle_dumped: AtomicBool,
@@ -170,6 +170,7 @@ impl SockHub {
             files,
             delay_ms: AtomicU64::new(0),
             core_snapshot: AtomicBool::new(false),
+            failure: Mutex::new(None),
             reached_wait: AtomicBool::new(false),
             idle_dumped: AtomicBool::new(false),
             guest_threads: std::sync::atomic::AtomicUsize::new(0),
@@ -276,6 +277,16 @@ impl SockHub {
         }
     }
 
+    /// The guest stopped with this failure (a crash, the watchdog).
+    pub(crate) fn set_failure(&self, failure: crate::guest::GuestFailure) {
+        *self.failure.lock().expect("socket hub poisoned") = Some(failure);
+    }
+
+    /// Why the guest stopped, when it failed.
+    pub(crate) fn failure(&self) -> Option<crate::guest::GuestFailure> {
+        self.failure.lock().expect("socket hub poisoned").as_ref().map(|f| f.again())
+    }
+
     pub(crate) fn core_snapshot(&self) -> bool {
         self.core_snapshot.load(Ordering::Acquire)
     }
@@ -361,19 +372,6 @@ impl SockHub {
         Duration::from_millis(self.delay_ms.load(Ordering::Relaxed))
     }
 
-    /// Start sqlite on `lacho-io` and return a job id. The guest must park
-    /// on `RegisterIo`, not `wait`, so the poller can accept other requests.
-    pub(crate) fn sqlite_call(self: &Arc<Self>, sql: &[u8], params: &[u8]) -> SqliteCall {
-        match self.sqlite_start(sql, params) {
-            Ok(id) => match self.poll_job(id, None) {
-                PollJob::Ready(bytes) => SqliteCall::Ready(bytes),
-                PollJob::Pending | PollJob::Need(_) => SqliteCall::Pending(id),
-                PollJob::Failed => SqliteCall::Failed,
-            },
-            Err(()) => SqliteCall::Failed,
-        }
-    }
-
     /// Run the query on a worker (the addon store is synchronous and never
     /// entered from the guest's executor) and give its reply a moment. A
     /// quick query is answered here. A slow one stays a job: the guest gets
@@ -427,12 +425,6 @@ impl SockHub {
             self.sqlite_ops.load(Ordering::Relaxed),
             self.exchanges.load(Ordering::Relaxed),
         )
-    }
-
-    /// Starts the query on `lacho-io` and returns a job id. The guest polls it.
-    pub(crate) fn sqlite_start(self: &Arc<Self>, sql: &[u8], params: &[u8]) -> Result<u32, ()> {
-        self.sqlite_ops.fetch_add(1, Ordering::Relaxed);
-        self.start_job(self.delay(), self.sqlite_work(sql.to_vec(), params.to_vec()))
     }
 
     /// Starts a file operation: on the shared worker pool, or right here for
@@ -687,6 +679,8 @@ impl SockHub {
         matches!(self.wait_kind(), WaitKind::Ready)
     }
 
+    /// The blocking wait, for tests that drive the hub from plain threads.
+    #[cfg(test)]
     pub(crate) fn wait_kind(&self) -> WaitKind {
         self.note_wait();
         let mut g = self.inner.lock().expect("socket hub poisoned");
@@ -730,7 +724,8 @@ impl SockHub {
         }
     }
 
-    /// Same as [`Self::wait_kind`], but the guest future yields instead of parking a thread.
+    /// Wait until a request is queued, an operation is done, an image is
+    /// wanted, or the app stops. The guest's future yields meanwhile.
     pub(crate) async fn wait_kind_async(&self) -> WaitKind {
         self.note_wait();
         loop {
@@ -897,20 +892,6 @@ impl SockHub {
         IoReply::Pending
     }
 
-    /// Block until `id`'s exchange has finished. `false` when the app has stopped.
-    pub(crate) fn wait_dial(&self, id: u32) -> bool {
-        let mut g = self.inner.lock().expect("socket hub poisoned");
-        loop {
-            if g.closed {
-                return false;
-            }
-            match g.dial.get(&id) {
-                Some(Outbound::Running(_)) => g = self.cv.wait(g).expect("socket hub poisoned"),
-                _ => return true,
-            }
-        }
-    }
-
     pub(crate) async fn wait_dial_async(&self, id: u32) -> bool {
         loop {
             let notified = self.ready.notified();
@@ -981,7 +962,8 @@ impl SockHub {
         }
         g.closed = true;
         for item in g.queue.drain(..) {
-            let _ = item.done.send(Err("app stopped".into()));
+            // The program never accepted it: it may go to the next instance.
+            let _ = item.done.send(Err(NOT_STARTED.into()));
         }
         for (_, done) in g.inflight.drain() {
             let _ = done.send(Err("app stopped".into()));
@@ -1054,7 +1036,7 @@ impl SockHub {
     pub(crate) fn recv(
         rx: tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>,
         timeout: Duration,
-    ) -> Result<Vec<u8>, RecvTimeoutError> {
+    ) -> Result<Vec<u8>, Waited> {
         use std::future::Future;
         use std::task::{Context, Poll, Wake, Waker};
 
@@ -1070,13 +1052,12 @@ impl SockHub {
         let mut rx = std::pin::pin!(rx);
         loop {
             match rx.as_mut().poll(&mut cx) {
-                Poll::Ready(Ok(Ok(bytes))) => return Ok(bytes),
-                Poll::Ready(_) => return Err(RecvTimeoutError::Disconnected),
+                Poll::Ready(reply) => return Waited::of(reply),
                 Poll::Pending => {}
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(RecvTimeoutError::Timeout);
+                return Err(Waited::Timeout);
             }
             std::thread::park_timeout(deadline - now);
         }
@@ -1085,14 +1066,37 @@ impl SockHub {
     pub(crate) async fn recv_async(
         rx: tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>,
         timeout: Duration,
-    ) -> Result<Vec<u8>, RecvTimeoutError> {
+    ) -> Result<Vec<u8>, Waited> {
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(bytes))) => Ok(bytes),
-            Ok(Ok(Err(_))) | Ok(Err(_)) => Err(RecvTimeoutError::Disconnected),
-            Err(_) => Err(RecvTimeoutError::Timeout),
+            Ok(reply) => Waited::of(reply),
+            Err(_) => Err(Waited::Timeout),
         }
     }
 }
+
+/// What a request queued for the program got instead of a reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Waited {
+    Timeout,
+    /// The program stopped after it accepted the request.
+    Stopped,
+    /// The program stopped before it accepted the request.
+    NotStarted,
+}
+
+impl Waited {
+    fn of(
+        reply: Result<Result<Vec<u8>, String>, tokio::sync::oneshot::error::RecvError>,
+    ) -> Result<Vec<u8>, Waited> {
+        match reply {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(why)) if why == NOT_STARTED => Err(Waited::NotStarted),
+            _ => Err(Waited::Stopped),
+        }
+    }
+}
+
+const NOT_STARTED: &str = "app stopped before it took the request";
 
 fn error_frame(message: &str) -> Vec<u8> {
     let mut out = vec![1];
@@ -1111,7 +1115,6 @@ pub(crate) enum PollJob {
 
 #[derive(Debug)]
 pub(crate) enum SqliteCall {
-    #[allow(dead_code)]
     Ready(Vec<u8>),
     Pending(u32),
     Failed,
@@ -1623,9 +1626,10 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let hub = SockHub::new(None, dir.clone());
-        match hub.sqlite_call(b"SELECT 1", &[]) {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        match rt.block_on(hub.sqlite_off_executor(b"SELECT 1".to_vec(), Vec::new())) {
             SqliteCall::Ready(_) => {}
-            other => panic!("zero-delay sqlite must be a call, got {other:?}"),
+            other => panic!("a quick query must be answered at once, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(dir);
     }

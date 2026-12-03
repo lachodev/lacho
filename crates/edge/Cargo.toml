@@ -22,7 +22,7 @@ http-body-util = "0.1"
 tower.workspace = true
 
 [dev-dependencies]
-lacho-guest-io.workspace = true
+lacho-builder.workspace = true
 lacho-s3embed = { path = "../s3embed" }
 reqwest = { workspace = true, features = ["rustls-tls"] }
 serde_json.workspace = true

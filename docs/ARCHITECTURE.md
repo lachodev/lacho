@@ -240,20 +240,25 @@ HTTP router (axum) on lacho-host
   blocking pool; a core-sized admission gate and fair scheduler are required
   before public production (see §3.4 and `ROADMAP.md`).
 
-### 6.2 Javy guest I/O (lacho-io)
+### 6.2 Guest I/O
 
-The host does **not** fake HTTP inside the guest. For Javy apps:
+An app is a normal program (`_start`): an axum or Go `net/http` server. It
+binds its listener as usual; the host takes the place of the socket.
 
-1. Host encodes method/path/query/headers/body into a binary blob (`host/guest-io`).
-2. Host writes blob to guest Wasm memory, calls Javy `invoke` (`__lacho_dispatch` when warm).
-3. Guest reads request via `__lacho_io_read_request`, runs the handler, and
-   writes the response via `__lacho_io_write_response`.
-4. SQL shims invoke the SQLite sibling through generic `lacho_host::addon_call`;
-   the host copies opaque binary packets between isolated memories.
-5. Host reads the binary HTTP response from guest memory.
+1. The edge hands the request to the app's hub as raw HTTP/1.1 bytes.
+2. The program waits in `lacho_host::wait` and takes the request with
+   `try_accept`; it answers with `respond`, also raw HTTP/1.1.
+3. Its other I/O goes through the host the same way: files, timers, an
+   outbound connection (`fetch` through the egress rules), and the databases
+   (SQLite, Postgres and Valkey, reached by their own wire protocols).
+   Each call that has to wait parks the program's future, so other requests
+   go on meanwhile.
+4. A program stuck in its own code for longer than the request timeout
+   (before its first `wait`: the boot timeout) is stopped, and the next
+   request starts a fresh instance.
 
-Internal runtime routes provide ping/environment and the LibSQL-compatible
-migration surface. They are not the app-slot snapshot mechanism.
+When the app goes idle, `wait` asks it to pause; its memory image is saved,
+and a later wake resumes it in `lacho_resume`.
 
 ### 6.3 Per-app durability on disk
 

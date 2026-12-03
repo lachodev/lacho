@@ -29,7 +29,7 @@ their glue `pg_main.c`, `interactive_one.c`); names still say pglite.
 - The **leader** (slot 0, pid 1) starts as Postgres always started here
   (`pgl_initdb`, `pgl_backend`). It creates the shared memory segment and runs
   WAL recovery. The host uses it for its own work: `CHECKPOINT` on flush, the
-  console, the gateway, and SDK statements that name no connection.
+  console, the gateway, and other statements that name no connection.
 - An **attached backend** (slot N, pid N + 1) is a fresh instance of the
   app's module on the app's memory. It runs the module's start code and
   `pgl_attach(params, slot)`: it gets the pointers Postgres hands an exec'd
@@ -252,7 +252,7 @@ leader sized it.
 - A backend that exits (`FATAL`, `pg_terminate_backend`) runs Postgres' exit
   callbacks: its transaction aborts and its locks and `PGPROC` go back. Its
   last words go to its client and the next message gets a new backend.
-- SDK calls that name no connection run on the leader, or, while the leader
+- Statements that name no connection run on the leader, or, while the leader
   is busy and not inside a transaction, on a free backend for that one call.
 
 ### Client libraries (Rust)

@@ -4,7 +4,6 @@
 //! {app}/releases/{deploy_id}/manifest.json
 //!                            guest.wasm     prepared (snapshot exports added)
 //!                            guest.cwasm    precompiled for this engine
-//!                            vfs-chunks/    read-only files for lacho_host::vfs_read
 //!                            static/        files the edge serves without the guest
 //! {app}/current -> releases/{deploy_id}
 //! ```
@@ -46,8 +45,6 @@ pub struct Manifest {
     pub deployed_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest: Option<GuestManifest>,
-    #[serde(default)]
-    pub vfs_chunks: bool,
     #[serde(default)]
     pub static_dir: bool,
     /// Unknown non-file paths serve `index.html` (single-page apps).
@@ -103,7 +100,7 @@ pub fn read_manifest(app_dir: &Path) -> Result<Option<Manifest>> {
 
 /// Move a staged build into a new release and make it current.
 ///
-/// `stage` may contain `guest.wasm`, `vfs-chunks/` and `static/`. At least one
+/// `stage` may contain `guest.wasm` and `static/`. At least one
 /// of `guest.wasm` or `static/` is required. The stage directory is consumed.
 pub(crate) fn install(
     engine: &Engine,
@@ -133,10 +130,6 @@ pub(crate) fn install(
             None if stage.join(GUEST_RAW).is_file() => Some(compile_guest(engine, linker, &stage.join(GUEST_RAW), &release, attached)?),
             None => None,
         };
-        let vfs_chunks = move_dir(&stage.join("vfs-chunks"), &release.join("vfs-chunks"))?;
-        if vfs_chunks && !release.join("vfs-chunks/index.json").is_file() {
-            bail!("vfs-chunks/ has no index.json");
-        }
         let static_dir = move_dir(&stage.join("static"), &release.join("static"))?;
         move_dir(&stage.join(FILES), &release.join(FILES))?;
         if guest.is_none() && !static_dir {
@@ -160,7 +153,6 @@ pub(crate) fn install(
             deploy_id: deploy_id.to_string(),
             deployed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             guest,
-            vfs_chunks,
             static_dir,
             spa: opts.spa,
             static_prefixes: opts.static_prefixes.clone(),
@@ -600,12 +592,11 @@ mod tests {
         fs::remove_dir_all(app).unwrap();
     }
 
-    /// A guest with the exports an SDK guest has; `tag` names one more.
-    fn sdk_guest(tag: &str) -> Vec<u8> {
+    /// A program (`_start`); `tag` names one more export.
+    fn program_guest(tag: &str) -> Vec<u8> {
         wat::parse_str(format!(
             r#"(module (memory (export "memory") 1)
-                (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 0)
-                (func (export "lacho_start")) (func (export "lacho_wake")) (func (export "lacho_cancel"))
+                (func (export "_start"))
                 (func (export "{tag}")))"#
         ))
         .unwrap()
@@ -620,11 +611,11 @@ mod tests {
         let app = tmp("built");
         let stage = app.join("stage");
         fs::create_dir_all(&stage).unwrap();
-        package_guest(&engine, &sdk_guest("built_a"), &[], &stage).unwrap();
+        package_guest(&engine, &program_guest("built_a"), &[], &stage).unwrap();
         assert!(stage.join(BUILT_GUEST).is_file() && stage.join("guest.cwasm").is_file());
         // The compiled code of another module stands in for the package's:
         // what is installed is that code, so it was not compiled again.
-        let other = engine.precompile_module(&sdk_guest("built_b")).unwrap();
+        let other = engine.precompile_module(&program_guest("built_b")).unwrap();
         fs::write(stage.join("guest.cwasm"), other).unwrap();
         install(&engine, &linker, &app, "d1", &stage, &DeployOptions::default(), &[]).unwrap();
         let installed = load_module(&engine, &app).unwrap();
@@ -635,7 +626,7 @@ mod tests {
         let cross = crate::build_engine_for(1, Some(other_cpu)).unwrap();
         let stage = app.join("stage2");
         fs::create_dir_all(&stage).unwrap();
-        package_guest(&cross, &sdk_guest("built_c"), &[], &stage).unwrap();
+        package_guest(&cross, &program_guest("built_c"), &[], &stage).unwrap();
         install(&engine, &linker, &app, "d2", &stage, &DeployOptions::default(), &[]).unwrap();
         let installed = load_module(&engine, &app).unwrap();
         assert!(installed.get_export("built_c").is_some());
@@ -643,7 +634,7 @@ mod tests {
         // Linked for other engines than the app has: linked and compiled here.
         let stage = app.join("stage3");
         fs::create_dir_all(&stage).unwrap();
-        package_guest(&engine, &sdk_guest("built_d"), &[], &stage).unwrap();
+        package_guest(&engine, &program_guest("built_d"), &[], &stage).unwrap();
         fs::write(stage.join(MERGED_FOR), br#"["valkey"]"#).unwrap();
         fs::write(stage.join("guest.cwasm"), b"not compiled code").unwrap();
         install(&engine, &linker, &app, "d3", &stage, &DeployOptions::default(), &[]).unwrap();

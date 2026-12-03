@@ -11,15 +11,12 @@ use std::{
 use anyhow::{bail, Context};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-/// Every Rust guest is a WASI preview 1 core module importing `lacho_host.*`.
-/// A socket guest (a normal `src/main.rs` bin) imports it like a Go guest, so
-/// the engines the app attached link into it and its memory image can sleep
-/// and wake. A cdylib (SDK) guest uses the `submit`/`finish` task imports the
-/// host serves to core modules.
-const TARGET: &str = "wasm32-wasip1";
-/// Socket guests are built with threads: `std::thread::spawn` starts another
-/// thread of the app's one module on its shared memory (`wasi.thread-spawn`).
-const SOCKET_TARGET: &str = "wasm32-wasip1-threads";
+/// A Rust app is a normal program (`src/main.rs`): a WASI preview 1 module
+/// importing `lacho_host.*` like a Go app, so the engines the app attached
+/// link into it and its memory image can sleep and wake. It is built with
+/// threads: `std::thread::spawn` starts another thread of the app's one
+/// module on its shared memory (`wasi.thread-spawn`).
+const TARGET: &str = "wasm32-wasip1-threads";
 // The shim sources are compiled into the server: an installed server has no
 // checkout to copy them from.
 const HOST_API_RS: &str = include_str!("../shims/src/host_api.rs");
@@ -30,7 +27,7 @@ const WASITE_SHIM_RS: &str = include_str!("../shims/wasite-shim/src/lib.rs");
 /// needs, in its manifest and its sources: on wasm32 the crate assumes there
 /// are no sockets and leaves the code out, and its default feature set
 /// (`runtime`) then does not compile.
-const NOT_WASM32: &str = r#"cfg(not(target_arch = "wasm32"))"#;
+const NOT_WASM32: &str = r#"cfg(any(not(target_arch = "wasm32"), target_env = "p2"))"#;
 const LIBSQLITE3_SHIM: &[(&str, &str)] = &[
     ("lib.rs", include_str!("../shims/libsqlite3-sys/src/lib.rs")),
     ("error.rs", include_str!("../shims/libsqlite3-sys/src/error.rs")),
@@ -61,8 +58,6 @@ const MAX_LOG: usize = 64 << 10;
 #[derive(Debug, Clone)]
 pub struct RustConfig {
     pub cargo: PathBuf,
-    /// Local `lacho-sdk` checkout patched over the crates.io one.
-    pub sdk: Option<PathBuf>,
     pub timeout: Duration,
     /// WASI libc headers and libraries for crates with C code (`ring`, a C
     /// allocator). Without one, those crates do not compile for wasm.
@@ -77,7 +72,6 @@ impl Default for RustConfig {
     fn default() -> Self {
         Self {
             cargo: "cargo".into(),
-            sdk: None,
             timeout: Duration::from_secs(600),
             wasi_sysroot: wasi_sysroot_from_env(),
             llvm_bin: llvm_bin_from_env(),
@@ -137,8 +131,13 @@ pub async fn build(
             cmd.env(k, v);
         }
     }
-    let socket = is_socket_guest(root);
-    let target = if socket { SOCKET_TARGET } else { TARGET };
+    if !root.join("src/main.rs").is_file() {
+        bail!(
+            "{} has no program: a Rust app is a `src/main.rs` that serves HTTP (axum, actix, hyper)",
+            lacho_core::builder::rel(root, &manifest)
+        );
+    }
+    let target = TARGET;
     if let Some(sysroot) = &cfg.wasi_sysroot {
         // The `cc` crate passes it to clang as `--sysroot`.
         cmd.env("WASI_SYSROOT", sysroot);
@@ -146,7 +145,7 @@ pub async fn build(
     if let Some(bin) = &cfg.llvm_bin {
         // For the program's target only: the build machine's own C keeps its
         // compiler.
-        let target = if socket { SOCKET_TARGET } else { TARGET }.replace('-', "_");
+        let target = TARGET.replace('-', "_");
         cmd.env(format!("AR_{target}"), bin.join("llvm-ar"));
         if bin.join("clang").is_file() {
             cmd.env(format!("CC_{target}"), bin.join("clang"));
@@ -160,77 +159,41 @@ pub async fn build(
         .arg("--manifest-path")
         .arg(&manifest)
         .args(["--message-format", "json-render-diagnostics"]);
-    let meta = if socket {
-        Some(cargo_metadata(cfg, root).await?)
-    } else {
-        None
-    };
-    let socket2 = meta.as_ref().and_then(|meta| resolved_pkg(meta, "socket2"));
+    let meta = cargo_metadata(cfg, root).await?;
+    let socket2 = resolved_pkg(&meta, "socket2");
     // `tokio-postgres` connects through socket2, behind a gate that hides
     // it on wasm32: the gate is taken off, and socket2 is the shim.
-    let tokio_postgres = meta
-        .as_ref()
-        .and_then(|meta| resolved_pkg(meta, "tokio-postgres"))
+    let tokio_postgres = resolved_pkg(&meta, "tokio-postgres")
         .filter(|(_, src)| gated_off_wasm32(src));
     // (Its socket2 is then no dependency of the program's target yet: the
     // one Cargo has for the build machine's side names the version.)
-    let socket2_real = meta
-        .as_ref()
-        .and_then(|meta| any_pkg(meta, "socket2", socket2.as_ref().map(|(v, _)| v.as_str())));
+    let socket2_real = any_pkg(&meta, "socket2", socket2.as_ref().map(|(v, _)| v.as_str()));
     let socket2 = socket2.or_else(|| {
         tokio_postgres.as_ref().map(|_| {
             let version = socket2_real.as_ref().map_or("0.6.0", |(v, _)| v.as_str());
             (version.to_string(), PathBuf::new())
         })
     });
-    let home = meta
-        .as_ref()
-        .and_then(|meta| resolved_pkg(meta, "home"))
+    let home = resolved_pkg(&meta, "home")
         .filter(|(_, src)| home_is_unix_only(src));
     // rustls-native-certs has no store to read on wasm32.
-    let native_certs = meta
-        .as_ref()
-        .and_then(|meta| resolved_pkg(meta, "rustls-native-certs"))
+    let native_certs = resolved_pkg(&meta, "rustls-native-certs")
         .filter(|(_, src)| native_certs_lack_wasi(src));
     // crossterm (tables and prompts in a console) has no terminal on wasm32.
-    let crossterm = meta
-        .as_ref()
-        .and_then(|meta| resolved_pkg(meta, "crossterm"))
+    let crossterm = resolved_pkg(&meta, "crossterm")
         .filter(|(_, src)| crossterm_lacks_wasi(src));
     // symlink (tracing-appender's latest-log link) knows Unix and Windows.
-    let symlink = meta
-        .as_ref()
-        .and_then(|meta| resolved_pkg(meta, "symlink"))
+    let symlink = resolved_pkg(&meta, "symlink")
         .filter(|(_, src)| symlink_lacks_wasi(src));
     // wasite 1 reads the environment through WASI preview 2.
-    let wasite = meta
-        .as_ref()
-        .and_then(|meta| resolved_pkg(meta, "wasite"))
+    let wasite = resolved_pkg(&meta, "wasite")
         .filter(|(version, _)| !version.starts_with("0."));
-    let sqlite = meta
-        .as_ref()
-        .and_then(|meta| resolved_pkg(meta, "libsqlite3-sys"));
+    let sqlite = resolved_pkg(&meta, "libsqlite3-sys");
     // The shims are `[patch]`ed in, which rewrites Cargo.lock: put it back.
-    let host_api = socket
-        || socket2.is_some()
-        || sqlite.is_some()
-        || wasite.is_some()
-        || home.is_some()
-        || native_certs.is_some()
-        || crossterm.is_some()
-        || symlink.is_some();
-    let _lock = host_api.then(|| LockRestore::capture(&root.join("Cargo.lock")));
-    if !host_api && root.join("Cargo.lock").is_file() {
-        cmd.arg("--locked");
-    }
-    if host_api {
-        prepare_host_api(target_dir).await?;
-    }
-    if socket {
-        let tokio_pkg = meta
-            .as_ref()
-            .and_then(|meta| resolved_pkg(meta, "tokio"))
-            .context("the app does not depend on tokio")?;
+    let _lock = LockRestore::capture(&root.join("Cargo.lock"));
+    prepare_host_api(target_dir).await?;
+    {
+        let tokio_pkg = resolved_pkg(&meta, "tokio").context("the app does not depend on tokio")?;
         let shim = prepare_tokio_shim(target_dir, &tokio_pkg.0, &tokio_pkg.1).await?;
         cmd.arg("--config").arg(format!(
             "patch.crates-io.tokio.path={}",
@@ -298,15 +261,13 @@ pub async fn build(
         ));
     }
     let mut flags = Vec::new();
-    if socket {
-        flags.push("-C".to_string());
-        flags.push("link-arg=--wrap=opendir".to_string());
-        flags.push("-C".to_string());
-        flags.push("link-arg=--wrap=readdir".to_string());
-        flags.push("-C".to_string());
-        flags.push("link-arg=--wrap=closedir".to_string());
-    }
-    if socket {
+    flags.push("-C".to_string());
+    flags.push("link-arg=--wrap=opendir".to_string());
+    flags.push("-C".to_string());
+    flags.push("link-arg=--wrap=readdir".to_string());
+    flags.push("-C".to_string());
+    flags.push("link-arg=--wrap=closedir".to_string());
+    {
         let (sysroot, wrapper, rustc) = prepare_file_std(target_dir).await?;
         // Cargo does not watch the sources of `-Zbuild-std` crates: a std
         // built before the patches changed would stay. The patches' version
@@ -335,12 +296,6 @@ pub async fn build(
         "target.{target}.rustflags={}",
         serde_json::to_string(&flags)?
     ));
-    if let Some(sdk) = &cfg.sdk {
-        cmd.arg("--config").arg(format!(
-            "patch.crates-io.lacho-sdk.path={}",
-            serde_json::to_string(&sdk.to_string_lossy())?
-        ));
-    }
     cmd.current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -379,11 +334,7 @@ pub async fn build(
                             .map(|p| std::fs::canonicalize(p).unwrap_or(p.into()) == manifest_real)
                             .unwrap_or(false);
                         let kinds = msg["target"]["kind"].as_array();
-                        let wanted = if socket {
-                            kinds.is_some_and(|k| k.iter().any(|k| k == "bin"))
-                        } else {
-                            kinds.is_some_and(|k| k.iter().any(|k| k == "cdylib"))
-                        };
+                        let wanted = kinds.is_some_and(|k| k.iter().any(|k| k == "bin"));
                         if ours && wanted {
                             for f in msg["filenames"].as_array().into_iter().flatten() {
                                 if let Some(f) = f.as_str().filter(|f| f.ends_with(".wasm")) {
@@ -435,20 +386,15 @@ pub async fn build(
     let wasm = match wasm.as_slice() {
         [one] => one,
         [] => bail!(
-            "{} has no {} target",
-            lacho_core::builder::rel(root, &manifest),
-            if socket {
-                "bin (src/main.rs)"
-            } else {
-                "cdylib; add `[lib] crate-type = [\"cdylib\"]`"
-            }
+            "{} has no bin target (src/main.rs)",
+            lacho_core::builder::rel(root, &manifest)
         ),
         _ => bail!(
             "{} builds more than one wasm target",
             lacho_core::builder::rel(root, &manifest)
         ),
     };
-    let threads = socket && {
+    let threads = {
         let bytes = tokio::fs::read(wasm).await?;
         contains(&bytes, b"thread-spawn") && contains(&bytes, b"wasi_thread_start")
     };
@@ -471,8 +417,6 @@ pub async fn build(
     Ok(())
 }
 
-/// A bin whose crate is not a cdylib. The host runs `_start` and answers
-/// `tokio::net`. A cdylib keeps the existing guest exports.
 fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
@@ -485,11 +429,6 @@ fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-fn is_socket_guest(root: &Path) -> bool {
-    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
-    !manifest.contains("cdylib") && root.join("src/main.rs").is_file()
 }
 
 struct LockRestore {
@@ -999,7 +938,7 @@ fn prepare_symlink(target_dir: &Path, version: &str, src: &Path) -> anyhow::Resu
     }
     copy_dir(src, &dest)?;
     let lib = dest.join("src/lib.rs");
-    // `symlink_path` is not stable on WASI yet; socket guests build with
+    // `symlink_path` is not stable on WASI yet; apps build with
     // RUSTC_BOOTSTRAP (for `-Zbuild-std`), so the feature can be named.
     let text = "#![cfg_attr(target_os = \"wasi\", feature(wasi_ext))]\n".to_string()
         + &std::fs::read_to_string(&lib)?.replace(SYMLINK_PLATFORMS, SYMLINK_PLATFORMS_WASI)
@@ -1080,8 +1019,8 @@ async fn cargo_metadata(cfg: &RustConfig, root: &Path) -> anyhow::Result<serde_j
         "--format-version",
         "1",
         "--filter-platform",
-        // Only socket guests read metadata (to patch tokio, socket2, sqlite).
-        SOCKET_TARGET,
+        // The program's own target (to patch tokio, socket2, sqlite).
+        TARGET,
         "--manifest-path",
     ])
     .arg(root.join("Cargo.toml"))
@@ -1205,9 +1144,9 @@ async fn rustc_sysroot() -> anyhow::Result<PathBuf> {
     }
     // std is built from source, but the link takes wasi-libc from the
     // target's own files. Without them the link fails with no word why.
-    if !path.join("lib/rustlib").join(SOCKET_TARGET).join("lib/self-contained").is_dir() {
+    if !path.join("lib/rustlib").join(TARGET).join("lib/self-contained").is_dir() {
         bail!(
-            "the {SOCKET_TARGET} target is not installed for {} (rustup target add {SOCKET_TARGET})",
+            "the {TARGET} target is not installed for {} (rustup target add {TARGET})",
             path.display()
         );
     }
@@ -1929,12 +1868,12 @@ mod shim_tests {
     fn tokio_postgres_gets_its_socket_connect_back() {
         let manifest = r#"[package]
 name = "tokio-postgres"
-version = "0.7.18"
+version = "0.7.19"
 
 [dependencies.whoami]
 version = "2.0.1"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.socket2]
+[target.'cfg(any(not(target_arch = "wasm32"), target_env = "p2"))'.dependencies.socket2]
 version = "0.6"
 features = ["all"]
 "#;

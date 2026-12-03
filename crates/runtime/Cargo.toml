@@ -17,7 +17,6 @@ lacho-addon-env.workspace = true
 lacho-addon-protocol.workspace = true
 lacho-guest-io.workspace = true
 libc = "0.2"
-memmap2 = "0.9"
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -1,22 +1,15 @@
 //! One live guest instance plus the addons attached to it.
 //!
-//! The guest ABI is event-driven (see `lacho_guest_io::abi`). Guest exports:
-//! - `memory`, `cabi_realloc(old_ptr, old_len, align, new_len) -> ptr`
-//! - `lacho_start(task, kind, ptr, len)`: start a task (boot, request, command)
-//! - `lacho_wake(op, status, ptr, len)`: an operation the guest submitted is done
-//! - `lacho_cancel(task)`: drop a task the host gave up on
-//! - optional `_initialize` (wasi reactor ctors)
-//!
-//! Imports: `lacho_host::{submit, finish, abandon}`. They only record what
-//! the guest asked for; the host acts on it after the call returns. Each
-//! call into the guest runs until every task is done or waiting on the host,
-//! so one instance has many requests in flight and runs one call at a time.
+//! A guest is a normal program (`_start`): an axum or Go `net/http` server.
+//! It takes raw HTTP/1.1 requests from the host through the `lacho_host`
+//! socket imports (`wait`, `try_accept`, `respond`, ...) and runs on a
+//! `guest_exec` lane, where its waits park as futures. An idle guest pauses
+//! in `wait`; its memory image resumes through `lacho_resume`.
 
 use std::future::Future;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,11 +17,8 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::WasmtimeResult;
 use bytes::BytesMut;
-use lacho_guest_io::abi;
 use serde::Serialize;
-use wasmtime::{
-    Caller, Engine, Instance, InstancePre, Linker, Memory, Module, Store, Trap, TypedFunc,
-};
+use wasmtime::{Caller, Engine, Instance, InstancePre, Linker, Module, Store, Trap};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
@@ -39,8 +29,8 @@ use crate::addons::{self, AddonBundle};
 use crate::egress::FetchCallContext;
 use crate::limits::EffectiveLimits;
 use crate::memory_budget::AppMemoryBudget;
-use crate::ops::{self, OpEnv};
-use crate::{app_logs, cabi_xfer, snapshot, vfs};
+use crate::ops::OpEnv;
+use crate::{app_logs, snapshot};
 
 /// Engine epoch tick. Call deadlines are counted in ticks.
 pub(crate) const EPOCH_TICK_MS: u64 = 10;
@@ -48,19 +38,9 @@ pub(crate) const EPOCH_TICK_MS: u64 = 10;
 /// Fuel set before each guest call. Fuel meters CPU; it is not a limit.
 pub(crate) const CALL_FUEL: u64 = u64::MAX / 4;
 
-/// Tasks one instance holds at once. More are refused with 503.
-const MAX_TASKS: usize = 4096;
-
 pub struct HostState {
     pub(crate) wasi: AppWasi,
     pub(crate) memory_budget: AppMemoryBudget,
-    /// Reused `cabi_realloc` slot for host→guest copies.
-    pub(crate) cabi_xfer_ptr: i32,
-    pub(crate) cabi_xfer_cap: i32,
-    next_op: u32,
-    /// Largest `finish` payload the host accepts.
-    max_output: u64,
-    turn: Turn,
     hub: Arc<crate::sock::SockHub>,
     logs: LogCapture,
     app_id: String,
@@ -85,6 +65,80 @@ pub struct HostState {
     /// When this socket guest thread last started running guest code. Its
     /// CPU use is the time from here to its next wait.
     ran_since: Option<Instant>,
+    /// Host calls so far (the watchdog's own check counts as one).
+    host_calls: u64,
+    /// `host_calls` at the watchdog's last check, and since when the guest
+    /// has made no other host call.
+    watch: (u64, Instant),
+    /// Stops a guest stuck in its own code (see [`Watchdog`]).
+    watchdog: Option<Watchdog>,
+    /// The guest reached its accept loop (its first `wait`).
+    listening: bool,
+}
+
+/// How long a socket guest may run its own code without calling the host
+/// before it is stopped as stuck (a loop that never yields would hold its
+/// thread forever). Before its first `wait` it gets the boot time, as
+/// `main` may do real work there; after that, the request timeout.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Watchdog {
+    pub boot: Duration,
+    pub run: Duration,
+}
+
+impl Watchdog {
+    pub(crate) fn of(limits: &EffectiveLimits) -> Self {
+        Watchdog {
+            boot: Duration::from_millis(limits.boot_timeout_ms.max(limits.request_timeout_ms).max(1)),
+            run: Duration::from_millis(limits.request_timeout_ms.max(1)),
+        }
+    }
+}
+
+/// Epoch ticks between watchdog checks: every tick (10ms), so a stuck
+/// guest stops within about two ticks of its limit.
+const WATCH_TICKS: u64 = 1;
+
+/// Count host calls, and stop a guest that made none but the watchdog's
+/// own checks for longer than its watchdog allows. `release_wasi`: a thread
+/// on a shared WASI context gives it back whenever a host call returns.
+fn install_guest_hooks(store: &mut Store<HostState>, release_wasi: bool) {
+    store.call_hook(move |mut cx, hook| {
+        let data = cx.data_mut();
+        match hook {
+            wasmtime::CallHook::CallingHost => data.host_calls += 1,
+            wasmtime::CallHook::ReturningFromHost if release_wasi => data.wasi.release(),
+            _ => {}
+        }
+        Ok(())
+    });
+    store.epoch_deadline_callback(|mut cx| {
+        let data = cx.data_mut();
+        // This check is itself a host call: one more since the last check
+        // means the guest called nothing else.
+        let quiet = data.host_calls == data.watch.0 + 1;
+        if !quiet {
+            data.watch.1 = Instant::now();
+        }
+        data.watch.0 = data.host_calls;
+        let Some(dog) = data.watchdog else {
+            return Ok(wasmtime::UpdateDeadline::Continue(WATCH_TICKS));
+        };
+        let limit = if data.listening || data.guest_tid.is_some() { dog.run } else { dog.boot };
+        let ran = data.watch.1.elapsed();
+        if quiet && ran > limit {
+            let line = format!(
+                "stopped: the app ran {}ms without calling the host (limit {}ms)",
+                ran.as_millis(),
+                limit.as_millis()
+            );
+            tracing::warn!("{}: {line}", data.app_id);
+            let _ = app_logs::append(&data.durable_dir, "error", "host", &line);
+            return Err(wasmtime::Error::new(Trap::Interrupt));
+        }
+        Ok(wasmtime::UpdateDeadline::Continue(WATCH_TICKS))
+    });
+    store.set_epoch_deadline(WATCH_TICKS);
 }
 
 /// A guest thread parked while the app stopped: it ends here.
@@ -114,27 +168,6 @@ impl std::error::Error for GuestPaused {}
 
 /// Image label holding [`HostState::resume_sp`].
 const LABEL_RESUME_SP: &str = "resume_sp";
-
-/// What the guest asked for during one call.
-#[derive(Default)]
-pub(crate) struct Turn {
-    pub finished: Vec<Finished>,
-    pub submitted: Vec<Submitted>,
-    pub abandoned: Vec<u32>,
-    /// Time the guest ran in this call, in nanoseconds.
-    pub cpu_ns: u64,
-}
-
-pub(crate) struct Finished {
-    pub task: u32,
-    pub result: Result<Vec<u8>, String>,
-}
-
-pub(crate) struct Submitted {
-    pub op: u32,
-    pub kind: i32,
-    pub payload: Vec<u8>,
-}
 
 /// Captures guest stdout/stderr for the app log. Capped between drains.
 #[derive(Clone, Default)]
@@ -384,130 +417,47 @@ async fn start_unwind(c: &mut Caller<'_, HostState>, memory: &wasmtime::SharedMe
     Ok(true)
 }
 
-/// The host imports every guest may use. Built once per engine.
+/// The host imports a guest may use. Built once per engine. WASI and the
+/// waits that park are futures.
 pub(crate) fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
-    link_all(engine, false)
-}
-
-/// Socket guests. WASI and the waits that park are futures.
-pub(crate) fn build_socket_linker(engine: &Engine) -> Result<Linker<HostState>> {
-    link_all(engine, true)
-}
-
-fn link_all(engine: &Engine, async_guest: bool) -> Result<Linker<HostState>> {
     let mut linker: Linker<HostState> = Linker::new(engine);
-    if async_guest {
-        p1::add_to_linker_async(&mut linker, |s: &mut HostState| s.wasi.get())
-            .wt()
-            .context("link WASI")?;
-    } else {
-        p1::add_to_linker_sync(&mut linker, |s: &mut HostState| s.wasi.get())
-            .wt()
-            .context("link WASI")?;
-    }
+    p1::add_to_linker_async(&mut linker, |s: &mut HostState| s.wasi.get())
+        .wt()
+        .context("link WASI")?;
     // Postgres merged into the guest reads its own argv/env here, not the app's.
     crate::addons::pglite::add_own_wasi_to_linker(&mut linker).context("link lacho_pg")?;
-    linker.func_wrap(
-        "lacho_host",
-        "submit",
-        |mut c: Caller<'_, HostState>, kind: i32, ptr: i32, len: i32| -> wasmtime::Result<i32> {
-            let payload = guest_bytes(&mut c, ptr, len)?;
-            let data = c.data_mut();
-            let op = next_id(&mut data.next_op);
-            data.turn.submitted.push(Submitted { op, kind, payload });
-            Ok(op as i32)
-        },
-    )?;
-    linker.func_wrap(
-        "lacho_host",
-        "finish",
-        |mut c: Caller<'_, HostState>, task: i32, status: i32, ptr: i32, len: i32| -> wasmtime::Result<()> {
-            let max = c.data().max_output;
-            let result = if len as u64 > max {
-                Err(format!("response too large: {len} bytes (max {max})"))
-            } else {
-                let bytes = guest_bytes(&mut c, ptr, len)?;
-                if status == abi::STATUS_OK {
-                    Ok(bytes)
-                } else {
-                    Err(String::from_utf8_lossy(&bytes).into_owned())
-                }
-            };
-            c.data_mut().turn.finished.push(Finished {
-                task: task as u32,
-                result,
-            });
-            Ok(())
-        },
-    )?;
-    linker.func_wrap(
-        "lacho_host",
-        "abandon",
-        |mut c: Caller<'_, HostState>, op: i32| {
-            c.data_mut().turn.abandoned.push(op as u32);
-        },
-    )?;
-    link_sockets(&mut linker, async_guest)?;
+    link_sockets(&mut linker)?;
     Ok(linker)
 }
 
-fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()> {
-    if async_guest {
-        linker.func_wrap_async(
-            "lacho_host",
-            "wait",
-            |mut c: Caller<'_, HostState>, (): ()| {
-                Box::new(async move {
-                    stop_clock(&mut c);
-                    note_guest(&mut c);
-                    let hub = c.data().hub.clone();
-                    let kind = hub.wait_kind_async().await;
-                    note_guest(&mut c);
-                    if !matches!(kind, crate::sock::WaitKind::Dump) {
-                        // An image gave up after some threads unwound.
-                        if let Some(threads) = c.data().threads.clone() {
-                            threads.resume_parked();
-                        }
-                    }
-                    let code = match kind {
-                        crate::sock::WaitKind::Closed => 1,
-                        crate::sock::WaitKind::Ready => 0,
-                        crate::sock::WaitKind::Dump => 2,
-                    };
-                    start_clock(&mut c);
-                    Ok::<i32, wasmtime::Error>(code)
-                }) as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
-            },
-        )?;
-    } else {
-        linker.func_wrap(
-            "lacho_host",
-            "wait",
-            |mut c: Caller<'_, HostState>| -> wasmtime::Result<i32> {
+fn link_sockets(linker: &mut Linker<HostState>) -> Result<()> {
+    linker.func_wrap_async(
+        "lacho_host",
+        "wait",
+        |mut c: Caller<'_, HostState>, (): ()| {
+            Box::new(async move {
                 stop_clock(&mut c);
+                c.data_mut().listening = true;
                 note_guest(&mut c);
                 let hub = c.data().hub.clone();
-                let kind = loop {
-                    match hub.wait_kind() {
-                        crate::sock::WaitKind::Closed => {
-                            note_guest(&mut c);
-                            break 1;
-                        }
-                        crate::sock::WaitKind::Ready => {
-                            note_guest(&mut c);
-                            break 0;
-                        }
-                        crate::sock::WaitKind::Dump => {
-                            note_guest(&mut c);
-                            break 2;
-                        }
+                let kind = hub.wait_kind_async().await;
+                note_guest(&mut c);
+                if !matches!(kind, crate::sock::WaitKind::Dump) {
+                    // An image gave up after some threads unwound.
+                    if let Some(threads) = c.data().threads.clone() {
+                        threads.resume_parked();
                     }
+                }
+                let code = match kind {
+                    crate::sock::WaitKind::Closed => 1,
+                    crate::sock::WaitKind::Ready => 0,
+                    crate::sock::WaitKind::Dump => 2,
                 };
                 start_clock(&mut c);
-                Ok(kind)
-            },
-        )?;
-    }
+                Ok::<i32, wasmtime::Error>(code)
+            }) as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
+        },
+    )?;
     // Guest threads. A threads build spawns through wasi-libc's
     // `pthread_create`, which calls `wasi.thread-spawn`.
     linker.func_wrap(
@@ -523,23 +473,14 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
     // std's futex (patched at build): parks only the calling thread, in
     // slices so a stopping app ends its parked threads. A guest thread parked
     // here unwinds into memory when the app sleeps, and rewinds here on wake.
-    if async_guest {
-        linker.func_wrap_async(
-            "lacho_host",
-            "futex_wait",
-            |mut c: Caller<'_, HostState>, (addr, expected, timeout_ns): (i32, i32, i64)| {
-                Box::new(async move { futex_wait(&mut c, addr, expected, timeout_ns).await })
-                    as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
-            },
-        )?;
-    } else {
-        // Turn-style guests have one thread: nobody else changes the word.
-        linker.func_wrap(
-            "lacho_host",
-            "futex_wait",
-            |_: Caller<'_, HostState>, _: i32, _: i32, _: i64| -> i32 { 1 },
-        )?;
-    }
+    linker.func_wrap_async(
+        "lacho_host",
+        "futex_wait",
+        |mut c: Caller<'_, HostState>, (addr, expected, timeout_ns): (i32, i32, i64)| {
+            Box::new(async move { futex_wait(&mut c, addr, expected, timeout_ns).await })
+                as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
+        },
+    )?;
     // An engine linked into the guest's module yields between its own
     // threads here; those run on stores of their own, never on the guest's.
     linker.func_wrap("lacho_host", "engine_yield", |_: Caller<'_, HostState>| {})?;
@@ -791,87 +732,38 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
             Ok(0)
         },
     )?;
-    if async_guest {
-        linker.func_wrap_async(
-            "lacho_host",
-            "wait_dial",
-            |c: Caller<'_, HostState>, (id,): (i32,)| {
-                Box::new(async move {
-                    let hub = c.data().hub.clone();
-                    let open = hub.wait_dial_async(id as u32).await;
-                    Ok::<i32, wasmtime::Error>(if open { 0 } else { 1 })
-                }) as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
-            },
-        )?;
-    } else {
-        linker.func_wrap(
-            "lacho_host",
-            "wait_dial",
-            |c: Caller<'_, HostState>, id: i32| -> wasmtime::Result<i32> {
-                Ok(if c.data().hub.wait_dial(id as u32) { 0 } else { 1 })
-            },
-        )?;
-    }
-    if async_guest {
-        linker.func_wrap_async(
-            "lacho_host",
-            "sqlite_exec",
-            |mut c: Caller<'_, HostState>,
-             (sql_ptr, sql_len, params_ptr, params_len, out_ptr, out_cap, n_out): (
-                i32,
-                i32,
-                i32,
-                i32,
-                i32,
-                i32,
-                i32,
-            )| {
-                Box::new(async move {
-                    if sql_len < 0 || params_len < 0 || out_cap < 0 {
-                        return Err(wasmtime::Error::msg("negative length"));
-                    }
-                    let sql = guest_bytes(&mut c, sql_ptr, sql_len)?;
-                    let params = guest_bytes(&mut c, params_ptr, params_len)?;
-                    let hub = c.data().hub.clone();
-                    match hub.sqlite_off_executor(sql, params).await {
-                        crate::sock::SqliteCall::Ready(bytes) => {
-                            if bytes.len() > out_cap as usize {
-                                write_i32(&mut c, n_out, bytes.len() as i32)?;
-                                return Ok(2);
-                            }
-                            write_guest(&mut c, out_ptr, &bytes)?;
-                            write_i32(&mut c, n_out, bytes.len() as i32)?;
-                            Ok(0)
-                        }
-                        crate::sock::SqliteCall::Pending(id) => {
-                            write_i32(&mut c, n_out, id as i32)?;
-                            Ok(3)
-                        }
-                        crate::sock::SqliteCall::Failed => Ok(-1),
-                    }
-                }) as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
-            },
-        )?;
-    } else {
-        linker.func_wrap(
-            "lacho_host",
-            "sqlite_exec",
-            |mut c: Caller<'_, HostState>,
-             sql_ptr: i32,
-             sql_len: i32,
-             params_ptr: i32,
-             params_len: i32,
-             out_ptr: i32,
-             out_cap: i32,
-             n_out: i32|
-             -> wasmtime::Result<i32> {
+    linker.func_wrap_async(
+        "lacho_host",
+        "wait_dial",
+        |c: Caller<'_, HostState>, (id,): (i32,)| {
+            Box::new(async move {
+                let hub = c.data().hub.clone();
+                let open = hub.wait_dial_async(id as u32).await;
+                Ok::<i32, wasmtime::Error>(if open { 0 } else { 1 })
+            }) as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
+        },
+    )?;
+    linker.func_wrap_async(
+        "lacho_host",
+        "sqlite_exec",
+        |mut c: Caller<'_, HostState>,
+         (sql_ptr, sql_len, params_ptr, params_len, out_ptr, out_cap, n_out): (
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+        )| {
+            Box::new(async move {
                 if sql_len < 0 || params_len < 0 || out_cap < 0 {
                     return Err(wasmtime::Error::msg("negative length"));
                 }
                 let sql = guest_bytes(&mut c, sql_ptr, sql_len)?;
                 let params = guest_bytes(&mut c, params_ptr, params_len)?;
                 let hub = c.data().hub.clone();
-                match hub.sqlite_call(&sql, &params) {
+                match hub.sqlite_off_executor(sql, params).await {
                     crate::sock::SqliteCall::Ready(bytes) => {
                         if bytes.len() > out_cap as usize {
                             write_i32(&mut c, n_out, bytes.len() as i32)?;
@@ -887,9 +779,9 @@ fn link_sockets(linker: &mut Linker<HostState>, async_guest: bool) -> Result<()>
                     }
                     crate::sock::SqliteCall::Failed => Ok(-1),
                 }
-            },
-        )?;
-    }
+            }) as Box<dyn Future<Output = wasmtime::Result<i32>> + Send>
+        },
+    )?;
     linker.func_wrap(
         "lacho_host",
         "io_poll",
@@ -1014,8 +906,6 @@ fn dump_socket_store(
         labels: Default::default(),
         file_table,
     };
-    meta.set_label(LABEL_XFER_PTR, store.data().cabi_xfer_ptr as i64);
-    meta.set_label(LABEL_XFER_CAP, store.data().cabi_xfer_cap as i64);
     store.data().hub.write_labels(&mut meta);
     if let Some(threads) = store.data().threads.clone() {
         threads.write_labels(&mut meta);
@@ -1056,48 +946,21 @@ fn write_guest(caller: &mut Caller<'_, HostState>, ptr: i32, bytes: &[u8]) -> wa
     Ok(())
 }
 
-const REQUIRED_EXPORTS: &[&str] = &[
-    "memory",
-    "cabi_realloc",
-    "lacho_start",
-    "lacho_wake",
-    "lacho_cancel",
-];
+/// The module exports `_start`: a program, not a library.
+pub(crate) fn wasm_exports_start(wasm: &[u8]) -> bool {
+    wasmparser::Parser::new(0).parse_all(wasm).any(|payload| {
+        let Ok(wasmparser::Payload::ExportSection(reader)) = payload else {
+            return false;
+        };
+        reader.into_iter().flatten().any(|export| export.name == "_start")
+    })
+}
 
 /// Reject modules that cannot run as a guest before they replace a live deploy.
-fn is_socket_guest(module: &Module) -> bool {
-    module.get_export("lacho_start").is_none() && module.get_export("_start").is_some()
-}
-
-/// Core module whose export section has `_start` and not `lacho_start`.
-pub(crate) fn wasm_is_socket_guest(wasm: &[u8]) -> bool {
-    let mut has_start = false;
-    let mut has_lacho_start = false;
-    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
-        let Ok(wasmparser::Payload::ExportSection(reader)) = payload else {
-            continue;
-        };
-        for export in reader.into_iter().flatten() {
-            match export.name {
-                "_start" => has_start = true,
-                "lacho_start" => has_lacho_start = true,
-                _ => {}
-            }
-        }
-    }
-    has_start && !has_lacho_start
-}
-
 pub(crate) fn validate_module(linker: &Linker<HostState>, module: &Module) -> Result<()> {
-    if is_socket_guest(module) {
-        if module.get_export("memory").is_none() {
-            bail!("guest is missing export `memory`");
-        }
-    } else {
-        for name in REQUIRED_EXPORTS {
-            if module.get_export(name).is_none() {
-                bail!("guest is missing export `{name}` (build it with the Lacho SDK)");
-            }
+    for name in ["_start", "memory"] {
+        if module.get_export(name).is_none() {
+            bail!("guest is missing export `{name}` (a program with `main`)");
         }
     }
     if imports_shared_memory(module) {
@@ -1163,11 +1026,6 @@ fn scratch_store(engine: &Engine) -> Store<HostState> {
         HostState {
             wasi: WasiCtxBuilder::new().build_p1().into(),
             memory_budget: AppMemoryBudget::new(usize::MAX),
-            cabi_xfer_ptr: 0,
-            cabi_xfer_cap: 0,
-            next_op: 0,
-            max_output: 0,
-            turn: Turn::default(),
             hub: crate::sock::SockHub::new(None, std::env::temp_dir()),
             logs: LogCapture::default(),
             app_id: String::new(),
@@ -1181,6 +1039,10 @@ fn scratch_store(engine: &Engine) -> Store<HostState> {
             rewind_buf: None,
             unwound_buf: None,
             ran_since: None,
+            host_calls: 0,
+            watch: (0, Instant::now()),
+            watchdog: None,
+            listening: false,
         },
     )
 }
@@ -1189,23 +1051,20 @@ pub(crate) struct LoadedGuest {
     pub deploy_id: String,
     pub runtime_id: String,
     pub code: GuestCode,
-    pub vfs: Option<Arc<vfs::VfsStore>>,
 }
 
-/// Why a task did not produce a result.
+/// Why a request got no answer from the guest.
 #[derive(Debug)]
 pub enum GuestFailure {
-    /// The request deadline passed, or one guest call ran past it.
+    /// The request deadline passed, or the guest ran its own code past it.
     Timeout,
     /// Memory limit refused growth.
     Memory,
     Trap(anyhow::Error),
-    /// The guest finished the task with an error or an unusable result.
+    /// The guest answered with something that is not an HTTP response.
     BadReply(anyhow::Error),
-    /// The instance holds as many tasks as it may.
-    Busy,
     /// The instance was stopped (slept, restarted, or failed) before or
-    /// while the task ran.
+    /// while the request ran.
     Stopped,
 }
 
@@ -1216,7 +1075,6 @@ impl std::fmt::Display for GuestFailure {
             GuestFailure::Memory => f.write_str("memory limit reached"),
             GuestFailure::Trap(e) => write!(f, "guest trapped: {e:#}"),
             GuestFailure::BadReply(e) => write!(f, "bad guest reply: {e:#}"),
-            GuestFailure::Busy => f.write_str("too many requests in flight"),
             GuestFailure::Stopped => f.write_str("the app stopped while handling this request"),
         }
     }
@@ -1247,12 +1105,23 @@ impl GuestFailure {
         GuestFailure::Trap(err)
     }
 
-    /// The same failure for another task that was in flight on the instance.
+    /// Why a socket guest's run ended with `err`: the watchdog (a timeout),
+    /// the memory limit, or a trap.
+    pub(crate) fn of_stop(err: &anyhow::Error) -> Self {
+        let interrupted = err
+            .chain()
+            .any(|cause| matches!(cause.downcast_ref::<Trap>(), Some(Trap::Interrupt)));
+        if interrupted {
+            return GuestFailure::Timeout;
+        }
+        GuestFailure::classify(anyhow!("{err:#}"))
+    }
+
+    /// The same failure for another request that was in flight on the instance.
     pub(crate) fn again(&self) -> Self {
         match self {
             GuestFailure::Timeout => GuestFailure::Timeout,
             GuestFailure::Memory => GuestFailure::Memory,
-            GuestFailure::Busy => GuestFailure::Busy,
             GuestFailure::Stopped => GuestFailure::Stopped,
             GuestFailure::Trap(e) => GuestFailure::Trap(anyhow!("{e:#}")),
             GuestFailure::BadReply(e) => GuestFailure::BadReply(anyhow!("{e:#}")),
@@ -1267,48 +1136,23 @@ pub struct MemoryPart {
     pub memory_bytes: u64,
 }
 
-pub(crate) type TaskResult = Result<Vec<u8>, GuestFailure>;
-
-struct SdkGuest {
-    store: Store<HostState>,
-    instance: Instance,
-    memory: Memory,
-    realloc: TypedFunc<(i32, i32, i32, i32), i32>,
-    start: TypedFunc<(i32, i32, i32, i32), ()>,
-    wake: TypedFunc<(i32, i32, i32, i32), ()>,
-    cancel: TypedFunc<i32, ()>,
-}
-
 struct GuestInstance {
-    sdk: Option<SdkGuest>,
-    socket: Option<Arc<crate::sock::SockHub>>,
+    hub: Arc<crate::sock::SockHub>,
     logs: LogCapture,
-    runtime_id: String,
 }
 
 impl Drop for GuestInstance {
     fn drop(&mut self) {
-        if let Some(hub) = &self.socket {
-            hub.shutdown();
-        }
+        self.hub.shutdown();
     }
 }
 
-/// A warm app: the guest (absent for addon-only slots), its addons, and the
-/// tasks and operations in flight.
+/// A warm app: the guest (absent for addon-only slots) and its addons.
 pub(crate) struct Warm {
-    app_id: String,
     durable_dir: PathBuf,
-    limits: EffectiveLimits,
     addons: Arc<AddonBundle>,
     guest: Option<GuestInstance>,
-    ops: Arc<OpEnv>,
-    /// Shares the refusal flag with the stores' budgets.
-    memory_probe: AppMemoryBudget,
-    tasks: HashMap<u32, SyncSender<TaskResult>>,
-    live_ops: HashSet<u32>,
-    next_task: u32,
-    /// Set once the instance failed or left the warm set. Late results are dropped.
+    /// Set once the instance failed or left the warm set.
     closed: bool,
 }
 
@@ -1365,10 +1209,6 @@ pub(crate) struct WakeInput<'a> {
     pub run: Option<Arc<ProgramRun>>,
 }
 
-/// Snap labels for the guest's reusable transfer slot.
-const LABEL_XFER_PTR: &str = "xfer_ptr";
-const LABEL_XFER_CAP: &str = "xfer_cap";
-
 /// Restoring a snap that fills the remaining budget leaves no room for the
 /// next request to grow.
 const RESTORE_HEADROOM: usize = 1024 * 1024;
@@ -1392,7 +1232,6 @@ impl Warm {
             .as_ref()
             .map(|g| g.deploy_id.clone())
             .unwrap_or_default();
-        let memory_probe = budget.fork();
 
         let snap_bytes = snapshot::image_bytes_on_disk(durable_dir) as usize;
         let restore_images = run.is_none()
@@ -1467,7 +1306,6 @@ impl Warm {
             app_id: app_id.to_string(),
             fetch: fetch_ctx,
             addons: Arc::clone(&addons),
-            vfs: guest.as_ref().and_then(|g| g.vfs.clone()),
         });
 
         let guest = match guest {
@@ -1498,26 +1336,11 @@ impl Warm {
             }
         );
         Ok(Warm {
-            app_id: app_id.to_string(),
             durable_dir: durable_dir.to_path_buf(),
-            limits,
             addons,
             guest,
-            ops,
-            memory_probe,
-            tasks: HashMap::new(),
-            live_ops: HashSet::new(),
-            next_task: 0,
             closed: false,
         })
-    }
-
-    fn refine(&self, failure: GuestFailure) -> GuestFailure {
-        let refused = self.memory_probe.take_refused();
-        match failure {
-            GuestFailure::Trap(_) if refused => GuestFailure::Memory,
-            other => other,
-        }
     }
 
     pub(crate) fn has_guest(&self) -> bool {
@@ -1528,37 +1351,21 @@ impl Warm {
         &self.addons
     }
 
-    pub(crate) fn op_env(&self) -> Arc<OpEnv> {
-        Arc::clone(&self.ops)
-    }
-
-    /// No task in flight and no operation the guest still waits for.
+    /// No request in flight and no operation the guest still waits for.
     pub(crate) fn is_quiet(&self) -> bool {
-        let socket_busy = self
-            .guest
-            .as_ref()
-            .and_then(|g| g.socket.as_ref())
-            .is_some_and(|hub| hub.busy());
-        self.tasks.is_empty() && self.live_ops.is_empty() && !socket_busy
+        !self.guest.as_ref().is_some_and(|g| g.hub.busy())
     }
 
     pub(crate) fn socket_hub(&self) -> Option<Arc<crate::sock::SockHub>> {
-        self.guest.as_ref().and_then(|g| g.socket.clone())
+        self.guest.as_ref().map(|g| Arc::clone(&g.hub))
     }
 
     pub(crate) fn memory_parts(&self) -> Vec<MemoryPart> {
         let mut parts = Vec::new();
         if let Some(g) = &self.guest {
-            let memory_bytes = if let Some(sdk) = &g.sdk {
-                sdk.memory.data_size(&sdk.store) as u64
-            } else if let Some(hub) = &g.socket {
-                hub.memory_bytes()
-            } else {
-                0
-            };
             parts.push(MemoryPart {
                 kind: "app".into(),
-                memory_bytes,
+                memory_bytes: g.hub.memory_bytes(),
             });
         }
         parts.extend(
@@ -1573,142 +1380,11 @@ impl Warm {
         parts
     }
 
-    /// Start a task. Its result is sent on `done`. Returns the task id and
-    /// the operations the guest submitted.
-    pub(crate) fn start(
-        &mut self,
-        kind: i32,
-        input: &[u8],
-        done: SyncSender<TaskResult>,
-    ) -> Result<(u32, Turn), GuestFailure> {
-        if self.closed {
-            return Err(GuestFailure::Stopped);
-        }
-        if self.tasks.len() >= MAX_TASKS {
-            return Err(GuestFailure::Busy);
-        }
-        let timeout = self.limits.request_timeout_ms;
-        let max_output = self.limits.http_response.max(16 * 1024 * 1024);
-        let Some(g) = self.guest.as_mut() else {
-            return Err(GuestFailure::BadReply(anyhow!("app has no guest")));
-        };
-        let Some(start) = g.sdk.as_ref().map(|sdk| sdk.start.clone()) else {
-            return Err(GuestFailure::BadReply(anyhow!(
-                "this guest serves sockets, not tasks"
-            )));
-        };
-        let task = next_id(&mut self.next_task);
-        self.tasks.insert(task, done);
-        let turn = g.enter(
-            &self.durable_dir,
-            &self.app_id,
-            timeout,
-            max_output,
-            input,
-            |s, ptr, len| start.call(s, (task as i32, kind, ptr, len)).wt(),
-        );
-        self.settle(turn).map(|t| (task, t))
-    }
-
-    /// Deliver an operation's result. Results for operations the guest
-    /// abandoned are dropped.
-    pub(crate) fn deliver(
-        &mut self,
-        op: u32,
-        status: i32,
-        payload: &[u8],
-    ) -> Result<Turn, GuestFailure> {
-        if self.closed || !self.live_ops.remove(&op) {
-            return Ok(Turn::default());
-        }
-        let timeout = self.limits.request_timeout_ms;
-        let max_output = self.limits.http_response.max(16 * 1024 * 1024);
-        let Some(g) = self.guest.as_mut() else {
-            return Ok(Turn::default());
-        };
-        let Some(wake) = g.sdk.as_ref().map(|sdk| sdk.wake.clone()) else {
-            return Ok(Turn::default());
-        };
-        let turn = g.enter(
-            &self.durable_dir,
-            &self.app_id,
-            timeout,
-            max_output,
-            payload,
-            |s, ptr, len| wake.call(s, (op as i32, status, ptr, len)).wt(),
-        );
-        self.settle(turn)
-    }
-
-    /// Drop a task the host stopped waiting for.
-    pub(crate) fn cancel(&mut self, task: u32) -> Result<Turn, GuestFailure> {
-        if self.tasks.remove(&task).is_none() || self.closed {
-            return Ok(Turn::default());
-        }
-        let timeout = self.limits.request_timeout_ms;
-        let max_output = self.limits.http_response.max(16 * 1024 * 1024);
-        let Some(g) = self.guest.as_mut() else {
-            return Ok(Turn::default());
-        };
-        let Some(cancel) = g.sdk.as_ref().map(|sdk| sdk.cancel.clone()) else {
-            return Ok(Turn::default());
-        };
-        let turn = g.enter(
-            &self.durable_dir,
-            &self.app_id,
-            timeout,
-            max_output,
-            &[],
-            |s, _, _| cancel.call(s, task as i32).wt(),
-        );
-        self.settle(turn)
-    }
-
-    /// Apply a turn: answer finished tasks and track submitted operations.
-    fn settle(&mut self, turn: Result<Turn>) -> Result<Turn, GuestFailure> {
-        let turn = match turn {
-            Ok(t) => t,
-            Err(e) => {
-                let failure = self.refine(GuestFailure::classify(e));
-                let _ = app_logs::append(&self.durable_dir, "error", "host", &failure.to_string());
-                return Err(failure);
-            }
-        };
-        for s in &turn.submitted {
-            self.live_ops.insert(s.op);
-        }
-        for op in &turn.abandoned {
-            self.live_ops.remove(op);
-        }
-        for f in &turn.finished {
-            if let Some(done) = self.tasks.remove(&f.task) {
-                let result = f.result.clone().map_err(|e| {
-                    let _ = app_logs::append(
-                        &self.durable_dir,
-                        "error",
-                        "host",
-                        &format!("request failed: {e}"),
-                    );
-                    GuestFailure::BadReply(anyhow!(e))
-                });
-                let _ = done.try_send(result);
-            }
-        }
-        Ok(turn)
-    }
-
-    /// Fail every task in flight and refuse new work.
-    pub(crate) fn close(&mut self, failure: Option<&GuestFailure>) {
+    /// Stop the guest: requests it had not answered fail, and no new ones go in.
+    pub(crate) fn close(&mut self) {
         self.closed = true;
-        if let Some(hub) = self.guest.as_ref().and_then(|g| g.socket.clone()) {
-            hub.shutdown();
-        }
-        self.live_ops.clear();
-        for (_, done) in self.tasks.drain() {
-            let f = failure
-                .map(GuestFailure::again)
-                .unwrap_or(GuestFailure::Stopped);
-            let _ = done.try_send(Err(f));
+        if let Some(g) = &self.guest {
+            g.hub.shutdown();
         }
     }
 
@@ -1724,7 +1400,7 @@ impl Warm {
     }
 
     /// Dump guest + addon images. `None` when cancelled, stopped, or while
-    /// work is in flight: an image holds no half-done task.
+    /// work is in flight: an image holds no half-done request.
     pub(crate) fn dump_images(
         &mut self,
         deploy_id: &str,
@@ -1754,34 +1430,14 @@ impl Warm {
                 Some(more) => files.extend(more),
             }
         }
-        if let Some(g) = self.guest.as_mut() {
-            if let Some(sdk) = g.sdk.as_mut() {
-                let mut meta = snapshot::SnapshotMeta {
-                    deploy_id: deploy_id.to_string(),
-                    runtime_id: g.runtime_id.clone(),
-                    labels: Default::default(),
-                    file_table: Vec::new(),
-                };
-                meta.set_label(LABEL_XFER_PTR, sdk.store.data().cabi_xfer_ptr as i64);
-                meta.set_label(LABEL_XFER_CAP, sdk.store.data().cabi_xfer_cap as i64);
-                sdk.store.data().hub.write_labels(&mut meta);
-                match snapshot::dump(&mut sdk.store, &sdk.instance, &meta, cancel)? {
-                    snapshot::DumpResult::Cancelled => return Ok(None),
-                    snapshot::DumpResult::Bytes(bytes) => {
-                        files.push((snapshot::image_path(&self.durable_dir, "guest"), snapshot::Image::Bytes(bytes)));
-                    }
-                }
-            } else if let Some(hub) = g.socket.clone() {
-                if !hub.core_snapshot() {
-                    return Ok(None);
-                }
-                hub.request_dump();
-                match hub.recv_dump(cancel) {
-                    Some(image) => {
-                        files.push((snapshot::image_path(&self.durable_dir, "guest"), image));
-                    }
-                    None => return Ok(None),
-                }
+        if let Some(g) = self.guest.as_ref() {
+            if !g.hub.core_snapshot() {
+                return Ok(None);
+            }
+            g.hub.request_dump();
+            match g.hub.recv_dump(cancel) {
+                Some(image) => files.push((snapshot::image_path(&self.durable_dir, "guest"), image)),
+                None => return Ok(None),
             }
         }
         if !shared {
@@ -1795,22 +1451,13 @@ impl Warm {
 
     /// Clean shutdown of addons. Call only once the slot left the warm set.
     pub(crate) fn prepare_drop(&mut self) {
-        self.close(None);
+        self.close();
         let addons = &self.addons;
         off_tokio(|| addons.prepare_drop());
     }
 }
 
 impl LoadedGuest {
-    /// A normal program serving its own socket (`axum::serve`), not an SDK
-    /// guest with a task entry.
-    pub(crate) fn is_socket(&self) -> bool {
-        match &self.code {
-            GuestCode::Shared { .. } => true,
-            GuestCode::Core(pre) => is_socket_guest(pre.module()),
-        }
-    }
-
     /// Socket guest deployed onto the app's shared memory.
     pub(crate) fn shared_module(&self) -> Option<&Module> {
         match &self.code {
@@ -1869,7 +1516,6 @@ fn new_app_memory(
 fn app_wasi(
     durable_dir: &Path,
     logs: LogCapture,
-    blocking: bool,
     clock: crate::clock::AppClock,
     env: &HashMap<String, String>,
     args: &[String],
@@ -1880,13 +1526,11 @@ fn app_wasi(
     // The app's clock goes on across a sleep; the default one would start
     // again from zero in every woken instance.
     builder.monotonic_clock(clock);
-    // Turn-style guests run on the caller thread, so a blocking WASI call
-    // stays there. Socket guests are polled; blocking the executor would
-    // stall every other guest on that lane.
-    builder.allow_blocking_current_thread(blocking);
+    // The guest is polled on an executor lane: blocking it would stall
+    // every other guest on that lane.
+    builder.allow_blocking_current_thread(false);
     builder.stdout(logs.clone()).stderr(logs);
-    // A socket guest is a normal program: it reads its settings with
-    // `std::env::var`. (An SDK guest gets them in its boot task instead.)
+    // A normal program reads its settings with `std::env::var`.
     for (key, value) in env {
         builder.env(key, value);
     }
@@ -1942,267 +1586,24 @@ impl GuestInstance {
                 restore_images,
                 env,
                 run,
+                Watchdog::of(limits),
             );
         }
         let GuestCode::Core(pre) = &loaded.code else {
             unreachable!("a shared-memory guest returned above");
         };
-        if is_socket_guest(pre.module()) {
-            return spawn_socket_guest(
-                GuestLink::Pre(pre.clone()),
-                loaded,
-                app_id,
-                durable_dir,
-                budget,
-                ops,
-                restore_images,
-                env,
-                run,
-            );
-        }
-        if run.is_some() {
-            bail!("this guest runs commands through its command handler, not as a program");
-        }
-        let logs = LogCapture::default();
-        let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files"));
-        let wasi = app_wasi(durable_dir, logs.clone(), true, hub.clock(), &HashMap::new(), &[])?;
-        let mut store = Store::new(
-            pre.module().engine(),
-            HostState {
-                wasi: wasi.into(),
-                memory_budget: budget,
-                cabi_xfer_ptr: 0,
-                cabi_xfer_cap: 0,
-                next_op: 0,
-                max_output: 16 * 1024 * 1024,
-                turn: Turn::default(),
-                hub,
-                logs: logs.clone(),
-                app_id: app_id.to_string(),
-                durable_dir: durable_dir.to_path_buf(),
-                deploy_id: loaded.deploy_id.clone(),
-                runtime_id: loaded.runtime_id.clone(),
-                instance: None,
-                resume_sp: None,
-                threads: None,
-                guest_tid: None,
-                rewind_buf: None,
-                unwound_buf: None,
-                ran_since: None,
-            },
-        );
-        store.limiter(|s| &mut s.memory_budget);
-        let _ = store.set_fuel(CALL_FUEL);
-        store.epoch_deadline_trap();
-        store.set_epoch_deadline(ticks(limits.boot_timeout_ms));
-
-        let instance = pre
-            .instantiate(&mut store)
-            .wt()
-            .context("instantiate guest")?;
-        let memory = instance
-            .get_memory(&mut store, "memory")
-            .context("guest has no memory export")?;
-        let mut guest = GuestInstance {
-            sdk: Some(SdkGuest {
-                realloc: instance.get_typed_func(&mut store, "cabi_realloc")?,
-                start: instance.get_typed_func(&mut store, "lacho_start")?,
-                wake: instance.get_typed_func(&mut store, "lacho_wake")?,
-                cancel: instance.get_typed_func(&mut store, "lacho_cancel")?,
-                store,
-                instance,
-                memory,
-            }),
-            socket: None,
-            logs,
-            runtime_id: loaded.runtime_id.clone(),
-        };
-
-        let snap = snapshot::image_path(durable_dir, "guest");
-        if restore_images && snap.exists() {
-            match guest.try_restore(&snap, &loaded.deploy_id) {
-                Ok(true) => {
-                    tracing::info!("{app_id}: restored guest memory");
-                    return Ok(guest);
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    // A partial restore leaves the heap undefined. Start over.
-                    let _ = snapshot::invalidate_guest(durable_dir);
-                    return Err(e).context("guest snapshot restore failed; image discarded");
-                }
-            }
-        }
-        guest.boot(durable_dir, app_id, limits, &env, ops)?;
-        Ok(guest)
-    }
-
-    /// `Ok(false)` when the image belongs to another deploy or module build.
-    fn try_restore(&mut self, snap: &Path, deploy_id: &str) -> Result<bool> {
-        let meta = match snapshot::peek_meta(snap) {
-            Ok(m) => m,
-            Err(_) => return Ok(false),
-        };
-        if meta.deploy_id != deploy_id || meta.runtime_id != self.runtime_id {
-            return Ok(false);
-        }
-        let Some(sdk) = self.sdk.as_mut() else {
-            return Ok(false);
-        };
-        snapshot::restore(&mut sdk.store, &sdk.instance, snap)?;
-        let data = sdk.store.data_mut();
-        data.cabi_xfer_ptr = meta.label(LABEL_XFER_PTR).unwrap_or(0) as i32;
-        data.cabi_xfer_cap = meta.label(LABEL_XFER_CAP).unwrap_or(0) as i32;
-        data.hub.read_labels(&meta);
-        Ok(true)
-    }
-
-    /// Fresh boot: wasi ctors, then the boot task with the app's env. The
-    /// boot task's operations run here, one after another.
-    fn boot(
-        &mut self,
-        durable_dir: &Path,
-        app_id: &str,
-        limits: &EffectiveLimits,
-        env: &HashMap<String, String>,
-        ops: &OpEnv,
-    ) -> Result<()> {
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(limits.boot_timeout_ms);
-        let result = self.run_boot(durable_dir, app_id, limits, env, ops, deadline);
-        self.drain_logs(durable_dir, app_id);
-        if let Err(e) = &result {
-            let _ = app_logs::append(durable_dir, "error", "host", &format!("boot failed: {e:#}"));
-        }
-        result?;
-        tracing::info!(
-            "{app_id}: booted in {:.1}ms",
-            started.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(())
-    }
-
-    fn run_boot(
-        &mut self,
-        durable_dir: &Path,
-        app_id: &str,
-        limits: &EffectiveLimits,
-        env: &HashMap<String, String>,
-        ops: &OpEnv,
-        deadline: Instant,
-    ) -> Result<()> {
-        {
-            let Some(sdk) = self.sdk.as_mut() else {
-                bail!("socket guest has no boot task");
-            };
-            if let Ok(f) = sdk
-                .instance
-                .get_typed_func::<(), ()>(&mut sdk.store, "_initialize")
-            {
-                f.call(&mut sdk.store, ()).wt().context("_initialize trapped")?;
-            }
-        }
-        let left = || {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .max(1) as u64
-        };
-        let input = serde_json::to_vec(env).context("encode env")?;
-        let start = self
-            .sdk
-            .as_ref()
-            .context("socket guest has no boot task")?
-            .start
-            .clone();
-        let mut turn = self.enter(
-            durable_dir,
+        spawn_socket_guest(
+            GuestLink::Pre(pre.clone()),
+            loaded,
             app_id,
-            left(),
-            1024 * 1024,
-            &input,
-            |s, ptr, len| start.call(s, (0, abi::TASK_INIT, ptr, len)).wt(),
-        )?;
-        let mut queue: VecDeque<Submitted> = VecDeque::new();
-        loop {
-            if let Some(done) = turn.finished.iter().find(|f| f.task == 0) {
-                return done
-                    .result
-                    .clone()
-                    .map(|_| ())
-                    .map_err(|e| anyhow!("init failed: {e}"));
-            }
-            queue.extend(turn.submitted.drain(..));
-            queue.retain(|s| !turn.abandoned.contains(&s.op));
-            let Some(next) = queue.pop_front() else {
-                bail!("init stopped without finishing; it waits on nothing");
-            };
-            if Instant::now() >= deadline {
-                bail!("init did not finish within {}ms", limits.boot_timeout_ms);
-            }
-            let (status, payload) = ops::run(ops, next.kind, &next.payload);
-            let wake = self
-                .sdk
-                .as_ref()
-                .context("socket guest has no boot task")?
-                .wake
-                .clone();
-            turn = self.enter(
-                durable_dir,
-                app_id,
-                left(),
-                1024 * 1024,
-                &payload,
-                |s, ptr, len| wake.call(s, (next.op as i32, status, ptr, len)).wt(),
-            )?;
-        }
-    }
-
-    /// Copy `input` into the guest, run `f(ptr, len)`, and collect what the
-    /// guest asked for. Logs are drained after every call.
-    fn enter(
-        &mut self,
-        durable_dir: &Path,
-        app_id: &str,
-        timeout_ms: u64,
-        max_output: u64,
-        input: &[u8],
-        f: impl FnOnce(&mut Store<HostState>, i32, i32) -> Result<()>,
-    ) -> Result<Turn> {
-        let Some(sdk) = self.sdk.as_mut() else {
-            bail!("socket guest has no task call");
-        };
-        let _ = sdk.store.set_fuel(CALL_FUEL);
-        sdk.store.set_epoch_deadline(ticks(timeout_ms));
-        sdk.store.data_mut().max_output = max_output;
-        let len: i32 = input.len().try_into().context("input too large")?;
-        let ptr = if len == 0 {
-            0
-        } else {
-            let ptr = cabi_xfer::ensure_store(&sdk.realloc, &mut sdk.store, len)?;
-            sdk.memory
-                .write(&mut sdk.store, ptr as usize, input)
-                .context("write input into guest memory")?;
-            ptr
-        };
-        // CPU is metered from wall time (fuel is off: counting instructions
-        // made every call slow).
-        let ran = Instant::now();
-        let rc = f(&mut sdk.store, ptr, len);
-        let mut turn = std::mem::take(&mut sdk.store.data_mut().turn);
-        turn.cpu_ns = ran.elapsed().as_nanos() as u64;
-        self.drain_logs(durable_dir, app_id);
-        rc.map(|_| turn)
-    }
-
-    fn drain_logs(&self, durable_dir: &Path, app_id: &str) {
-        let text = self.logs.take();
-        if text.is_empty() {
-            return;
-        }
-        if let Err(e) = app_logs::append_text(durable_dir, "console", &text) {
-            tracing::warn!("{app_id}: log write failed: {e:#}");
-        }
+            durable_dir,
+            budget,
+            ops,
+            restore_images,
+            env,
+            run,
+            Watchdog::of(limits),
+        )
     }
 }
 
@@ -2236,14 +1637,15 @@ fn spawn_socket_guest(
     restore_images: bool,
     env: HashMap<String, String>,
     run: Option<Arc<ProgramRun>>,
+    watchdog: Watchdog,
 ) -> Result<GuestInstance> {
     let logs = LogCapture::default();
     let hub = crate::sock::SockHub::new(Some(Arc::clone(ops)), durable_dir.join("files"));
     let durable = durable_dir.to_path_buf();
     let app = app_id.to_string();
     let hub_thread = Arc::clone(&hub);
+    let hub_failed = Arc::clone(&hub);
     let logs_thread = logs.clone();
-    let runtime_id = loaded.runtime_id.clone();
     let deploy_id = loaded.deploy_id.clone();
     let restore_id = loaded.runtime_id.clone();
     let lane = app.clone();
@@ -2262,10 +1664,13 @@ fn spawn_socket_guest(
                 restore_images,
                 env,
                 run.clone(),
+                watchdog,
             )
             .await;
             if let Err(e) = &result {
                 note_guest_stop(&durable, e);
+                // A request waiting on this guest learns why it stopped.
+                hub_failed.set_failure(GuestFailure::of_stop(e));
             }
             if let Some(run) = &run {
                 // An exit code from `proc_exit` came first; this is a return
@@ -2275,12 +1680,7 @@ fn spawn_socket_guest(
             drop(guard);
         });
     }))?;
-    Ok(GuestInstance {
-        sdk: None,
-        socket: Some(hub),
-        logs,
-        runtime_id,
-    })
+    Ok(GuestInstance { hub, logs })
 }
 
 /// Exit status 0 is the guest leaving after the host closed it (idle sleep).
@@ -2333,6 +1733,8 @@ pub(crate) struct GuestThreads {
     next_tid: std::sync::atomic::AtomicI32,
     /// Threads unwound into memory for an image, to rewind.
     parked: Mutex<Vec<ParkedThread>>,
+    /// The main thread's watchdog; threads use its run time.
+    watchdog: Option<Watchdog>,
 }
 
 /// A guest thread unwound into its Asyncify buffer: everything needed to
@@ -2448,11 +1850,6 @@ impl GuestThreads {
                 HostState {
                     wasi: AppWasi::joined(shared),
                     memory_budget: self.budget.fork(),
-                    cabi_xfer_ptr: 0,
-                    cabi_xfer_cap: 0,
-                    next_op: 0,
-                    max_output: 16 * 1024 * 1024,
-                    turn: Turn::default(),
                     hub: Arc::clone(&self.hub),
                     logs: self.logs.clone(),
                     app_id: self.app_id.clone(),
@@ -2466,13 +1863,15 @@ impl GuestThreads {
                     rewind_buf: None,
                     unwound_buf: None,
                     ran_since: Some(Instant::now()),
+                    host_calls: 0,
+                    watch: (0, Instant::now()),
+                    watchdog: self.watchdog,
+                    listening: false,
                 },
             );
             store.limiter(|s| &mut s.memory_budget);
-            crate::shared_wasi::install_release_hook(&mut store, |s: &mut HostState| &mut s.wasi);
             let _ = store.set_fuel(CALL_FUEL);
-            store.epoch_deadline_trap();
-            store.set_epoch_deadline(u64::MAX / 4);
+            install_guest_hooks(&mut store, true);
             let instance = self
                 .linker
                 .instantiate_async(&mut store, &self.module)
@@ -2579,24 +1978,20 @@ async fn run_socket_guest(
     restore_images: bool,
     env: HashMap<String, String>,
     run: Option<Arc<ProgramRun>>,
+    watchdog: Watchdog,
 ) -> Result<()> {
     // A one-off run ends; it is never paused into a memory image.
     if run.is_none() {
         hub.enable_core_snapshot();
     }
     let args = run.as_ref().map(|r| r.args.clone()).unwrap_or_default();
-    let wasi = app_wasi(&durable, logs.clone(), false, hub.clock(), &env, &args)?;
+    let wasi = app_wasi(&durable, logs.clone(), hub.clock(), &env, &args)?;
     let engine = pre.module().engine().clone();
     let mut store = Store::new(
         &engine,
         HostState {
             wasi: wasi.into(),
             memory_budget: budget,
-            cabi_xfer_ptr: 0,
-            cabi_xfer_cap: 0,
-            next_op: 0,
-            max_output: 16 * 1024 * 1024,
-            turn: Turn::default(),
             hub: Arc::clone(&hub),
             logs,
             app_id: app,
@@ -2610,12 +2005,16 @@ async fn run_socket_guest(
             rewind_buf: None,
             unwound_buf: None,
             ran_since: Some(Instant::now()),
+            host_calls: 0,
+            watch: (0, Instant::now()),
+            // A one-off run has its own deadline (`run_args`).
+            watchdog: run.is_none().then_some(watchdog),
+            listening: false,
         },
     );
     store.limiter(|s| &mut s.memory_budget);
     let _ = store.set_fuel(CALL_FUEL);
-    store.epoch_deadline_trap();
-    store.set_epoch_deadline(u64::MAX / 4);
+    install_guest_hooks(&mut store, false);
     let instance = match &pre {
         GuestLink::Pre(pre) => pre.instantiate_async(&mut store).await,
         GuestLink::Shared { module, linker, app } => {
@@ -2625,7 +2024,7 @@ async fn run_socket_guest(
             // memory, linked the same way, on the same WASI context.
             let wasi = imports_thread_spawn(module).then(|| {
                 let shared = store.data_mut().wasi.share();
-                crate::shared_wasi::install_release_hook(&mut store, |s: &mut HostState| &mut s.wasi);
+                install_guest_hooks(&mut store, true);
                 shared
             });
             let data = store.data();
@@ -2644,6 +2043,7 @@ async fn run_socket_guest(
                 wasi,
                 next_tid: std::sync::atomic::AtomicI32::new(1),
                 parked: Mutex::new(Vec::new()),
+                watchdog: data.watchdog,
             }));
             store.data().hub.set_threads_unwind(GuestThreads::can_unwind(module));
             linker.instantiate_async(&mut store, module).await
@@ -2814,21 +2214,9 @@ fn restore_socket_guest(
     snapshot::restore(store, instance, &snap)?;
     snapshot::patch_go_resume_pc(store, instance)?;
     let data = store.data_mut();
-    data.cabi_xfer_ptr = meta.label(LABEL_XFER_PTR).unwrap_or(0) as i32;
-    data.cabi_xfer_cap = meta.label(LABEL_XFER_CAP).unwrap_or(0) as i32;
     data.resume_sp = meta.label(LABEL_RESUME_SP).map(|v| v as i32);
     data.hub.read_labels(&meta);
     Ok(true)
-}
-
-/// Positive i32 ids, wrapping. Task 0 is the boot task.
-fn next_id(n: &mut u32) -> u32 {
-    *n = if *n >= i32::MAX as u32 { 1 } else { *n + 1 };
-    *n
-}
-
-fn ticks(timeout_ms: u64) -> u64 {
-    timeout_ms.div_ceil(EPOCH_TICK_MS).max(1) + 1
 }
 
 /// Shared cache key for `fetch_ctx.last_used_ms`.
@@ -2839,14 +2227,6 @@ pub(crate) fn new_last_used(now: u64) -> Arc<AtomicU64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ticks_round_up_and_add_one() {
-        assert_eq!(ticks(0), 2);
-        assert_eq!(ticks(10), 2);
-        assert_eq!(ticks(11), 3);
-        assert_eq!(ticks(30_000), 3001);
-    }
 
     #[test]
     fn exit_zero_is_a_clean_stop() {

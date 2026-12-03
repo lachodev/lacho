@@ -815,7 +815,7 @@ impl PgPool {
                 };
                 (packet.map_err(|e| e.to_string()), ran)
             }
-            // A statement that names no connection (the SDK's calls) has no
+            // A statement that names no connection (the console's, the gateway's) has no
             // session to keep: it runs on the leader, or, while the leader
             // is busy with another one, on a backend of its own, so a slow
             // statement does not make the next one wait.

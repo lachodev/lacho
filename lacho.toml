@@ -26,7 +26,6 @@ root = "."
 rust = true
 go = true
 go_bin = ".toolchain/go1.26.10/bin/go"
-sdk = "sdk"
 
 # Sign-in links go by mail. Any provider that takes SMTP: Resend, Amazon SES,
 # Postmark, Mailgun, SendGrid, your own server. Without [mail], the link is in

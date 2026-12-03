@@ -1,6 +1,6 @@
 //! A built package: what `lacho build` makes, so a deploy installs a build
 //! instead of building one. It is the stage a build on the server fills
-//! (`static/`, `vfs-chunks/`), with the guest already linked and compiled
+//! (`static/`), with the guest already linked and compiled
 //! (`guest.raw.wasm`, `guest.linked.wasm`, `merged.json`, `guest.cwasm`),
 //! and `lacho-package.json` saying how it was built.
 

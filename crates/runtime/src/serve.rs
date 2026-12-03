@@ -1,23 +1,22 @@
-//! The request path: admit → checkout → task → operations → result.
+//! The request path: admit → checkout → the app's program → reply.
 //!
-//! A request is one task in the app's guest. The guest submits host
-//! operations (fetch, addon calls, files, timers); workers run them and wake
-//! the guest with each result. Other requests run in the same instance while
-//! one waits, and the caller blocks only on its own task.
+//! An app is a normal program serving HTTP. A request goes into its socket
+//! hub as HTTP/1.1 bytes; the program accepts it, answers, and serves other
+//! requests while one waits on the host. A program that stopped (a crash,
+//! the watchdog) is replaced on the next request.
 
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lacho_addon_protocol::{decode_reply, encode_call, Call, Reply as AddonReply, Value};
-use lacho_guest_io::{abi, encode_request, parse_response, REQUEST_ID_HEADER};
+use lacho_guest_io::REQUEST_ID_HEADER;
 use serde_json::json;
 
-use crate::guest::{GuestFailure, Turn};
-use crate::ops::{self, OpEnv};
+use crate::guest::GuestFailure;
 use crate::orgs::{Denied, LimitHit};
 use crate::pool::{Lease, Slot, WakeMode};
-use crate::{addons, sqlite_job, Inner, OnLimit, Runtime};
+use crate::sock::{SockHub, Waited};
+use crate::{addons, sqlite_job, OnLimit, Runtime};
 
 #[derive(Clone, Debug, Default)]
 pub struct Request {
@@ -28,9 +27,18 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-enum QueuedReq {
-    Done(Result<Reply, ServeError>),
-    Socket(SocketWait),
+/// Why a request did not get a reply from this instance.
+enum Attempt {
+    /// The program stopped before it took the request: the next instance
+    /// may serve it (once).
+    Retry,
+    Failed(ServeError),
+}
+
+impl From<ServeError> for Attempt {
+    fn from(e: ServeError) -> Self {
+        Attempt::Failed(e)
+    }
 }
 
 struct SocketWait {
@@ -98,9 +106,7 @@ impl ServeError {
             ServeError::Limit(_) => 429,
             ServeError::MemoryFull => 503,
             ServeError::Guest(GuestFailure::Timeout) => 504,
-            ServeError::Guest(
-                GuestFailure::Memory | GuestFailure::Busy | GuestFailure::Stopped,
-            ) => 503,
+            ServeError::Guest(GuestFailure::Memory | GuestFailure::Stopped) => 503,
             ServeError::Guest(_) | ServeError::Internal(_) => 500,
         }
     }
@@ -108,7 +114,7 @@ impl ServeError {
     pub fn retry_after_secs(&self) -> Option<u64> {
         match self {
             ServeError::Limit(d) => Some(d.retry_after_secs),
-            ServeError::MemoryFull | ServeError::Guest(GuestFailure::Busy) => Some(5),
+            ServeError::MemoryFull => Some(5),
             _ => None,
         }
     }
@@ -142,7 +148,7 @@ impl Runtime {
         }
     }
 
-    /// Run `_start` (or the SDK boot), then write guest and addon snapshots.
+    /// Run `_start`, then write guest and addon snapshots.
     /// The next HTTP restores. Call after a new deploy so the user does not
     /// wait out `main` on the first click.
     pub(crate) fn prepare_boot(&self, app_id: &str) -> Result<(), ServeError> {
@@ -179,11 +185,7 @@ impl Runtime {
             }
             return Ok(());
         }
-        // The checkout booted the guest. Its handlers wait for a real request,
-        // for the same reason.
-        drop(lease);
-        self.persist_boot(app_id);
-        Ok(())
+        Err(ServeError::Internal(anyhow::anyhow!("the app has no program")))
     }
 
     /// Serve one HTTP request in the app's guest.
@@ -196,83 +198,94 @@ impl Runtime {
     /// it nests `block_on` on the server's runtime. The waiting guest is a
     /// future, so this task does not hold a thread after the request is queued.
     pub async fn serve_async(&self, app_id: &str, req: Request) -> Result<Reply, ServeError> {
-        let rt = self.clone();
-        let app_id = app_id.to_string();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.inner.workers.spawn(Box::new(move || {
-            let _ = tx.send(rt.queue_for_async(&app_id, req));
-        }));
-        let queued = rx
-            .await
-            .map_err(|_| ServeError::Guest(GuestFailure::Stopped))??;
-        match queued {
-            QueuedReq::Done(reply) => reply,
-            QueuedReq::Socket(p) => {
-                let raw = self.raw_reply(
-                    &p.app_id,
-                    p.timeout,
-                    crate::sock::SockHub::recv_async(p.rx, p.timeout).await,
-                )?;
-                self.finish_socket(
-                    &p.app_id,
-                    p.started,
-                    &p.lease,
-                    &p.hub,
-                    &p.req,
-                    p.files0,
-                    p.sql0,
-                    p.exch0,
-                    raw,
-                )
+        let started = Instant::now();
+        let mut req = req;
+        let mut retried = false;
+        loop {
+            let rt = self.clone();
+            let app = app_id.to_string();
+            let admit = !retried;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.inner.workers.spawn(Box::new(move || {
+                let _ = tx.send(rt.queue_for_async(&app, started, req, admit));
+            }));
+            let p = rx
+                .await
+                .map_err(|_| ServeError::Guest(GuestFailure::Stopped))??;
+            let waited = SockHub::recv_async(p.rx, p.timeout).await;
+            match self.raw_reply(&p.app_id, p.timeout, &p.hub, &p.lease.slot, waited) {
+                Ok(raw) => {
+                    return self.finish_socket(
+                        &p.app_id,
+                        p.started,
+                        &p.lease,
+                        &p.hub,
+                        &p.req,
+                        p.files0,
+                        p.sql0,
+                        p.exch0,
+                        raw,
+                    )
+                }
+                Err(Attempt::Retry) if !retried => {
+                    retried = true;
+                    req = p.req;
+                }
+                Err(Attempt::Retry) => return Err(ServeError::Guest(GuestFailure::Stopped)),
+                Err(Attempt::Failed(e)) => return Err(e),
             }
         }
     }
 
-    fn queue_for_async(&self, app_id: &str, req: Request) -> Result<QueuedReq, ServeError> {
-        let started = Instant::now();
-        self.admit(app_id)?;
-        let mut retried = false;
+    fn queue_for_async(
+        &self,
+        app_id: &str,
+        started: Instant,
+        req: Request,
+        admit: bool,
+    ) -> Result<SocketWait, ServeError> {
+        if admit {
+            self.admit(app_id)?;
+        }
+        let (lease, hub) = self.live_program(app_id)?;
+        self.queue_socket(app_id, started, lease, hub, req)
+    }
+
+    /// The app's running program. One that stopped since its last request
+    /// is replaced first; after a failure (a crash, the watchdog) its idle
+    /// image is discarded too, so the next start does not bring back the
+    /// state that failed.
+    fn live_program(&self, app_id: &str) -> Result<(Lease, Arc<SockHub>), ServeError> {
+        let mut replaced = false;
         loop {
             let lease = self.checkout(app_id, WakeMode::Full)?;
             if !lease.slot.has_guest {
                 return Err(ServeError::NotDeployed);
             }
-            let hub = {
-                let warm = lease.slot.warm.lock().expect("warm slot poisoned");
-                warm.socket_hub()
-            };
-            if let Some(hub) = hub {
-                return self.queue_socket(app_id, started, lease, hub, req);
+            let hub = lease
+                .slot
+                .warm
+                .lock()
+                .expect("warm slot poisoned")
+                .socket_hub()
+                .ok_or_else(|| ServeError::Internal(anyhow::anyhow!("the app has no program")))?;
+            if hub.closed() && !replaced {
+                replaced = true;
+                self.replace_stopped(app_id, &lease.slot, &hub);
+                continue;
             }
-            let headers: Vec<(String, String)> = req
-                .headers
-                .iter()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case(REQUEST_ID_HEADER))
-                .cloned()
-                .collect();
-            let input = encode_request(&req.method, &req.path, &req.query, &headers, &req.body);
-            let timeout = lease.slot.limits.request_timeout_ms;
-            match self.run_task(app_id, &lease.slot, abi::TASK_REQUEST, &input, timeout) {
-                Err(GuestFailure::Stopped) if !retried => {
-                    retried = true;
-                    self.forget_slot(app_id, &lease.slot);
-                }
-                Err(f) => return Err(ServeError::Guest(f)),
-                Ok(bytes) => {
-                    self.inner.orgs.record_request(app_id, 0);
-                    let (status, headers, body, _) = parse_response(&bytes).map_err(|e| {
-                        ServeError::Guest(GuestFailure::BadReply(
-                            e.context("invalid guest-io response"),
-                        ))
-                    })?;
-                    return Ok(QueuedReq::Done(Ok(Reply {
-                        status,
-                        headers,
-                        body,
-                        meta: self.meta(started, lease.cold, &lease.slot),
-                    })));
-                }
+            return Ok((lease, hub));
+        }
+    }
+
+    /// Take a stopped program's slot out of service.
+    fn replace_stopped(&self, app_id: &str, slot: &Slot, hub: &SockHub) {
+        match hub.failure() {
+            Some(failure) => {
+                tracing::warn!("{app_id}: {failure}");
+                self.restart_slot(app_id, slot);
             }
+            None => self.forget_slot(app_id, slot),
         }
     }
 
@@ -281,9 +294,9 @@ impl Runtime {
         app_id: &str,
         started: Instant,
         lease: Lease,
-        hub: Arc<crate::sock::SockHub>,
+        hub: Arc<SockHub>,
         req: Request,
-    ) -> Result<QueuedReq, ServeError> {
+    ) -> Result<SocketWait, ServeError> {
         let headers: Vec<(String, String)> = req
             .headers
             .iter()
@@ -300,7 +313,7 @@ impl Runtime {
         let timeout = Duration::from_millis(lease.slot.limits.request_timeout_ms);
         let (files0, sql0, exch0) = hub.op_counts();
         let rx = hub.push(bytes).map_err(ServeError::Internal)?;
-        Ok(QueuedReq::Socket(SocketWait {
+        Ok(SocketWait {
             app_id: app_id.to_string(),
             started,
             lease,
@@ -311,7 +324,7 @@ impl Runtime {
             sql0,
             exch0,
             rx,
-        }))
+        })
     }
 
     fn serve_inner(&self, app_id: &str, req: Request) -> Result<Reply, ServeError> {
@@ -319,45 +332,12 @@ impl Runtime {
         self.admit(app_id)?;
         let mut retried = false;
         loop {
-            let lease = self.checkout(app_id, WakeMode::Full)?;
-            if !lease.slot.has_guest {
-                return Err(ServeError::NotDeployed);
-            }
-            let hub = {
-                let warm = lease.slot.warm.lock().expect("warm slot poisoned");
-                warm.socket_hub()
-            };
-            if let Some(hub) = hub {
-                return self.serve_socket(app_id, started, &lease, hub, &req);
-            }
-            let headers: Vec<(String, String)> = req
-                .headers
-                .iter()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case(REQUEST_ID_HEADER))
-                .cloned()
-                .collect();
-            let input = encode_request(&req.method, &req.path, &req.query, &headers, &req.body);
-            let timeout = lease.slot.limits.request_timeout_ms;
-            match self.run_task(app_id, &lease.slot, abi::TASK_REQUEST, &input, timeout) {
-                Err(GuestFailure::Stopped) if !retried => {
-                    retried = true;
-                    self.forget_slot(app_id, &lease.slot);
-                }
-                Err(f) => return Err(ServeError::Guest(f)),
-                Ok(bytes) => {
-                    self.inner.orgs.record_request(app_id, 0);
-                    let (status, headers, body, _) = parse_response(&bytes).map_err(|e| {
-                        ServeError::Guest(GuestFailure::BadReply(
-                            e.context("invalid guest-io response"),
-                        ))
-                    })?;
-                    return Ok(Reply {
-                        status,
-                        headers,
-                        body,
-                        meta: self.meta(started, lease.cold, &lease.slot),
-                    });
-                }
+            let (lease, hub) = self.live_program(app_id)?;
+            match self.serve_socket(app_id, started, &lease, hub, &req) {
+                Ok(reply) => return Ok(reply),
+                Err(Attempt::Retry) if !retried => retried = true,
+                Err(Attempt::Retry) => return Err(ServeError::Guest(GuestFailure::Stopped)),
+                Err(Attempt::Failed(e)) => return Err(e),
             }
         }
     }
@@ -367,9 +347,9 @@ impl Runtime {
         app_id: &str,
         started: Instant,
         lease: &crate::pool::Lease,
-        hub: Arc<crate::sock::SockHub>,
+        hub: Arc<SockHub>,
         req: &Request,
-    ) -> Result<Reply, ServeError> {
+    ) -> Result<Reply, Attempt> {
         let headers: Vec<(String, String)> = req
             .headers
             .iter()
@@ -385,29 +365,42 @@ impl Runtime {
         );
         let timeout = Duration::from_millis(lease.slot.limits.request_timeout_ms);
         let (files0, sql0, exch0) = hub.op_counts();
-        let rx = hub.push(bytes).map_err(|e| ServeError::Internal(e))?;
-        let raw = self.raw_reply(app_id, timeout, crate::sock::SockHub::recv(rx, timeout))?;
-        self.finish_socket(app_id, started, lease, &hub, req, files0, sql0, exch0, raw)
+        let rx = hub.push(bytes).map_err(ServeError::Internal)?;
+        let raw = self.raw_reply(app_id, timeout, &hub, &lease.slot, SockHub::recv(rx, timeout))?;
+        Ok(self.finish_socket(app_id, started, lease, &hub, req, files0, sql0, exch0, raw)?)
     }
 
     fn raw_reply(
         &self,
         app_id: &str,
         timeout: Duration,
-        raw: Result<Vec<u8>, RecvTimeoutError>,
-    ) -> Result<Vec<u8>, ServeError> {
+        hub: &SockHub,
+        slot: &Slot,
+        raw: Result<Vec<u8>, Waited>,
+    ) -> Result<Vec<u8>, Attempt> {
         match raw {
             Ok(bytes) => Ok(bytes),
-            Err(RecvTimeoutError::Timeout) => {
+            Err(Waited::Timeout) => {
                 self.log(
                     app_id,
                     "error",
                     "host",
                     &format!("request timed out after {}ms", timeout.as_millis()),
                 );
-                Err(ServeError::Guest(GuestFailure::Timeout))
+                Err(ServeError::Guest(GuestFailure::Timeout).into())
             }
-            Err(RecvTimeoutError::Disconnected) => Err(ServeError::Guest(GuestFailure::Stopped)),
+            Err(Waited::NotStarted) => {
+                self.replace_stopped(app_id, slot, hub);
+                Err(Attempt::Retry)
+            }
+            Err(Waited::Stopped) => match hub.failure() {
+                // The program failed while it handled this request.
+                Some(failure) => {
+                    self.replace_stopped(app_id, slot, hub);
+                    Err(ServeError::Guest(failure).into())
+                }
+                None => Err(ServeError::Guest(GuestFailure::Stopped).into()),
+            },
         }
     }
 
@@ -464,9 +457,8 @@ impl Runtime {
         }
     }
 
-    /// A one-off run of `args`: a socket guest starts as a program with
-    /// them; an SDK guest gets them in its command handler. Returns the exit
-    /// code and the output.
+    /// A one-off run of the app's program with `args` (a command such as a
+    /// migration). Returns the exit code and the output.
     pub fn run_args(
         &self,
         app_id: &str,
@@ -474,153 +466,11 @@ impl Runtime {
         timeout_ms: u64,
     ) -> Result<(i32, String), ServeError> {
         let dir = self.app_dir(app_id).map_err(ServeError::Internal)?;
-        let guest = self
-            .load_guest(app_id, &dir)?
-            .ok_or(ServeError::NotDeployed)?;
-        if guest.is_socket() {
-            self.admit(app_id)?;
-            let out = self.run_program(app_id, args, Duration::from_millis(timeout_ms));
-            self.inner.orgs.record_request(app_id, 0);
-            return out;
-        }
-        let input = serde_json::to_vec(args).map_err(|e| ServeError::Internal(e.into()))?;
-        let out = self.run_command(app_id, &input, timeout_ms)?;
-        Ok(match lacho_guest_io::parse_response(&out) {
-            Ok((status, _, body, _)) => (
-                if status == 200 { 0 } else { 1 },
-                String::from_utf8_lossy(&body).into_owned(),
-            ),
-            Err(e) => (1, format!("invalid command output: {e}")),
-        })
-    }
-
-    /// Run the app's command handler with `input` (a one-off run).
-    pub fn run_command(
-        &self,
-        app_id: &str,
-        input: &[u8],
-        timeout_ms: u64,
-    ) -> Result<Vec<u8>, ServeError> {
+        self.load_guest(app_id, &dir)?.ok_or(ServeError::NotDeployed)?;
         self.admit(app_id)?;
-        let (bytes, _, _) = self.run(app_id, abi::TASK_COMMAND, input, Some(timeout_ms))?;
+        let out = self.run_program(app_id, args, Duration::from_millis(timeout_ms));
         self.inner.orgs.record_request(app_id, 0);
-        Ok(bytes)
-    }
-
-    /// Lease a warm guest and run one task on it. A slot that stopped
-    /// between checkout and start is replaced once.
-    fn run(
-        &self,
-        app_id: &str,
-        kind: i32,
-        input: &[u8],
-        timeout_ms: Option<u64>,
-    ) -> Result<(Vec<u8>, bool, Slot), ServeError> {
-        let mut retried = false;
-        loop {
-            let lease = self.checkout(app_id, WakeMode::Full)?;
-            if !lease.slot.has_guest {
-                return Err(ServeError::NotDeployed);
-            }
-            let timeout = timeout_ms.unwrap_or(lease.slot.limits.request_timeout_ms);
-            match self.run_task(app_id, &lease.slot, kind, input, timeout) {
-                Err(GuestFailure::Stopped) if !retried => {
-                    retried = true;
-                    self.forget_slot(app_id, &lease.slot);
-                }
-                Err(f) => return Err(ServeError::Guest(f)),
-                Ok(bytes) => {
-                    let slot = lease.slot.clone();
-                    return Ok((bytes, lease.cold, slot));
-                }
-            }
-        }
-    }
-
-    fn run_task(
-        &self,
-        app_id: &str,
-        slot: &Slot,
-        kind: i32,
-        input: &[u8],
-        timeout_ms: u64,
-    ) -> Result<Vec<u8>, GuestFailure> {
-        let (done, result) = mpsc::sync_channel(1);
-        let started = {
-            let mut w = slot.warm.lock().expect("warm slot poisoned");
-            w.start(kind, input, done)
-                .map(|(task, turn)| (task, turn, w.op_env()))
-        };
-        let task = match started {
-            Ok((task, turn, env)) => {
-                self.after_turn(app_id, slot, &env, turn);
-                task
-            }
-            Err(f) => {
-                if f.poisons_instance() {
-                    self.fail_slot(app_id, slot, &f);
-                }
-                return Err(f);
-            }
-        };
-        match result.recv_timeout(Duration::from_millis(timeout_ms)) {
-            Ok(r) => r,
-            Err(RecvTimeoutError::Disconnected) => Err(GuestFailure::Stopped),
-            Err(RecvTimeoutError::Timeout) => {
-                let cancelled = {
-                    let mut w = slot.warm.lock().expect("warm slot poisoned");
-                    if let Ok(r) = result.try_recv() {
-                        return r;
-                    }
-                    w.cancel(task).map(|turn| (turn, w.op_env()))
-                };
-                match cancelled {
-                    Ok((turn, env)) => self.after_turn(app_id, slot, &env, turn),
-                    Err(f) => self.fail_slot(app_id, slot, &f),
-                }
-                self.log(
-                    app_id,
-                    "error",
-                    "host",
-                    &format!("request timed out after {timeout_ms}ms"),
-                );
-                Err(GuestFailure::Timeout)
-            }
-        }
-    }
-
-    /// Meter a turn and hand its operations to workers.
-    fn after_turn(&self, app_id: &str, slot: &Slot, env: &Arc<OpEnv>, turn: Turn) {
-        self.inner.orgs.add_cpu(app_id, turn.cpu_ns);
-        for s in turn.submitted {
-            let weak = Arc::downgrade(&self.inner);
-            let app = app_id.to_string();
-            let slot = slot.clone();
-            match ops::sleep_for(s.kind, &s.payload) {
-                Some(delay) => self.inner.workers.after(
-                    delay,
-                    Box::new(move || deliver(weak, &app, &slot, s.op, abi::STATUS_OK, Vec::new())),
-                ),
-                None => {
-                    let env = Arc::clone(env);
-                    self.inner.workers.spawn(Box::new(move || {
-                        let (status, payload) = ops::run(&env, s.kind, &s.payload);
-                        deliver(weak, &app, &slot, s.op, status, payload);
-                    }));
-                }
-            }
-        }
-    }
-
-    /// Fail every task on the slot and take it out of service.
-    fn fail_slot(&self, app_id: &str, slot: &Slot, failure: &GuestFailure) {
-        tracing::warn!("{app_id}: {failure}");
-        slot.warm
-            .lock()
-            .expect("warm slot poisoned")
-            .close(Some(failure));
-        // The next wake must not restore the state that failed.
-        self.restart_slot(app_id, slot);
+        out
     }
 
     fn addon_lease(
@@ -769,21 +619,5 @@ fn decode_postgres_reply(method: &str, reply: &[u8]) -> (u16, Vec<u8>) {
                 .to_string()
                 .into_bytes(),
         ),
-    }
-}
-
-fn deliver(rt: Weak<Inner>, app_id: &str, slot: &Slot, op: u32, status: i32, payload: Vec<u8>) {
-    let Some(inner) = rt.upgrade() else {
-        return;
-    };
-    let rt = Runtime { inner };
-    let woke = {
-        let mut w = slot.warm.lock().expect("warm slot poisoned");
-        w.deliver(op, status, &payload)
-            .map(|turn| (turn, w.op_env()))
-    };
-    match woke {
-        Ok((turn, env)) => rt.after_turn(app_id, slot, &env, turn),
-        Err(f) => rt.fail_slot(app_id, slot, &f),
     }
 }

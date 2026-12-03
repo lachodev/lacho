@@ -264,37 +264,9 @@ fn error_message(body: &Value) -> String {
         .to_string()
 }
 
-const RESP_AT: usize = 1024;
-
-/// Answers every request and command with 200 `ok`.
+/// Answers every request with 200 `ok`, and exits 0 as a command.
 fn ok_guest() -> Vec<u8> {
-    let resp = lacho_guest_io::encode_response(
-        200,
-        &[("content-type".into(), "text/plain".into())],
-        b"ok",
-        "",
-    );
-    let data: String = resp.iter().map(|b| format!("\\{b:02x}")).collect();
-    let len = resp.len();
-    wat::parse_str(format!(
-        r#"(module
-            (import "lacho_host" "finish" (func $finish (param i32 i32 i32 i32)))
-            (memory (export "memory") 2)
-            (global $heap (mut i32) (i32.const 65536))
-            (data (i32.const {RESP_AT}) "{data}")
-            (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-                (local $p i32)
-                (local.set $p (global.get $heap))
-                (global.set $heap (i32.add (global.get $heap) (local.get 3)))
-                (local.get $p))
-            (func (export "lacho_start") (param $task i32) (param $kind i32) (param i32 i32)
-                (if (i32.eqz (local.get $kind))
-                    (then (call $finish (local.get $task) (i32.const 0) (i32.const 0) (i32.const 0)))
-                    (else (call $finish (local.get $task) (i32.const 0) (i32.const {RESP_AT}) (i32.const {len})))))
-            (func (export "lacho_wake") (param i32 i32 i32 i32))
-            (func (export "lacho_cancel") (param i32)))"#
-    ))
-    .unwrap()
+    wat::parse_file(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/socket-ok.wat")).unwrap()
 }
 
 fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {

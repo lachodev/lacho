@@ -6,15 +6,13 @@ publish = false
 
 [workspace]
 
-[lib]
-crate-type = ["cdylib"]
-path = "src/lib.rs"
-
 [dependencies]
-axum = { version = "0.7", default-features = false, features = ["json", "query", "form", "matched-path", "original-uri"] }
-lacho-sdk = { path = "../../../sdk" }
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "time", "io-util"] }
 
 [profile.release]
 opt-level = "s"

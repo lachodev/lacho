@@ -109,7 +109,6 @@ cargo test -p lacho-go --test serve
 bin/         the lacho binary (CLI and server)
 crates/      runtime, edge, core (API, deploys, certificates), config
 runtime/     builders for Rust, Go and frontends
-sdk/         the older Rust guest SDK (apps no longer need it)
 addons/      SQLite, Postgres and Valkey compiled to WebAssembly
 dashboard/   the dashboard, itself a Lacho app
 packaging/   the Debian package and systemd unit
