@@ -79,6 +79,10 @@ deploys it.
 `[mail]` with any SMTP provider ([`PACKAGING.md`](PACKAGING.md#mail)).
 Without it, sign-in links are only in the server log.
 
+Many clouds block outgoing mail ports (DigitalOcean: 25, 465 and 587), and
+sending then times out. Use the provider's other port: Resend takes
+`smtps://smtp.resend.com:2465` (or `smtp://smtp.resend.com:2587`).
+
 ## Missing
 
 **Release** is what the first release needs. The rest is planned, not
