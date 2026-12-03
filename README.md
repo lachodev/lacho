@@ -33,18 +33,6 @@ async fn main() {
 }
 ```
 
-**A Rust app on the SDK**: an axum `Router` exported with `lacho_sdk::app!`. The SDK also has helpers for files, fetch and the databases. It isn't on crates.io yet; use it from this repository (`lacho-sdk = { git = "https://github.com/lachodev/lacho" }`).
-
-```rust
-use axum::{routing::get, Router};
-
-fn router() -> Router {
-    Router::new().route("/", get(|| async { "Hello from Lacho" }))
-}
-
-lacho_sdk::app!(router);
-```
-
 **A Go app**: a `go.mod` module with a standard `net/http` server.
 
 ```go
@@ -121,7 +109,7 @@ cargo test -p lacho-go --test serve
 bin/         the lacho binary (CLI and server)
 crates/      runtime, edge, core (API, deploys, certificates), config
 runtime/     builders for Rust, Go and frontends
-sdk/         the Rust guest SDK
+sdk/         the older Rust guest SDK (apps no longer need it)
 addons/      SQLite, Postgres and Valkey compiled to WebAssembly
 dashboard/   the dashboard, itself a Lacho app
 packaging/   the Debian package and systemd unit

@@ -110,9 +110,34 @@ impl Config {
             .filter(|host| !host.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| self.public_host_for_app(app_id));
-        match self.public_port {
-            Some(port) => format!("{}://{host}:{port}/", self.public_url_scheme),
-            None => format!("{}://{host}/", self.public_url_scheme),
-        }
+        public_url(&self.public_url_scheme, &host, self.public_port)
+    }
+}
+
+/// `{scheme}://{host}[:port]/`. The scheme's own port is never written:
+/// `https://lacho.dev/`, not `https://lacho.dev:443/`.
+fn public_url(scheme: &str, host: &str, port: Option<u16>) -> String {
+    let default = match scheme {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    };
+    match port.filter(|port| Some(*port) != default) {
+        Some(port) => format!("{scheme}://{host}:{port}/"),
+        None => format!("{scheme}://{host}/"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::public_url;
+
+    #[test]
+    fn a_public_url_names_only_a_port_that_is_not_the_schemes_own() {
+        assert_eq!(public_url("https", "lacho.dev", Some(443)), "https://lacho.dev/");
+        assert_eq!(public_url("http", "app.localhost", Some(80)), "http://app.localhost/");
+        assert_eq!(public_url("http", "app.localhost", Some(8080)), "http://app.localhost:8080/");
+        assert_eq!(public_url("https", "lacho.dev", Some(8443)), "https://lacho.dev:8443/");
+        assert_eq!(public_url("https", "lacho.dev", None), "https://lacho.dev/");
     }
 }
