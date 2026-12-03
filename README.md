@@ -4,8 +4,6 @@
 
 Rust and Go apps, and the frontends they serve, are built into one WebAssembly module per app. The databases run inside the app's own sandbox, not as separate servers. That keeps an idle app at no RAM and no CPU, and puts thousands of apps on one small machine.
 
-> **Status: early.** Lacho runs [lacho.dev](https://lacho.dev) on a 1 vCPU / 1 GB server, and its test suites cover what is listed below. It has not had a security review or a long load test yet. Don't run untrusted people's code on it yet. Known gaps: [`docs/GO_LIVE.md`](docs/GO_LIVE.md#missing).
-
 ## What you get
 
 - **One binary**: the public edge (built on [Pingora](https://github.com/cloudflare/pingora)), the API, the dashboard and the app runtime ([Wasmtime](https://wasmtime.dev)). It keeps its own state in one SQLite file.
