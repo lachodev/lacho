@@ -26,8 +26,8 @@ rust = true
 [backup]
 dir = "/var/backups/lacho"
 
-# The dashboard as the packaged config has it: built from /opt/lacho/dashboard
-# on first start, by the service user.
+# The dashboard as the packaged config has it: the package carries it built
+# (/opt/lacho/dashboard), installed on first start by the service user.
 [[apps]]
 id = "dashboard"
 name = "Dashboard"

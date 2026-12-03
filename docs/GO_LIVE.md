@@ -9,7 +9,7 @@ Install and configuration: [`PACKAGING.md`](PACKAGING.md). Local hacking:
 
 | Need | Size |
 | --- | --- |
-| Linux, Ubuntu 24.04, x86_64 or arm64 | the `.deb` for its CPU |
+| Linux, Ubuntu 24.04 or 26.04, x86_64 or arm64 | the `.deb` for its CPU (26.04 x86_64: a 1 GB DigitalOcean droplet, 2026-12-03) |
 | Memory | 512 MB runs the dashboard and many apps. Lacho itself ~20 MB; each awake Postgres app ~28 MB; an app asleep (after 15 s idle) a few MB; a wake ~20 ms. The dashboard and five Postgres apps ran under a 192 MB cap. |
 | Memory for builds on the server | a Rust app's build needs a gigabyte or more for a moment: add 1-2 GB of swap, or build elsewhere (`--build-here`) |
 | Disk | ~4 GB for the OS, ~0.2 GB Lacho, ~80 MB per app's data; building on the server adds ~0.7 GB of Rust toolchain and ~0.9 GB of build cache per Rust app |
@@ -28,9 +28,9 @@ elsewhere; 1 GB with swap and ~30 GB when the server builds them.
    the dashboard's `hosts`, `[mail]`, `[backup]`, and `[github_app]` when
    apps deploy from GitHub. `${NAME}` reads the environment.
 4. **DNS** (below).
-5. **Start.** `sudo systemctl enable --now lacho`. The first start builds
-   the dashboard and writes the platform key to
-   `/var/lib/lacho/platform.key`. Open `https://{public_base}`: the first
+5. **Start.** `sudo systemctl enable --now lacho`. The first start installs
+   the dashboard (the package carries it built for its CPU; the server needs
+   no Rust) and writes the platform key to `/var/lib/lacho/platform.key`. Open `https://{public_base}`: the first
    account is the server's owner (sign-in by mail).
 6. **Deploy apps**: from GitHub, from a folder (`lacho deploy`), or built
    on your machine (`lacho deploy --build-here`, or `deploy_folder` in
@@ -50,7 +50,11 @@ Records at whoever hosts `{public_base}`; Lacho does not log in there.
 
 UDP 53 must reach Lacho (`[tls.acme.dns].listen`). On Ubuntu,
 `systemd-resolved` holds it: set `DNSStubListener=no` in
-`/etc/systemd/resolved.conf` and restart it (do not stop the service).
+`/etc/systemd/resolved.conf.d/lacho.conf` (under `[Resolve]`), point
+`/etc/resolv.conf` at the upstream list (`ln -sf
+/run/systemd/resolve/resolv.conf /etc/resolv.conf`: the default link names
+the stub, and the server would lose DNS), and restart it (do not stop the
+service).
 Apps answer at `https://{app_id}.{public_base}/`. Certificates:
 [`TLS-ACME.md`](TLS-ACME.md).
 
@@ -117,8 +121,9 @@ built, and not needed for it.
   usual Postgres backend links `libpq` (C), which does not build for the
   app's wasm: apps use `diesel-async`, or `libpq` gets a shim as SQLite's C
   library has.
-- **TLS to databases outside Lacho** (Supabase, Neon, RDS): not tried;
-  rustls' crypto is C and assembly that has to build for the app's wasm.
+- **TLS to databases outside Lacho** (Supabase, Neon, RDS): rustls' crypto
+  builds for the app's wasm now (with a WASI sysroot and LLVM); the
+  connection does not go through yet (see Release).
 
 ### Tokio
 
@@ -129,11 +134,18 @@ built, and not needed for it.
 
 ### Release
 
-- Run the amd64 package on a real x86_64 machine. It builds on a Mac
-  (`./packaging/build --release` with `zig`, `cargo-zigbuild` and `dpkg`);
-  the install test passes with the arm64 package from the same code, and in
-  an emulated x86_64 container the server installs and starts, but Rust's
-  compiler crashes there under emulation, so no app was built.
+- The amd64 package runs on a real x86_64 machine (DigitalOcean, Ubuntu
+  26.04, 1 vCPU, 1 GB, 2026-12-03): installed, started, dashboard and a
+  Laravel app with Postgres deployed with `--build-here`. Found and fixed
+  there: the service could not bind ports below 1024 as `lacho`, the
+  dashboard shipped as source (a server without Rust never started), a
+  failed system-app deploy stopped the server (a restart loop), and `lacho`
+  was not on `PATH`.
+- Outbound TLS has no per-app cap on open connections or bytes: each costs
+  the server two threads. Cap them before strangers deploy apps.
+- TLS to Postgres outside Lacho (Supabase, Neon, RDS) still fails: Postgres
+  starts TLS with an SSLRequest, not a ClientHello, and the passthrough
+  does not detect it.
 - A real test server with the real domain: automatic HTTPS (ACME), DNS,
   a GitHub App with deploy on push, mail through a real provider, sign-up,
   a Postgres app, backup and restore, a restart with apps asleep.

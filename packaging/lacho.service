@@ -7,6 +7,9 @@ Wants=network-online.target
 Type=simple
 User=lacho
 Group=lacho
+# Ports 80, 443 and 53 as the lacho user, and nothing else of root's.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ExecStart=/opt/lacho/bin/lacho --config /etc/lacho/lacho.toml serve
 Restart=on-failure
 RestartSec=3

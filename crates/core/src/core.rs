@@ -292,7 +292,7 @@ impl Core {
             match db::insert_deploy(&self.db, &deploy_id, &stored.app_id, &label).await? {
                 db::InsertDeploy::AlreadyOpen(open) => {
                     tracing::info!(app_id = %stored.app_id, deploy_id = %open.id, "system app deploy already running");
-                    self.wait_deploy(&open.id).await?;
+                    self.system_app_went_live(&stored.app_id, &open.id).await;
                 }
                 db::InsertDeploy::Created => {
                     self.events.status(
@@ -303,11 +303,23 @@ impl Core {
                     );
                     tracing::info!(app_id = %stored.app_id, deploy_id = %deploy_id, path = %source.display(), "system app deploy");
                     crate::jobs::spawn_deploy(self.clone(), job);
-                    self.wait_deploy(&deploy_id).await?;
+                    self.system_app_went_live(&stored.app_id, &deploy_id).await;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Wait for a system app's deploy. One that fails is logged, and the
+    /// server starts without the app: the API stays up, so the operator can
+    /// deploy it (a server without Rust gets a built package).
+    async fn system_app_went_live(&self, app_id: &str, deploy_id: &str) {
+        if let Err(e) = self.wait_deploy(deploy_id).await {
+            tracing::error!(
+                app_id = %app_id,
+                "system app is not deployed ({e:#}); the server runs without it until it is"
+            );
+        }
     }
 
     async fn wait_deploy(&self, deploy_id: &str) -> anyhow::Result<()> {

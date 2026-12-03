@@ -38,6 +38,7 @@ arch=amd64
 if [[ -n $native || ( "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ) ]]; then
   cargo build --release -p lacho
   release_dir=target/release
+  host_lacho=target/release/lacho
 else
   command -v cargo-zigbuild >/dev/null || {
     echo "[package] missing cargo-zigbuild: cargo install cargo-zigbuild" >&2
@@ -51,7 +52,12 @@ else
   }
   cargo zigbuild --release -p lacho --target "$target"
   release_dir="target/${target}/release"
+  # The dashboard is built here, by this machine's own lacho.
+  cargo build -p lacho
+  host_lacho=target/debug/lacho
 fi
+cpu=x86_64
+[[ $arch == arm64 ]] && cpu=aarch64
 
 for wasm in lacho-sqlite.wasm lacho-postgres.wasm lacho-valkey.wasm; do
   if [[ ! -f ".toolchain/$wasm" ]]; then
@@ -90,10 +96,12 @@ mkdir -p "$r/DEBIAN" \
   "$r/opt/lacho/dashboard" \
   "$r/etc/lacho" \
   "$r/lib/systemd/system" \
+  "$r/usr/bin" \
   "$r/var/lib/lacho"
 
 install -m755 "$release_dir/lacho" "$r/opt/lacho/bin/lacho"
 install -m755 packaging/backup "$r/opt/lacho/bin/lacho-backup"
+ln -s /opt/lacho/bin/lacho "$r/usr/bin/lacho"
 cp .toolchain/lacho-sqlite.wasm \
    .toolchain/lacho-postgres.wasm \
    .toolchain/lacho-valkey.wasm \
@@ -111,11 +119,10 @@ done
 find "$r/opt/lacho/addons" -type d -exec chmod 755 {} +
 find "$r/opt/lacho/addons" -type f -exec chmod 644 {} +
 
-rsync -a \
-  --exclude node_modules \
-  --exclude target \
-  --exclude dist \
-  dashboard/ "$r/opt/lacho/dashboard/"
+# The dashboard goes in built, for the package's CPU and by this same Lacho:
+# the server installs it at first start without Rust or a build.
+rm -rf "$r/opt/lacho/dashboard"
+"$host_lacho" build dashboard --target "$cpu" --out "$r/opt/lacho/dashboard"
 # Readable by `lacho` too, whatever the modes in the checkout are.
 find "$r/opt/lacho/dashboard" -type d -exec chmod 755 {} +
 find "$r/opt/lacho/dashboard" -type f -exec chmod 644 {} +
