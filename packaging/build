@@ -84,9 +84,18 @@ done
   exit 1
 }
 
-v=$(git describe --always --dirty 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo unknown)
-v=${v//_/-}
-[[ $v =~ ^[0-9] ]] || v="0.2.0+git.${v}"
+# A release tag (1.2.3 or v1.2.3) is the version. Otherwise the workspace
+# version, the number of commits and the commit (0.2.0.35+gb37e3c8): the
+# count makes each package sort after the one before. A bare hash such as
+# 6507e80 sorted above every 0.2.0 one, and apt refused the upgrade.
+crate=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+tag=$(git describe --tags --exact-match 2>/dev/null || true)
+if [[ $tag =~ ^v?[0-9]+\.[0-9]+ ]]; then
+  v=${tag#v}
+else
+  v="${crate}.$(git rev-list --count HEAD)+g$(git rev-parse --short HEAD)"
+  git diff --quiet HEAD 2>/dev/null || v="${v}.dirty"
+fi
 
 r=dist/build
 rm -rf "$r"
