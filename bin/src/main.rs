@@ -142,6 +142,7 @@ fn triple(target: &str) -> String {
 
 fn main() -> ExitCode {
     return_freed_memory();
+    lacho_core::certs::install_crypto_provider();
     let cli = Cli::parse();
     let server = matches!(
         cli.command,

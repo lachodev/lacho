@@ -114,6 +114,31 @@ impl StoredPlatformLeaf {
     }
 }
 
+/// One issuance at a time in this process. Two passes at once (startup and
+/// the renew loop, or a custom domain's verify) would open the same ACME
+/// order and finalize it twice, and the CA fails both.
+pub static ISSUE_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// The platform leaf stored at `path`, issued (and saved) first when missing
+/// or stale. `true` when it was issued now.
+pub async fn ensure_platform_leaf_file(
+    issuer: &dyn CertIssuer,
+    names: &[String],
+    path: &Path,
+) -> anyhow::Result<(IssuedCert, bool)> {
+    let _one = ISSUE_LOCK.lock().await;
+    // Read under the lock: a pass that waited sees the leaf the other saved.
+    let stored = load_platform_leaf(path).await?;
+    let existing = stored.as_ref().map(|s| s.issued());
+    let existing_names = stored.as_ref().map(|s| s.names.as_slice());
+    let (issued, issued_new) =
+        resolve_leaf(issuer, names, existing.as_ref(), existing_names).await?;
+    if issued_new {
+        save_platform_leaf(path, &StoredPlatformLeaf::from_issued(names, &issued)).await?;
+    }
+    Ok((issued, issued_new))
+}
+
 /// Beside the ACME account when ACME is on, else in `tls_dir`.
 pub fn platform_leaf_path(acme: Option<&AcmeConfig>, tls_dir: &Path) -> PathBuf {
     match acme {
@@ -378,7 +403,16 @@ impl CertIssuer for AcmeIssuer {
     }
 }
 
+/// Choose ring as the process's TLS backend. Lacho links both ring and
+/// aws-lc-rs (through different crates), and a client built from rustls'
+/// defaults, as the ACME one is, panics when both are present and none was
+/// chosen. Safe to call more than once.
+pub fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 async fn load_or_create_account(cfg: &AcmeConfig) -> anyhow::Result<Account> {
+    install_crypto_provider();
     if cfg.account_credentials_path.is_file() {
         let raw = tokio::fs::read_to_string(&cfg.account_credentials_path)
             .await
@@ -507,6 +541,14 @@ fn issue_self_signed_many(hostnames: &[String]) -> anyhow::Result<IssuedCert> {
 mod tests {
     use super::*;
 
+    /// The ACME client builds its HTTPS client from rustls' defaults; with
+    /// two backends linked that panicked on the server's first start.
+    #[test]
+    fn the_acme_client_builds_with_both_tls_backends_linked() {
+        install_crypto_provider();
+        assert!(Account::builder().is_ok());
+    }
+
     #[test]
     fn self_signed_wildcard_san() {
         let issued = issue_self_signed_many(&["*.shop.example.com".into()]).unwrap();
@@ -567,6 +609,33 @@ mod tests {
                 issuer: "acme".into(),
             })
         }
+    }
+
+    /// An issuer that takes a while, as a real ACME order does.
+    struct SlowIssuer(CountingIssuer);
+
+    #[async_trait]
+    impl CertIssuer for SlowIssuer {
+        async fn issue_many(&self, hostnames: &[String]) -> anyhow::Result<IssuedCert> {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            self.0.issue_many(hostnames).await
+        }
+    }
+
+    #[tokio::test]
+    async fn two_passes_at_once_issue_the_platform_leaf_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("platform-leaf.json");
+        let issuer = SlowIssuer(CountingIssuer::new());
+        let names = platform_sans("lacho.dev");
+        let (a, b) = tokio::join!(
+            ensure_platform_leaf_file(&issuer, &names, &path),
+            ensure_platform_leaf_file(&issuer, &names, &path),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(issuer.0.calls(), 1);
+        assert!(a.1 != b.1, "one pass issues, the other reuses");
+        assert_eq!(a.0.cert_pem, b.0.cert_pem);
     }
 
     #[test]

@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use crate::certs::{
-    load_platform_leaf, platform_leaf_path, platform_sans, resolve_leaf, save_platform_leaf,
-    StoredPlatformLeaf,
+    ensure_platform_leaf_file, load_platform_leaf, platform_leaf_path, platform_sans, resolve_leaf,
+    ISSUE_LOCK,
 };
 use crate::db;
 use crate::edge_state::DEFAULT_CERT;
@@ -42,7 +42,9 @@ pub fn spawn_loops(core: Core) {
     });
     if core.config.tls_mode == "acme" {
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+            // The startup pass above covers now; renew from six hours on.
+            let every = Duration::from_secs(6 * 3600);
+            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
@@ -92,18 +94,9 @@ async fn ensure_platform_leaf(core: &Core) -> anyhow::Result<()> {
         return Ok(());
     }
     let path = platform_leaf_path(core.config.acme.as_ref(), &core.config.tls_dir());
-    let stored = load_platform_leaf(&path).await?;
-    let existing = stored.as_ref().map(|s| s.issued());
-    let existing_names = stored.as_ref().map(|s| s.names.as_slice());
-    let (issued, issued_new) = resolve_leaf(
-        core.certs.as_ref(),
-        &names,
-        existing.as_ref(),
-        existing_names,
-    )
-    .await?;
+    let (issued, issued_new) =
+        ensure_platform_leaf_file(core.certs.as_ref(), &names, &path).await?;
     if issued_new {
-        save_platform_leaf(&path, &StoredPlatformLeaf::from_issued(&names, &issued)).await?;
         tracing::info!("platform TLS leaf issued for {}", names.join(", "));
     }
     core.edge.upsert_cert(DEFAULT_CERT, &issued);
@@ -112,6 +105,7 @@ async fn ensure_platform_leaf(core: &Core) -> anyhow::Result<()> {
 
 pub async fn ensure_hostname_cert(core: &Core, app_id: &str, hostname: &str) -> anyhow::Result<()> {
     let names = vec![hostname.to_string()];
+    let _one = ISSUE_LOCK.lock().await;
     let existing = db::get_app_cert(&core.db, hostname).await?;
     let existing_names = existing.as_ref().map(|_| names.as_slice());
     let (issued, issued_new) = resolve_leaf(
