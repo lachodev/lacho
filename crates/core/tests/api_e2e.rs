@@ -385,6 +385,37 @@ async fn credentials_and_orgs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn org_by_name() {
+    let h = harness("orgname").await;
+    let (org, key) = h.provision("Sebula").await;
+    let (other, _) = h.provision("Other").await;
+    // The org's own key may name it, in any case.
+    let app = h
+        .ok(
+            Method::POST,
+            "/v1/orgs/sebula/apps",
+            &key,
+            Some(json!({ "name": "by-name", "ui": "web" })),
+        )
+        .await;
+    assert_eq!(app["org_id"], org.as_str(), "{app}");
+    // A name the key does not belong to is not found, as before.
+    let (status, _) = h
+        .call(Method::GET, "/v1/orgs/other/apps", Some(&key), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The operator sees every org; an id still works.
+    h.ok(Method::GET, "/v1/orgs/OTHER/apps", PLATFORM_KEY, None).await;
+    h.ok(Method::GET, &format!("/v1/orgs/{other}/apps"), PLATFORM_KEY, None).await;
+    // Two orgs with one name: the caller must pass the id.
+    h.provision("Other").await;
+    let (status, body) = h
+        .call(Method::GET, "/v1/orgs/other/apps", Some(PLATFORM_KEY), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn users_roles_and_invites() {
     let h = harness("people").await;
     let ann = h.user("ann@example.com").await;
@@ -1576,6 +1607,11 @@ async fn mcp_mirrors_the_api() {
         h.ok(Method::GET, "/v1/apps/via-mcp", &token, None).await["name"],
         "Via MCP"
     );
+
+    // The key belongs to one org: `org` may be left out.
+    let (_, made) = rpc(call("apps_create", json!({ "id": "no-org", "name": "No org" }))).await;
+    assert_eq!(made["result"]["isError"], false, "{made}");
+    assert_eq!(made["result"]["structuredContent"]["org_id"], org.as_str(), "{made}");
 
     let (_, err) = rpc(call("apps_get", json!({ "app": "missing" }))).await;
     assert_eq!(err["result"]["isError"], true);

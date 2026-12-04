@@ -78,6 +78,17 @@ impl Client {
         };
         let method: Method = op["method"].as_str().unwrap_or("GET").parse()?;
         let mut path = op["path"].as_str().unwrap_or_default().to_string();
+        // A key reaches one org; a signed-in user may too. Then `org` can
+        // be left out.
+        if path.contains("{org}") && !args.contains_key("org") {
+            let me = self.expect(self.request(Method::GET, "/v1/me")).await?;
+            match me["orgs"].as_array().map(Vec::as_slice) {
+                Some([only]) => {
+                    args.insert("org".into(), only["id"].clone());
+                }
+                _ => bail!("{name} needs org=… (this caller is not limited to one org)"),
+            }
+        }
         while let Some(start) = path.find('{') {
             let end = path[start..]
                 .find('}')

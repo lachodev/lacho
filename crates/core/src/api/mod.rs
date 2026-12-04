@@ -195,8 +195,65 @@ fn build_args(
     Ok(Value::Object(args))
 }
 
-pub(crate) async fn call(ctx: Ctx, op: &Op, args: Value) -> Result<Reply, ApiError> {
+pub(crate) async fn call(ctx: Ctx, op: &Op, mut args: Value) -> Result<Reply, ApiError> {
+    // A key belongs to one org: an op that takes `org` gets that one when
+    // the caller leaves it out.
+    if let (Caller::Key(key), Some(obj)) = (&ctx.caller, args.as_object_mut()) {
+        let takes_org = op.path_params().contains(&"org")
+            || op.input_schema["properties"].get("org").is_some();
+        if takes_org && !obj.contains_key("org") {
+            obj.insert("org".into(), Value::String(key.org_id.clone()));
+        }
+    }
+    if let Some(raw) = args.get("org").and_then(Value::as_str).map(str::to_owned) {
+        if let Some(id) = org_by_name(&ctx, &raw).await? {
+            args["org"] = Value::String(id);
+        }
+    }
     (op.handler)(ctx, args).await
+}
+
+/// `org` may name an organization instead of giving its id, as long as the
+/// caller sees exactly one org by that name (case ignored). An id, or a
+/// name that matches nothing, passes through unchanged.
+async fn org_by_name(ctx: &Ctx, raw: &str) -> Result<Option<String>, ApiError> {
+    let db = &ctx.core.db;
+    let is_id: Option<(String,)> = sqlx::query_as("SELECT id FROM orgs WHERE id = ?")
+        .bind(raw)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| ApiError::internal(e.into()))?;
+    if is_id.is_some() {
+        return Ok(None);
+    }
+    let ids: Vec<(String,)> = match &ctx.caller {
+        Caller::Anonymous => return Ok(None),
+        Caller::Platform => sqlx::query_as("SELECT id FROM orgs WHERE name = ? COLLATE NOCASE")
+            .bind(raw)
+            .fetch_all(db)
+            .await,
+        Caller::Key(key) => sqlx::query_as("SELECT id FROM orgs WHERE id = ? AND name = ? COLLATE NOCASE")
+            .bind(&key.org_id)
+            .bind(raw)
+            .fetch_all(db)
+            .await,
+        Caller::User { user, .. } => sqlx::query_as(
+            "SELECT o.id FROM orgs o JOIN members m ON m.org_id = o.id \
+             WHERE m.user_id = ? AND o.name = ? COLLATE NOCASE",
+        )
+        .bind(&user.id)
+        .bind(raw)
+        .fetch_all(db)
+        .await,
+    }
+    .map_err(|e| ApiError::internal(e.into()))?;
+    match ids.as_slice() {
+        [(id,)] => Ok(Some(id.clone())),
+        [] => Ok(None),
+        _ => Err(ApiError::bad_request(format!(
+            "more than one organization is named {raw}: pass its id"
+        ))),
+    }
 }
 
 async fn dispatch(
