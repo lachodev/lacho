@@ -13,6 +13,7 @@ use lacho_core::package::{self, Package};
 
 use crate::settings::Settings;
 
+#[derive(Clone)]
 pub struct BuildArgs {
     pub dir: PathBuf,
     pub out: PathBuf,
@@ -60,6 +61,10 @@ fn fresh_out(out: &Path) -> Result<()> {
 pub async fn build(a: &BuildArgs, settings: Option<&Settings>) -> Result<Package> {
     let source = a.dir.canonicalize().with_context(|| format!("{}", a.dir.display()))?;
     fresh_out(&a.out)?;
+    // The bundler resolves a relative output against the project it builds,
+    // which is the temporary copy below: the assets would go with it.
+    let out = a.out.canonicalize().with_context(|| format!("{}", a.out.display()))?;
+    let a = &BuildArgs { out, dir: source.clone(), ..a.clone() };
     // Built from a copy, as the server builds a checkout: not inside
     // whatever project or workspace holds it here.
     let work = std::env::temp_dir().join(format!("lacho-build-{}", uuid::Uuid::new_v4()));

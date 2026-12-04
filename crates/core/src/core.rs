@@ -262,7 +262,18 @@ impl Core {
                 continue;
             }
             let stored = db::get_app(&self.db, SYSTEM_ORG_ID, &app.app_id, &self.config).await?;
-            if stored.current_deploy_id.is_some() {
+            // A built package (the dashboard in the .deb) names the Lacho that
+            // built it. The label carries that name, so an upgrade that ships
+            // a new package deploys it; a source folder keeps its first deploy.
+            let label = match crate::package::read(source) {
+                Ok(Some(p)) => format!("filesystem:{}#{}", source.display(), p.lacho),
+                _ => format!("filesystem:{}", source.display()),
+            };
+            let live_label = match &stored.current_deploy_id {
+                Some(id) => db::get_deploy(&self.db, id).await.ok().map(|d| d.source),
+                None => None,
+            };
+            if stored.current_deploy_id.is_some() && live_label.as_deref() == Some(label.as_str()) {
                 let app_id = app.app_id.clone();
                 match self.rt(move |rt| rt.current_release_loads(&app_id)).await {
                     Ok(()) => continue,
@@ -273,7 +284,6 @@ impl Core {
                 }
             }
             let deploy_id = uuid::Uuid::new_v4().to_string();
-            let label = format!("filesystem:{}", source.display());
             let job = crate::jobs::DeployJob {
                 deploy_id: deploy_id.clone(),
                 org_id: stored.org_id.clone(),
