@@ -130,7 +130,8 @@ pub struct EffectiveLimits {
     pub egress_enabled: bool,
     pub egress_timeout_ms: u64,
     pub egress_max_response: u64,
-    pub egress_requests_per_minute: u32,
+    /// Outbound requests an app may start per minute. `None`: no limit.
+    pub egress_requests_per_minute: Option<u32>,
     pub egress_blocked_hosts: Vec<String>,
     /// Addons to run beside the app, in declaration order.
     pub addons: Vec<AddonSpec>,
@@ -168,7 +169,8 @@ pub struct EgressResolved {
     pub enabled: bool,
     pub timeout: String,
     pub max_response_size: String,
-    pub requests_per_minute: u32,
+    /// `None`: no limit.
+    pub requests_per_minute: Option<u32>,
     pub blocked_hosts: Vec<String>,
 }
 
@@ -184,7 +186,7 @@ impl EffectiveLimits {
             egress_enabled: true,
             egress_timeout_ms: 5_000,
             egress_max_response: 4 * 1024 * 1024,
-            egress_requests_per_minute: 60,
+            egress_requests_per_minute: None,
             egress_blocked_hosts: Vec::new(),
             // No addons unless the app policy attaches them explicitly.
             addons: Vec::new(),
@@ -217,7 +219,7 @@ impl EffectiveLimits {
             base.egress_max_response = parse_byte_size(v)?;
         }
         if let Some(v) = over.egress.requests_per_minute {
-            base.egress_requests_per_minute = v;
+            base.egress_requests_per_minute = Some(v);
         }
         if !over.egress.blocked_hosts.is_empty() {
             base.egress_blocked_hosts = over.egress.blocked_hosts.clone();

@@ -233,7 +233,10 @@ impl EgressGate {
             .context("build egress blocklist HTTP client")
     }
 
-    fn check_rate(&self, app_id: &str, limit: u32) -> Result<()> {
+    fn check_rate(&self, app_id: &str, limit: Option<u32>) -> Result<()> {
+        let Some(limit) = limit else {
+            return Ok(());
+        };
         if limit == 0 {
             bail!("egress rate limit is 0 requests/min");
         }
@@ -392,7 +395,7 @@ mod tests {
 
     fn ctx(gate: Arc<EgressGate>) -> FetchCallContext {
         let mut limits = EffectiveLimits::builtin_defaults();
-        limits.egress_requests_per_minute = 1;
+        limits.egress_requests_per_minute = Some(1);
         FetchCallContext {
             app_id: "api".into(),
             durable_dir: PathBuf::new(),
@@ -476,12 +479,21 @@ mod tests {
     fn per_app_rate_limit() {
         let g = Arc::new(gate());
         let ctx = ctx(Arc::clone(&g));
-        g.check_rate(&ctx.app_id, 1).unwrap();
+        g.check_rate(&ctx.app_id, Some(1)).unwrap();
         let err = g
             .execute(&ctx, get("https://example.com/"))
             .unwrap_err()
             .to_string();
         assert!(err.contains("rate limit"), "{err}");
+    }
+
+    #[test]
+    fn no_rate_limit_by_default() {
+        let g = gate();
+        assert_eq!(EffectiveLimits::builtin_defaults().egress_requests_per_minute, None);
+        for _ in 0..1_000 {
+            g.check_rate("api", None).unwrap();
+        }
     }
 
     #[test]
@@ -503,7 +515,7 @@ mod tests {
         .unwrap();
         let g = Arc::new(gate());
         let mut c = ctx(Arc::clone(&g));
-        c.limits.egress_requests_per_minute = 100;
+        c.limits.egress_requests_per_minute = Some(100);
         c.orgs = Some(orgs);
         let err = g
             .execute(&c, get("https://example.com/"))
@@ -518,7 +530,7 @@ mod tests {
         let gate = Arc::new(gate());
         let admit = |host: &str, port: u16| {
             let mut ctx = ctx(Arc::clone(&gate));
-            ctx.limits.egress_requests_per_minute = 100;
+            ctx.limits.egress_requests_per_minute = Some(100);
             gate.admit_stream(&ctx, host, port)
         };
         let err = admit("localhost", 443).err().expect("blocklisted");
