@@ -147,7 +147,7 @@ function useCrumbs() {
   if (parts[0] === "organization") {
     return [
       { label: "Organization", to: "/organization/settings" },
-      { label: parts[1] === "users" ? "Users" : parts[1] === "agent" ? "Agent" : "Settings" },
+      { label: parts[1] === "users" ? "Users" : parts[1] === "agent" ? "API keys" : "Settings" },
     ];
   }
   if (parts[0] !== "apps") return [{ label: "Apps", to: "/apps" }];

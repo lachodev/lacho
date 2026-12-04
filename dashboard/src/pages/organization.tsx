@@ -1,4 +1,4 @@
-import { Bot, Loader2, Settings, Trash2, Users } from "lucide-react";
+import { KeyRound, Loader2, Settings, Trash2, Users } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
 import { NavLink, useOutletContext } from "react-router-dom";
 import type { ShellContext } from "@/components/layout/shell";
@@ -21,14 +21,14 @@ function Manage({ children }: { children: React.ReactNode }) {
         <div className="flex gap-2 overflow-x-auto border-b p-4 md:hidden">
           <NavLink to="/organization/settings" className={item}><Settings className="size-4" /> Settings</NavLink>
           <NavLink to="/organization/users" className={item}><Users className="size-4" /> Users</NavLink>
-          <NavLink to="/organization/agent" className={item}><Bot className="size-4" /> Agent</NavLink>
+          <NavLink to="/organization/agent" className={item}><KeyRound className="size-4" /> API keys</NavLink>
         </div>
         <div className="flex flex-col md:flex-row">
           <div className="hidden shrink-0 border-r p-4 md:block md:w-44">
             <div className="flex flex-col gap-3">
               <NavLink to="/organization/settings" className={item}><Settings className="size-4" /> Settings</NavLink>
               <NavLink to="/organization/users" className={item}><Users className="size-4" /> Users</NavLink>
-              <NavLink to="/organization/agent" className={item}><Bot className="size-4" /> Agent</NavLink>
+              <NavLink to="/organization/agent" className={item}><KeyRound className="size-4" /> API keys</NavLink>
             </div>
           </div>
           <div className="min-w-0 flex-1 p-6">{children}</div>
@@ -129,22 +129,36 @@ export function OrgSettings() {
   );
 }
 
+type OrgKey = { id: string; app_id?: string | null; name: string; prefix: string; scopes: string[]; created_at: string; last_used_at?: string | null };
+
 export function OrgAgent() {
   const { orgId } = useOutletContext<ShellContext>();
   const [name, setName] = useState("Agent");
-  const [token, setToken] = useState("");
+  const [keys, setKeys] = useState<OrgKey[] | null>(null);
+  const [created, setCreated] = useState<{ name: string; token: string } | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
+  const [revoking, setRevoking] = useState("");
   const origin = window.location.origin;
+
+  function load() {
+    if (!orgId) return;
+    v1.get<{ items: OrgKey[] }>(`/v1/orgs/${orgId}/keys`)
+      .then((r) => setKeys(r.items))
+      .catch((e) => setError(message(e)));
+  }
+  useEffect(load, [orgId]);
 
   async function create(e: FormEvent) {
     e.preventDefault();
     setPending(true);
     setError("");
-    setToken("");
+    setCreated(null);
     try {
-      const created = await v1.send<{ token?: string }>("POST", `/v1/orgs/${orgId}/keys`, { name: name.trim() });
-      setToken(created.token ?? "");
+      const reply = await v1.send<{ token?: string; key?: OrgKey }>("POST", `/v1/orgs/${orgId}/keys`, { name: name.trim() });
+      if (!reply.token) throw new Error("The key was created but no token came back. Revoke it and try again.");
+      setCreated({ name: reply.key?.name ?? name.trim(), token: reply.token });
+      load();
     } catch (err) {
       setError(message(err));
     } finally {
@@ -152,6 +166,20 @@ export function OrgAgent() {
     }
   }
 
+  async function revoke(key: OrgKey) {
+    setRevoking(key.id);
+    setError("");
+    try {
+      await v1.send("DELETE", `/v1/keys/${key.id}`);
+      load();
+    } catch (err) {
+      setError(message(err));
+    } finally {
+      setRevoking("");
+    }
+  }
+
+  const token = created?.token ?? "";
   const config = token
     ? JSON.stringify({ mcpServers: { lacho: { url: `${origin}/v1/mcp`, headers: { Authorization: `Bearer ${token}` } } } }, null, 2)
     : "";
@@ -160,28 +188,58 @@ export function OrgAgent() {
     <Manage>
       <div className="space-y-6">
         <div>
-          <h2 className="text-xl font-semibold">Agent</h2>
-          <p className="mt-1 text-sm text-muted-foreground">Create a key for an agent in this organization. The token is shown once.</p>
+          <h2 className="text-xl font-semibold">API keys</h2>
+          <p className="mt-1 text-sm text-muted-foreground">A key lets an agent (over MCP) or the lacho CLI act on this organization with full access. The token is shown once, when the key is created.</p>
         </div>
         <form className="space-y-4" onSubmit={create}>
           <div className="space-y-2">
             <Label htmlFor="agent-key-name">Key name</Label>
             <Input id="agent-key-name" value={name} onChange={(e) => setName(e.target.value)} disabled={pending} required />
-            {error && <p className="text-sm text-destructive">{error}</p>}
           </div>
           <div className="flex justify-end">
             <Button type="submit" size="sm" disabled={pending || !name.trim()}>{pending && <Loader2 className="size-4 animate-spin" />} Create key</Button>
           </div>
         </form>
-        {token && (
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">Copy this token now. It is shown once.</p>
+        {error && <p className="text-sm text-destructive">{error}</p>}
+        {created && (
+          <div className="space-y-3 rounded-lg border border-primary/40 p-4">
+            <p className="text-sm font-medium">Key “{created.name}” saved. Copy the token now: it is not shown again.</p>
             <pre className="overflow-x-auto rounded-md border bg-muted p-3 font-mono text-xs">{token}</pre>
-            <p className="text-sm text-muted-foreground">Point the agent at this organization.</p>
+            <p className="text-sm text-muted-foreground">MCP client config:</p>
             <pre className="overflow-x-auto rounded-md border bg-muted p-3 font-mono text-xs">{config}</pre>
+            <p className="text-sm text-muted-foreground">Or the CLI:</p>
             <pre className="overflow-x-auto rounded-md border bg-muted p-3 font-mono text-xs">{`LACHO_URL=${origin}\nLACHO_TOKEN=${token} lacho mcp`}</pre>
+            <div className="flex justify-end">
+              <Button type="button" size="sm" variant="ghost" onClick={() => setCreated(null)}>Done</Button>
+            </div>
           </div>
         )}
+        <div className="space-y-2">
+          <h3 className="text-sm font-medium">Keys</h3>
+          {keys === null && !error && <p className="text-sm text-muted-foreground">Loading…</p>}
+          {keys?.length === 0 && <p className="text-sm text-muted-foreground">No keys yet.</p>}
+          {!!keys?.length && (
+            <ul className="divide-y rounded-lg border">
+              {keys.map((key) => (
+                <li key={key.id} className="flex flex-wrap items-center gap-2 px-3 py-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-medium">{key.name}</span>
+                      {key.app_id && <span className="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">app {key.app_id}</span>}
+                      {key.scopes.map((s) => <span key={s} className="rounded-full bg-muted px-2 py-0.5 font-mono text-[11px] text-muted-foreground">{s}</span>)}
+                    </div>
+                    <p className="mt-0.5 font-mono text-xs text-muted-foreground">
+                      {key.prefix}… · created {key.created_at} · {key.last_used_at ? `last used ${key.last_used_at}` : "never used"}
+                    </p>
+                  </div>
+                  <Button type="button" size="sm" variant="ghost" className="text-destructive" disabled={revoking === key.id} onClick={() => revoke(key)}>
+                    {revoking === key.id ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />} Revoke
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </div>
     </Manage>
   );
