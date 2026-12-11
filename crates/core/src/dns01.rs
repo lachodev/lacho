@@ -19,7 +19,13 @@ use tokio::sync::Mutex;
 pub struct DnsRecordHint {
     pub purpose: String,
     pub record_type: String,
+    /// Full record name, e.g. `www.example.com`.
     pub name: String,
+    /// The same name as registrars ask for it: `@` for the apex, `www` for
+    /// `www.example.com`. Relative to `zone`.
+    pub host: String,
+    /// The domain the record lives in (the last two labels).
+    pub zone: String,
     pub value: String,
 }
 
@@ -45,25 +51,49 @@ pub fn hostname_kind(hostname: &str) -> &'static str {
     }
 }
 
+/// Zone of a name (its last two labels) and the name relative to it, as
+/// registrars' "Host" fields want it: `@` for the zone itself.
+pub fn registrar_host(name: &str) -> (String, String) {
+    let labels: Vec<&str> = name
+        .trim_end_matches('.')
+        .split('.')
+        .filter(|l| !l.is_empty())
+        .collect();
+    if labels.len() <= 2 {
+        return (labels.join("."), "@".into());
+    }
+    let cut = labels.len() - 2;
+    (labels[cut..].join("."), labels[..cut].join("."))
+}
+
+fn record(purpose: &str, record_type: &str, name: String, value: String) -> DnsRecordHint {
+    let (zone, host) = registrar_host(&name);
+    DnsRecordHint {
+        purpose: purpose.into(),
+        record_type: record_type.into(),
+        name,
+        host,
+        zone,
+        value,
+    }
+}
+
 pub fn dns_hints(hostname: &str, cname_target: &str, public_base: &str) -> DnsHints {
     let kind = hostname_kind(hostname).to_string();
-    let mut records = vec![DnsRecordHint {
-        purpose: "traffic".into(),
-        record_type: if kind == "apex" {
-            "ALIAS".into()
-        } else {
-            "CNAME".into()
-        },
-        name: hostname.to_string(),
-        value: cname_target.to_string(),
-    }];
+    let traffic_type = if kind == "apex" { "ALIAS" } else { "CNAME" };
+    let mut records = vec![record(
+        "traffic",
+        traffic_type,
+        hostname.to_string(),
+        cname_target.to_string(),
+    )];
     if kind == "wildcard" {
-        records.push(DnsRecordHint {
-            purpose: "acme".into(),
-            record_type: "CNAME".into(),
-            name: dns01_challenge_name(hostname),
-            value: dns01_delegation_target(hostname, public_base),
-        });
+        records.push(record(
+            "acme",
+            "CNAME",
+            dns01_challenge_name(hostname),
+            dns01_delegation_target(hostname, public_base),
+        ));
     }
     DnsHints { kind, records }
 }
@@ -300,6 +330,21 @@ mod tests {
         assert_eq!(hostname_kind("www.example.com"), "hostname");
         assert_eq!(hostname_kind("example.com"), "apex");
         assert_eq!(hostname_kind("*.shop.example.com"), "wildcard");
+    }
+
+    #[test]
+    fn registrar_hosts() {
+        let host = |n: &str| registrar_host(n).1;
+        assert_eq!(host("getjacket.app"), "@");
+        assert_eq!(host("www.getjacket.app"), "www");
+        assert_eq!(host("*.shop.example.com"), "*.shop");
+        assert_eq!(host("_acme-challenge.shop.example.com"), "_acme-challenge.shop");
+        assert_eq!(registrar_host("www.getjacket.app").0, "getjacket.app");
+        let apex = dns_hints("getjacket.app", "app.lacho.dev", "lacho.dev");
+        assert_eq!(apex.records[0].host, "@");
+        assert_eq!(apex.records[0].zone, "getjacket.app");
+        let wild = dns_hints("*.shop.example.com", "app.lacho.dev", "lacho.dev");
+        assert_eq!(wild.records[1].host, "_acme-challenge.shop");
     }
 
     #[test]

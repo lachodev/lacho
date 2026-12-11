@@ -493,11 +493,26 @@ export function Environment() {
 export function Domains() {
   const { appId = "" } = useParams();
   const [target, setTarget] = useState("");
-  const [items, setItems] = useState<{ id: string; hostname: string; status?: string; dns_records?: { purpose: string; record_type: string; name: string; value: string }[] }[]>([]);
+  const [items, setItems] = useState<{ id: string; hostname: string; status?: string; last_error?: string | null; dns_records?: { purpose: string; record_type: string; name: string; host?: string; zone?: string; value: string }[] }[]>([]);
   const [hostname, setHostname] = useState("");
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [copied, setCopied] = useState("");
+  const [checking, setChecking] = useState("");
+
+  async function check(host: string) {
+    setChecking(host);
+    setError("");
+    try {
+      await v1.send("POST", `/v1/apps/${appId}/domains/${encodeURIComponent(host)}/verify`);
+    } catch (e) {
+      // A failed check is saved on the domain and shown under it.
+      if (!/dns_not_ready|does not point|lookup failed/i.test(message(e))) setError(message(e));
+    } finally {
+      setChecking("");
+      load();
+    }
+  }
 
   function load() {
     v1.get<{ items: typeof items; target?: string }>(`/v1/apps/${appId}/domains`).then((r) => { setItems(r.items); setTarget(r.target || ""); }).catch((e) => setError(message(e)));
@@ -535,7 +550,7 @@ export function Domains() {
             <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">{target || "—"}</code>
             {target && <Button type="button" size="sm" variant="outline" onClick={() => copy(target, "target")}>{copied === "target" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />} {copied === "target" ? "Copied" : "Copy"}</Button>}
           </p>
-          <p>Subdomains use a CNAME. Apex (example.com) uses ALIAS or flattening to that same name. Wildcards also need a CNAME for the ACME challenge shown after you add the domain.</p>
+          <p>After you add a domain, create the records shown under it at your DNS provider. Host is what goes in the provider&apos;s Host or Name field: <code className="font-mono">@</code> means the domain itself.</p>
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -551,18 +566,27 @@ export function Domains() {
               <li key={d.id} className="space-y-2 px-3 py-2.5 text-sm">
                 <div className="flex items-start justify-between gap-2">
                   <p className="break-all font-mono text-xs">{d.hostname}</p>
-                  <span className="rounded-md bg-muted px-2 py-0.5 text-xs capitalize">{d.status || "pending"}</span>
+                  <span className={`rounded-md px-2 py-0.5 text-xs ${d.status === "active" ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400" : "bg-muted"}`}>{d.status === "active" ? "Active" : "Waiting for DNS"}</span>
                 </div>
+                {d.status === "failed" && d.last_error && <p className="text-xs text-muted-foreground">Last check: {d.last_error}</p>}
                 {(d.dns_records || []).map((rec, i) => (
-                  <div key={i} className="space-y-1 text-xs text-muted-foreground">
-                    <p>{rec.purpose === "acme" ? "ACME challenge" : "Traffic"} · {rec.record_type}</p>
-                    <p className="font-mono text-foreground">Name {rec.name}</p>
-                    <p className="font-mono text-foreground">Value {rec.value}</p>
-                    <Button type="button" size="sm" variant="ghost" onClick={() => copy(rec.value, `${d.id}-${i}`)}>{copied === `${d.id}-${i}` ? "Copied" : "Copy value"}</Button>
+                  <div key={i} className="space-y-1.5 rounded-md bg-muted/40 p-2 text-xs">
+                    <p className="text-muted-foreground">{rec.purpose === "acme" ? "Certificate record" : "Record"}{rec.zone ? <> in <span className="font-mono">{rec.zone}</span></> : null}</p>
+                    <div className="grid grid-cols-[4.5rem_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">
+                      <span className="text-muted-foreground">Type</span>
+                      <span className="font-mono">{rec.record_type}{rec.record_type === "ALIAS" && <span className="font-sans text-muted-foreground"> (or ANAME / CNAME flattening)</span>}</span>
+                      <span />
+                      <span className="text-muted-foreground">Host</span>
+                      <span className="break-all font-mono">{rec.host ?? rec.name}</span>
+                      <Button type="button" size="sm" variant="ghost" className="h-6 px-2" onClick={() => copy(rec.host ?? rec.name, `${d.id}-${i}-h`)}>{copied === `${d.id}-${i}-h` ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}</Button>
+                      <span className="text-muted-foreground">Value</span>
+                      <span className="break-all font-mono">{rec.value}</span>
+                      <Button type="button" size="sm" variant="ghost" className="h-6 px-2" onClick={() => copy(rec.value, `${d.id}-${i}-v`)}>{copied === `${d.id}-${i}-v` ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}</Button>
+                    </div>
                   </div>
                 ))}
                 <div className="flex gap-2">
-                  <Button type="button" size="sm" variant="outline" onClick={() => v1.send("POST", `/v1/apps/${appId}/domains/${encodeURIComponent(d.hostname)}/verify`).then(load).catch((e) => setError(message(e)))}>Check DNS</Button>
+                  <Button type="button" size="sm" variant="outline" disabled={!!checking} onClick={() => check(d.hostname)}>{checking === d.hostname ? <><Loader2 className="size-3.5 animate-spin" /> Checking…</> : "Check DNS"}</Button>
                   <Button type="button" size="sm" variant="ghost" onClick={() => v1.send("DELETE", `/v1/apps/${appId}/domains/${encodeURIComponent(d.hostname)}`).then(load).catch((e) => setError(message(e)))}><Trash2 className="size-3.5" /> Remove</Button>
                 </div>
               </li>
