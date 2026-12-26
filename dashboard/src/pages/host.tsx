@@ -1,9 +1,11 @@
+import { Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { NavLink, Outlet, useOutletContext } from "react-router-dom";
 import { Backups } from "@/components/backups";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { v1 } from "@/lib/api";
-import { bytes, cn } from "@/lib/utils";
+import { bytes, cn, message } from "@/lib/utils";
 
 type HostStatus = {
   version?: string;
@@ -32,7 +34,7 @@ type HostCtx = { status: HostStatus | null; error: string };
 
 const GROUPS = [
   ["Host", [["", "Overview"], ["runtimes", "Runtimes"], ["plugins", "Plugins"]]],
-  ["Server", [["config", "Config"], ["backups", "Backups"]]],
+  ["Server", [["config", "Config"], ["backups", "Backups"], ["analytics", "Analytics"]]],
 ] as const;
 
 function Row({ label, value }: { label: string; value: string }) {
@@ -254,6 +256,82 @@ export function HostBackups() {
       </CardHeader>
       <CardContent>
         <Backups />
+      </CardContent>
+    </Card>
+  );
+}
+
+type GeoStatus = { enabled: boolean; file: string | null; database: string | null; built: number | null };
+
+export function HostAnalytics() {
+  const [geo, setGeo] = useState<GeoStatus | null>(null);
+  const [busy, setBusy] = useState<"on" | "off" | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    v1.get<GeoStatus>("/v1/analytics/geoip").then(setGeo).catch((e) => setError(message(e)));
+  }, []);
+
+  async function set(enabled: boolean) {
+    setBusy(enabled ? "on" : "off");
+    setError("");
+    try {
+      setGeo(await v1.send<GeoStatus>("PUT", "/v1/analytics/geoip", { enabled }));
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const edition = geo?.built ? new Date(geo.built * 1000).toLocaleDateString(undefined, { year: "numeric", month: "long" }) : "";
+  const manual = geo && !geo.enabled && geo.file;
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Country lookup</CardTitle>
+        <CardDescription>
+          Shows which country visitors come from on every app's Analytics page. The lookup runs on this server; visitor IP addresses are not stored.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-3">
+          <div className="min-w-0">
+            <p className="font-medium">{geo ? (geo.enabled ? "On" : manual ? "On, from a file placed by hand" : "Off") : "—"}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {!geo
+                ? "Loading…"
+                : geo.enabled
+                  ? `DB-IP Country Lite, ${edition} edition. Refreshes monthly.`
+                  : manual
+                    ? `${geo.database ?? "Country database"} from ${geo.file} in the geoip folder.`
+                    : "Turning it on downloads DB-IP's free country database (about 4 MB) and refreshes it monthly."}
+            </p>
+          </div>
+          <div className="flex gap-2">
+            {geo?.enabled ? (
+              <>
+                <Button type="button" size="sm" variant="outline" disabled={!!busy} onClick={() => set(true)}>
+                  {busy === "on" && <Loader2 className="size-4 animate-spin" />} {busy === "on" ? "Updating…" : "Update now"}
+                </Button>
+                <Button type="button" size="sm" variant="outline" disabled={!!busy} onClick={() => set(false)}>
+                  {busy === "off" && <Loader2 className="size-4 animate-spin" />} Turn off
+                </Button>
+              </>
+            ) : (
+              <Button type="button" size="sm" disabled={!geo || !!busy} onClick={() => set(true)}>
+                {busy === "on" && <Loader2 className="size-4 animate-spin" />} {busy === "on" ? "Downloading…" : "Turn on"}
+              </Button>
+            )}
+          </div>
+        </div>
+        {error && <p className="text-sm text-destructive">{error}</p>}
+        <p className="text-xs text-muted-foreground">
+          IP geolocation by{" "}
+          <a href="https://db-ip.com" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">DB-IP</a>, licensed under{" "}
+          <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">CC BY 4.0</a>.
+        </p>
       </CardContent>
     </Card>
   );

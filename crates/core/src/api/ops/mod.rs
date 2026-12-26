@@ -87,11 +87,11 @@ pub(crate) fn rest() -> Vec<Op> {
     ops
 }
 
-fn operator(ctx: &Ctx) -> Result<(), ApiError> {
+pub(crate) fn operator(ctx: &Ctx) -> Result<(), ApiError> {
     match ctx.caller {
         crate::api::op::Caller::Platform | crate::api::op::Caller::User { .. } => Ok(()),
         _ => Err(ApiError::forbidden(
-            "platform backup needs a signed-in user",
+            "this needs a signed-in user or the platform key",
         )),
     }
 }

@@ -16,8 +16,8 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rand::RngCore;
 use serde::Serialize;
@@ -128,8 +128,35 @@ pub struct Analytics {
 }
 
 struct Inner {
-    geo: Option<maxminddb::Reader<Vec<u8>>>,
+    geo: RwLock<Option<Arc<Geo>>>,
+    geo_dir: PathBuf,
     salt: Mutex<Option<(i64, [u8; 32])>>,
+}
+
+/// The country database in use.
+struct Geo {
+    reader: maxminddb::Reader<Vec<u8>>,
+    file: String,
+}
+
+/// The file the Host switch downloads. Other `.mmdb` files in the folder are
+/// used when it is absent.
+pub const GEOIP_FILE: &str = "dbip-country-lite.mmdb";
+const GEOIP_URL: &str = "https://download.db-ip.com/free/dbip-country-lite";
+const GEOIP_MAX_BYTES: usize = 128 << 20;
+/// Refresh the downloaded file once it is this old (DB-IP publishes monthly).
+const GEOIP_REFRESH_SECS: u64 = 32 * 86_400;
+
+/// What the Host page shows about country lookup.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct GeoStatus {
+    /// The downloaded DB-IP file is installed.
+    pub enabled: bool,
+    /// File in use, if any (it may be one the operator placed by hand).
+    pub file: Option<String>,
+    pub database: Option<String>,
+    /// When the database was built, in seconds since 1970.
+    pub built: Option<u64>,
 }
 
 impl Analytics {
@@ -146,11 +173,12 @@ impl Analytics {
             .connect_with(opts)
             .await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
-        let geo = find_geoip(&data_dir.join("geoip"));
+        let geo_dir = data_dir.join("geoip");
+        let geo = find_geoip(&geo_dir);
         if geo.is_none() {
             tracing::info!(
-                "analytics: no country database at {}/geoip/*.mmdb; countries are left out",
-                data_dir.display()
+                "analytics: no country database at {}/*.mmdb; countries are left out",
+                geo_dir.display()
             );
         }
         let (tx, rx) = mpsc::channel(QUEUE);
@@ -158,16 +186,112 @@ impl Analytics {
             pool,
             tx,
             inner: Arc::new(Inner {
-                geo,
+                geo: RwLock::new(geo.map(Arc::new)),
+                geo_dir,
                 salt: Mutex::new(None),
             }),
         };
         tokio::spawn(this.clone().writer(rx));
+        tokio::spawn(this.clone().refresh_geoip());
         Ok(this)
     }
 
     pub fn has_countries(&self) -> bool {
-        self.inner.geo.is_some()
+        self.geo().is_some()
+    }
+
+    fn geo(&self) -> Option<Arc<Geo>> {
+        self.inner.geo.read().unwrap().clone()
+    }
+
+    pub fn geoip_status(&self) -> GeoStatus {
+        let geo = self.geo();
+        GeoStatus {
+            enabled: self.inner.geo_dir.join(GEOIP_FILE).is_file(),
+            file: geo.as_ref().map(|g| g.file.clone()),
+            database: geo.as_ref().map(|g| g.reader.metadata.database_type.clone()),
+            built: geo.as_ref().map(|g| g.reader.metadata.build_epoch),
+        }
+    }
+
+    /// Download DB-IP's free country database (CC BY 4.0) and use it.
+    /// Tries this month's edition, then last month's.
+    pub async fn geoip_download(&self) -> anyhow::Result<GeoStatus> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()?;
+        let now = chrono::Utc::now().date_naive();
+        let last = now - chrono::Months::new(1);
+        let mut errors = Vec::new();
+        for month in [now.format("%Y-%m").to_string(), last.format("%Y-%m").to_string()] {
+            let url = format!("{GEOIP_URL}-{month}.mmdb.gz");
+            match fetch(&client, &url).await {
+                Ok(gz) => {
+                    self.geoip_install(&gz)?;
+                    tracing::info!("analytics: country database {month} from DB-IP installed");
+                    return Ok(self.geoip_status());
+                }
+                Err(e) => errors.push(format!("{url}: {e}")),
+            }
+        }
+        anyhow::bail!("could not download the country database: {}", errors.join("; "))
+    }
+
+    /// Check and install a gzipped country database as [`GEOIP_FILE`].
+    pub fn geoip_install(&self, gz: &[u8]) -> anyhow::Result<()> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(gz)
+            .take(GEOIP_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("not a gzip file: {e}"))?;
+        anyhow::ensure!(bytes.len() <= GEOIP_MAX_BYTES, "country database is too large");
+        let reader = maxminddb::Reader::from_source(bytes.clone())
+            .map_err(|e| anyhow::anyhow!("not a country database: {e}"))?;
+        let kind = &reader.metadata.database_type;
+        anyhow::ensure!(
+            kind.to_ascii_lowercase().contains("country"),
+            "expected a country database, got {kind}"
+        );
+        std::fs::create_dir_all(&self.inner.geo_dir)?;
+        let tmp = self.inner.geo_dir.join(format!("{GEOIP_FILE}.tmp"));
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, self.inner.geo_dir.join(GEOIP_FILE))?;
+        *self.inner.geo.write().unwrap() = Some(Arc::new(Geo {
+            reader,
+            file: GEOIP_FILE.to_string(),
+        }));
+        Ok(())
+    }
+
+    /// Delete the downloaded database. A file placed by hand still applies.
+    pub fn geoip_remove(&self) -> anyhow::Result<GeoStatus> {
+        match std::fs::remove_file(self.inner.geo_dir.join(GEOIP_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        *self.inner.geo.write().unwrap() = find_geoip(&self.inner.geo_dir).map(Arc::new);
+        Ok(self.geoip_status())
+    }
+
+    /// Once a day: while the downloaded database is installed and a month
+    /// old, fetch the new edition.
+    async fn refresh_geoip(self) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            let path = self.inner.geo_dir.join(GEOIP_FILE);
+            let age = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a.as_secs() >= GEOIP_REFRESH_SECS) {
+                if let Err(e) = self.geoip_download().await {
+                    tracing::warn!("analytics: {e}");
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(23 * 3600)).await;
+        }
     }
 
     /// Queue one hit. Drops it when the queue is full; analytics never slows
@@ -252,8 +376,8 @@ impl Analytics {
     }
 
     fn country(&self, ip: IpAddr) -> Option<String> {
-        let geo = self.inner.geo.as_ref()?;
-        let found = geo.lookup(ip).ok()?;
+        let geo = self.geo()?;
+        let found = geo.reader.lookup(ip).ok()?;
         let c: maxminddb::geoip2::Country = found.decode().ok()??;
         c.country.iso_code.map(str::to_string)
     }
@@ -427,18 +551,29 @@ impl Analytics {
     }
 }
 
-fn find_geoip(dir: &Path) -> Option<maxminddb::Reader<Vec<u8>>> {
+async fn fetch(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
+    let res = client.get(url).send().await?.error_for_status()?;
+    anyhow::ensure!(
+        res.content_length().unwrap_or(0) <= GEOIP_MAX_BYTES as u64,
+        "file is too large"
+    );
+    Ok(res.bytes().await?.to_vec())
+}
+
+/// The downloaded file first, then any other `.mmdb` in name order.
+fn find_geoip(dir: &Path) -> Option<Geo> {
     let mut paths: Vec<_> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "mmdb"))
         .collect();
-    paths.sort();
+    paths.sort_by_key(|p| (p.file_name() != Some(GEOIP_FILE.as_ref()), p.clone()));
     for p in paths {
         match maxminddb::Reader::open_readfile(&p) {
-            Ok(r) => {
+            Ok(reader) => {
                 tracing::info!("analytics: countries from {}", p.display());
-                return Some(r);
+                let file = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                return Some(Geo { reader, file });
             }
             Err(e) => tracing::warn!("analytics: cannot read {}: {e}", p.display()),
         }
@@ -1025,6 +1160,7 @@ impl Analytics {
             "timeseries": points,
             "breakdowns": breakdowns,
             "countries": self.has_countries(),
+            "country_database": self.geo().map(|g| g.reader.metadata.database_type.clone()),
         }))
     }
 }
@@ -1127,6 +1263,50 @@ mod tests {
             body: body.to_string().into_bytes(),
             ts,
         }
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(bytes).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn geoip_rejects_bad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Analytics::open(dir.path()).await.unwrap();
+        let off = GeoStatus { enabled: false, file: None, database: None, built: None };
+        assert_eq!(a.geoip_status(), off);
+        let e = a.geoip_install(b"plain text").unwrap_err().to_string();
+        assert!(e.contains("not a gzip file"), "{e}");
+        let e = a.geoip_install(&gzip(b"not a database")).unwrap_err().to_string();
+        assert!(e.contains("not a country database"), "{e}");
+        assert!(!dir.path().join("geoip").join(GEOIP_FILE).exists());
+        assert_eq!(a.geoip_remove().unwrap(), off);
+        assert!(!a.has_countries());
+    }
+
+    /// Needs a real database: LACHO_TEST_GEOIP=path/to/dbip-country-lite.mmdb.gz
+    #[tokio::test]
+    #[ignore = "needs LACHO_TEST_GEOIP"]
+    async fn geoip_installs_and_removes() {
+        let gz = std::fs::read(std::env::var("LACHO_TEST_GEOIP").unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let a = Analytics::open(dir.path()).await.unwrap();
+        a.geoip_install(&gz).unwrap();
+        let st = a.geoip_status();
+        assert!(st.enabled);
+        assert_eq!(st.file.as_deref(), Some(GEOIP_FILE));
+        assert!(st.database.unwrap().starts_with("DBIP-Country"));
+        assert_eq!(a.country("8.8.8.8".parse().unwrap()).as_deref(), Some("US"));
+        // Survives a restart: the file is the setting.
+        drop(a);
+        let a = Analytics::open(dir.path()).await.unwrap();
+        assert!(a.geoip_status().enabled);
+        assert!(!a.geoip_remove().unwrap().enabled);
+        assert!(!a.has_countries());
+        assert!(!dir.path().join("geoip").join(GEOIP_FILE).exists());
     }
 
     #[tokio::test]

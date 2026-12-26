@@ -1,6 +1,6 @@
 import { BarChart3, Loader2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
-import { useParams, useSearchParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { v1 } from "@/lib/api";
@@ -18,6 +18,7 @@ type Report = {
   timeseries: Point[];
   breakdowns: Record<string, Row[]>;
   countries: boolean;
+  country_database?: string | null;
   filters: { dimension: string; value: string | null }[];
 };
 
@@ -236,7 +237,13 @@ export function Analytics() {
           report={report}
           tabs={[["country", "Countries"]]}
           onPick={setParam}
-          note={report.countries ? undefined : "Countries need a country database on the server (any .mmdb file in the geoip folder of Lacho's data directory)."}
+          note={
+            !report.countries ? (
+              <>Countries are off on this server. Turn on <Link to="/settings/analytics" className="underline underline-offset-2 hover:text-foreground">Country lookup</Link> in Host settings.</>
+            ) : report.country_database?.startsWith("DBIP") ? (
+              <>IP geolocation by <a href="https://db-ip.com" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">DB-IP</a></>
+            ) : undefined
+          }
         />
         <Breakdown title="Devices" report={report} tabs={[["device", "Devices"], ["browser", "Browsers"], ["os", "Operating systems"]]} onPick={setParam} />
       </div>

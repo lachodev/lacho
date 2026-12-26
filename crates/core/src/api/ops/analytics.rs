@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::accounts::scopes;
 use crate::analytics::Query;
-use crate::api::op::{lenient, op, ApiError, Ctx, Op, Reply};
+use crate::api::op::{lenient, op, ApiError, Ctx, NoInput, Op, Reply};
 use crate::db;
 
 pub fn ops() -> Vec<Op> {
@@ -25,6 +25,20 @@ pub fn ops() -> Vec<Op> {
             "/v1/apps/{app}/analytics",
             "Turn built-in analytics on or off for an app. When on, the edge adds a small script to the app's HTML pages and counts page views at /_lacho/e on the app's own host. No cookies; visitors are counted with a hash that changes every day.",
             update,
+        ),
+        op(
+            "analytics.geoip",
+            Method::GET,
+            "/v1/analytics/geoip",
+            "Country lookup for analytics on this server: whether the DB-IP country database is installed, which database is in use, and when it was built.",
+            geoip,
+        ),
+        op(
+            "analytics.geoip_set",
+            Method::PUT,
+            "/v1/analytics/geoip",
+            "Turn country lookup on or off for the whole server. On downloads DB-IP's free IP to Country Lite database (CC BY 4.0, about 4 MB) into the server's geoip folder and refreshes it monthly; turning it on again fetches the latest edition now. Off deletes it.",
+            geoip_set,
         ),
     ]
 }
@@ -157,6 +171,30 @@ async fn update(ctx: Ctx, input: UpdateInput) -> Result<Reply, ApiError> {
     db::set_app_analytics(&ctx.core.db, &app.app_id, input.enabled).await?;
     ctx.core.reconcile_routes().await?;
     Reply::ok(json!({ "app": app.app_id, "enabled": input.enabled }))
+}
+
+async fn geoip(ctx: Ctx, _: NoInput) -> Result<Reply, ApiError> {
+    super::operator(&ctx)?;
+    Reply::ok(ctx.core.analytics.geoip_status())
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct GeoipInput {
+    enabled: bool,
+}
+
+async fn geoip_set(ctx: Ctx, input: GeoipInput) -> Result<Reply, ApiError> {
+    super::operator(&ctx)?;
+    let status = if input.enabled {
+        ctx.core
+            .analytics
+            .geoip_download()
+            .await
+            .map_err(|e| ApiError::upstream(e.to_string()))?
+    } else {
+        ctx.core.analytics.geoip_remove()?
+    };
+    Reply::ok(status)
 }
 
 #[cfg(test)]
