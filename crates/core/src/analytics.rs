@@ -1087,6 +1087,8 @@ pub struct Totals {
     pub bounce_rate: f64,
     /// Average seconds.
     pub visit_duration: f64,
+    /// Custom events (not page views).
+    pub events: i64,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -1103,6 +1105,78 @@ pub struct Point {
     pub ts: i64,
     pub visitors: i64,
     pub pageviews: i64,
+    /// Visits that started in this bucket, and their bounce rate, average
+    /// duration and page views per visit.
+    pub visits: i64,
+    pub bounce_rate: f64,
+    pub visit_duration: f64,
+    pub views_per_visit: f64,
+}
+
+#[derive(sqlx::FromRow, Serialize)]
+struct SessionRow {
+    id: i64,
+    #[serde(skip)]
+    visitor: i64,
+    start_ts: i64,
+    end_ts: i64,
+    pageviews: i64,
+    events: i64,
+    entry_path: Option<String>,
+    exit_path: Option<String>,
+    source: Option<String>,
+    referrer: Option<String>,
+    utm_medium: Option<String>,
+    utm_campaign: Option<String>,
+    country: Option<String>,
+    device: Option<String>,
+    browser: Option<String>,
+    browser_version: Option<String>,
+    os: Option<String>,
+    os_version: Option<String>,
+}
+
+/// Which visits a sessions list shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKind {
+    All,
+    /// One page view and nothing else.
+    Bounced,
+    /// More than one page view, or an event.
+    Engaged,
+    /// At least one custom event.
+    WithEvents,
+}
+
+impl SessionKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "all" => Self::All,
+            "bounced" => Self::Bounced,
+            "engaged" => Self::Engaged,
+            "events" => Self::WithEvents,
+            _ => return None,
+        })
+    }
+
+    fn sql(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Bounced => " AND s.pageviews <= 1 AND s.events = 0",
+            Self::Engaged => " AND (s.pageviews > 1 OR s.events > 0)",
+            Self::WithEvents => " AND s.events > 0",
+        }
+    }
+}
+
+const BOUNCE: &str = "CASE WHEN s.pageviews <= 1 AND s.events = 0 THEN 1 ELSE 0 END";
+
+fn round(x: f64, places: f64) -> f64 {
+    (x * places).round() / places
+}
+
+fn per(a: f64, b: i64) -> f64 {
+    if b > 0 { a / b as f64 } else { 0.0 }
 }
 
 fn bind_all<'q, O>(
@@ -1123,8 +1197,7 @@ impl Analytics {
         let mut binds = Vec::new();
         let w = q.session_where(from, to, &mut binds);
         let sql = format!(
-            "SELECT COUNT(DISTINCT s.visitor), COUNT(*), \
-             COALESCE(SUM(CASE WHEN s.pageviews <= 1 AND s.events = 0 THEN 1 ELSE 0 END), 0), \
+            "SELECT COUNT(DISTINCT s.visitor), COUNT(*), COALESCE(SUM({BOUNCE}), 0), \
              COALESCE(SUM(s.end_ts - s.start_ts), 0) \
              FROM sessions s WHERE {w}"
         );
@@ -1135,14 +1208,13 @@ impl Analytics {
         let mut binds = Vec::new();
         let w = q.event_where(from, to, &mut binds);
         let sql = format!(
-            "SELECT COUNT(*) FROM events e JOIN sessions s ON s.id = e.session_id \
-             WHERE {w} AND e.name = 'pageview'"
+            "SELECT COALESCE(SUM(CASE WHEN e.name = 'pageview' THEN 1 ELSE 0 END), 0), \
+             COALESCE(SUM(CASE WHEN e.name <> 'pageview' THEN 1 ELSE 0 END), 0) \
+             FROM events e JOIN sessions s ON s.id = e.session_id WHERE {w}"
         );
-        let (pageviews,): (i64,) = bind_all(sqlx::query_as(&sql), &binds)
+        let (pageviews, events): (i64, i64) = bind_all(sqlx::query_as(&sql), &binds)
             .fetch_one(&self.pool)
             .await?;
-        let per = |a: f64, b: i64| if b > 0 { a / b as f64 } else { 0.0 };
-        let round = |x: f64, p: f64| (x * p).round() / p;
         Ok(Totals {
             visitors,
             visits,
@@ -1150,21 +1222,23 @@ impl Analytics {
             views_per_visit: round(per(pageviews as f64, visits), 100.0),
             bounce_rate: round(per(bounces as f64 * 100.0, visits), 1.0),
             visit_duration: round(per(duration as f64, visits), 1.0),
+            events,
         })
     }
 
-    /// Visitors and page views per hour (ranges up to 2 days) or per day.
-    pub async fn timeseries(&self, q: &Query) -> anyhow::Result<(String, Vec<Point>)> {
-        let span = q.to - q.from;
-        let (interval, step) = if span <= 2 * 86_400 {
-            ("hour", 3_600)
-        } else {
-            ("day", 86_400)
-        };
+    /// Hours for ranges up to 2 days, else days; buckets follow `q`'s span
+    /// so a shifted range (the period before) lines up with it.
+    fn interval(q: &Query) -> (&'static str, i64) {
+        if q.to - q.from <= 2 * 86_400 { ("hour", 3_600) } else { ("day", 86_400) }
+    }
+
+    /// Visitors, page views and visit numbers per bucket of `[from, to)`.
+    pub async fn timeseries(&self, q: &Query, from: i64, to: i64) -> anyhow::Result<(String, Vec<Point>)> {
+        let (interval, step) = Self::interval(q);
         let off = q.tz_offset_min * 60;
         let bucket = |col: &str| format!("((({col} + {off}) / {step}) * {step} - {off})");
         let mut binds = Vec::new();
-        let w = q.event_where(q.from, q.to, &mut binds);
+        let w = q.event_where(from, to, &mut binds);
         let sql = format!(
             "SELECT {b} AS t, COUNT(DISTINCT e.visitor), SUM(CASE WHEN e.name = 'pageview' THEN 1 ELSE 0 END) \
              FROM events e JOIN sessions s ON s.id = e.session_id WHERE {w} GROUP BY t",
@@ -1173,17 +1247,33 @@ impl Analytics {
         let rows: Vec<(i64, i64, i64)> = bind_all(sqlx::query_as(&sql), &binds)
             .fetch_all(&self.pool)
             .await?;
-        let found: HashMap<i64, (i64, i64)> =
-            rows.into_iter().map(|(t, v, p)| (t, (v, p))).collect();
-        let start = (q.from + off).div_euclid(step) * step - off;
+        let seen: HashMap<i64, (i64, i64)> = rows.into_iter().map(|(t, v, p)| (t, (v, p))).collect();
+        let mut binds = Vec::new();
+        let w = q.session_where(from, to, &mut binds);
+        let sql = format!(
+            "SELECT {b} AS t, COUNT(*), COALESCE(SUM({BOUNCE}), 0), COALESCE(SUM(s.end_ts - s.start_ts), 0), \
+             COALESCE(SUM(s.pageviews), 0) FROM sessions s WHERE {w} GROUP BY t",
+            b = bucket("s.start_ts")
+        );
+        let rows: Vec<(i64, i64, i64, i64, i64)> = bind_all(sqlx::query_as(&sql), &binds)
+            .fetch_all(&self.pool)
+            .await?;
+        let visits: HashMap<i64, (i64, i64, i64, i64)> =
+            rows.into_iter().map(|(t, n, b, d, p)| (t, (n, b, d, p))).collect();
+        let start = (from + off).div_euclid(step) * step - off;
         let mut points = Vec::new();
         let mut t = start;
-        while t < q.to && points.len() < 2_000 {
-            let (visitors, pageviews) = found.get(&t).copied().unwrap_or((0, 0));
+        while t < to && points.len() < 2_000 {
+            let (visitors, pageviews) = seen.get(&t).copied().unwrap_or((0, 0));
+            let (n, bounces, duration, views) = visits.get(&t).copied().unwrap_or((0, 0, 0, 0));
             points.push(Point {
                 ts: t,
                 visitors,
                 pageviews,
+                visits: n,
+                bounce_rate: round(per(bounces as f64 * 100.0, n), 1.0),
+                visit_duration: round(per(duration as f64, n), 1.0),
+                views_per_visit: round(per(views as f64, n), 100.0),
             });
             t += step;
         }
@@ -1246,14 +1336,160 @@ impl Analytics {
         Ok(n)
     }
 
-    /// Everything the dashboard shows, in one answer.
-    pub async fn report(&self, q: &Query, now: i64) -> anyhow::Result<Value> {
+    /// Visitors in the last 30 minutes, and per minute (oldest first).
+    pub async fn live(&self, app_id: &str, now: i64) -> anyhow::Result<Value> {
+        let since = now - 30 * 60;
+        let (visitors,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(DISTINCT visitor) FROM events WHERE app_id = ? AND ts >= ?",
+        )
+        .bind(app_id)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?;
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT (ts - ?) / 60 AS m, COUNT(DISTINCT visitor) FROM events \
+             WHERE app_id = ? AND ts >= ? GROUP BY m",
+        )
+        .bind(since)
+        .bind(app_id)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut minutes = [0i64; 30];
+        for (m, n) in rows {
+            if let Some(slot) = usize::try_from(m).ok().and_then(|m| minutes.get_mut(m)) {
+                *slot = n;
+            }
+        }
+        Ok(json!({ "visitors": visitors, "minutes": minutes }))
+    }
+
+    /// Visits newest first, each with the pages and events in it. `before` is
+    /// the `cursor` of the previous page.
+    pub async fn sessions(
+        &self,
+        q: &Query,
+        kind: SessionKind,
+        before: Option<(i64, i64)>,
+        limit: i64,
+    ) -> anyhow::Result<Value> {
+        let limit = limit.clamp(1, 200);
+        let mut binds = Vec::new();
+        let w = q.session_where(q.from, q.to, &mut binds);
+        let sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM({BOUNCE}), 0), \
+             COALESCE(SUM(CASE WHEN s.pageviews > 1 OR s.events > 0 THEN 1 ELSE 0 END), 0), \
+             COALESCE(SUM(CASE WHEN s.events > 0 THEN 1 ELSE 0 END), 0) FROM sessions s WHERE {w}"
+        );
+        let (all, bounced, engaged, with_events): (i64, i64, i64, i64) =
+            bind_all(sqlx::query_as(&sql), &binds).fetch_one(&self.pool).await?;
+        let mut w = format!("{w}{}", kind.sql());
+        if let Some((ts, id)) = before {
+            w.push_str(" AND (s.start_ts < ? OR (s.start_ts = ? AND s.id < ?))");
+            binds.extend([Bind::I(ts), Bind::I(ts), Bind::I(id)]);
+        }
+        let sql = format!(
+            "SELECT s.id, s.visitor, s.start_ts, s.end_ts, s.pageviews, s.events, \
+             s.entry_path, s.exit_path, s.source, s.referrer, s.utm_medium, s.utm_campaign, \
+             s.country, s.device, s.browser, s.browser_version, s.os, s.os_version \
+             FROM sessions s WHERE {w} ORDER BY s.start_ts DESC, s.id DESC LIMIT {}",
+            limit + 1
+        );
+        let mut rows: Vec<SessionRow> = bind_all(sqlx::query_as(&sql), &binds)
+            .fetch_all(&self.pool)
+            .await?;
+        let more = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
+        // The pages and events of these visits, in order; at most 100 each.
+        let mut steps: HashMap<i64, Vec<Value>> = HashMap::new();
+        if !rows.is_empty() {
+            let ids = rows.iter().map(|r| r.id.to_string()).collect::<Vec<_>>().join(",");
+            let found: Vec<(i64, i64, String, String, Option<String>)> = sqlx::query_as(&format!(
+                "SELECT session_id, ts, name, path, props FROM events \
+                 WHERE session_id IN ({ids}) ORDER BY session_id, ts, rowid"
+            ))
+            .fetch_all(&self.pool)
+            .await?;
+            for (sid, ts, name, path, props) in found {
+                let list = steps.entry(sid).or_default();
+                if list.len() < 100 {
+                    let props = props.and_then(|p| serde_json::from_str::<Value>(&p).ok());
+                    list.push(json!({ "ts": ts, "name": name, "path": path, "props": props }));
+                }
+            }
+        }
+        let cursor = more.then(|| rows.last().map(|r| format!("{}:{}", r.start_ts, r.id))).flatten();
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                let mut v = json!(r);
+                v["start"] = json!(r.start_ts);
+                v["end"] = json!(r.end_ts);
+                v["entry"] = json!(r.entry_path);
+                v["exit"] = json!(r.exit_path);
+                // A string: the hash does not fit a JavaScript number.
+                v["visitor"] = json!(r.visitor.to_string());
+                v["steps"] = json!(steps.remove(&r.id).unwrap_or_default());
+                for k in ["start_ts", "end_ts", "entry_path", "exit_path"] {
+                    v.as_object_mut().unwrap().remove(k);
+                }
+                v
+            })
+            .collect();
+        Ok(json!({
+            "counts": { "all": all, "bounced": bounced, "engaged": engaged, "events": with_events },
+            "items": items,
+            "cursor": cursor,
+        }))
+    }
+
+    /// Custom events newest first, with the visit they belong to.
+    pub async fn recent_events(&self, q: &Query, limit: i64) -> anyhow::Result<Vec<Value>> {
+        let limit = limit.clamp(1, 200);
+        let mut binds = Vec::new();
+        let w = q.event_where(q.from, q.to, &mut binds);
+        let sql = format!(
+            "SELECT e.ts, e.name, e.path, e.props, s.id, s.visitor, s.country, s.device, s.browser, s.os \
+             FROM events e JOIN sessions s ON s.id = e.session_id \
+             WHERE {w} AND e.name <> 'pageview' ORDER BY e.ts DESC, e.rowid DESC LIMIT {limit}"
+        );
+        type EventRow = (
+            i64, String, String, Option<String>, i64, i64,
+            Option<String>, Option<String>, Option<String>, Option<String>,
+        );
+        let rows: Vec<EventRow> = bind_all(sqlx::query_as(&sql), &binds).fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "ts": r.0,
+                    "name": r.1,
+                    "path": r.2,
+                    "props": r.3.and_then(|p| serde_json::from_str::<Value>(&p).ok()),
+                    "session": r.4,
+                    "visitor": r.5.to_string(),
+                    "country": r.6,
+                    "device": r.7,
+                    "browser": r.8,
+                    "os": r.9,
+                })
+            })
+            .collect())
+    }
+
+    /// Everything the dashboard shows, in one answer. `dims` limits the
+    /// breakdowns (all of them when `None`).
+    pub async fn report(&self, q: &Query, now: i64, dims: Option<&[String]>) -> anyhow::Result<Value> {
         let span = q.to - q.from;
         let current = self.totals(q, q.from, q.to).await?;
         let previous = self.totals(q, q.from - span, q.from).await?;
-        let (interval, points) = self.timeseries(q).await?;
+        let (interval, points) = self.timeseries(q, q.from, q.to).await?;
+        let (_, before) = self.timeseries(q, q.from - span, q.from).await?;
         let mut breakdowns = serde_json::Map::new();
         for dim in DIMENSIONS {
+            if dims.is_some_and(|d| !d.iter().any(|x| x == dim)) {
+                continue;
+            }
             breakdowns.insert(dim.to_string(), json!(self.breakdown(q, dim).await?));
         }
         Ok(json!({
@@ -1264,6 +1500,8 @@ impl Analytics {
             "previous": previous,
             "interval": interval,
             "timeseries": points,
+            "previous_timeseries": before,
+            "live": self.live(&q.app_id, now).await?,
             "breakdowns": breakdowns,
             "countries": self.has_countries(),
             "country_database": self.geo().map(|g| g.reader.metadata.database_type.clone()),
@@ -1493,6 +1731,7 @@ mod tests {
         assert_eq!(t.pageviews, 5);
         assert_eq!(t.bounce_rate, 50.0, "visitor 3 and visitor 1's second visit bounced");
         assert_eq!(t.visit_duration, 25.0, "(90 + 10 + 0 + 0) / 4");
+        assert_eq!(t.events, 1, "the signup");
 
         let pages = a.breakdown(&q, "page").await.unwrap();
         assert_eq!(
@@ -1528,17 +1767,71 @@ mod tests {
         d.filters = vec![("source".into(), "".into())];
         assert_eq!(a.totals(&d, d.from, d.to).await.unwrap().visits, 3);
 
-        let (interval, points) = a.timeseries(&q).await.unwrap();
+        let (interval, points) = a.timeseries(&q, q.from, q.to).await.unwrap();
         assert_eq!(interval, "hour");
         assert_eq!(points.len(), 24);
         assert_eq!(points[0].pageviews, 5, "the return visit at minute 32 is in the first hour");
         assert_eq!(points[0].visitors, 3);
         assert_eq!(points[0].ts, t0);
+        assert_eq!(points[0].visits, 4);
+        assert_eq!(points[0].bounce_rate, 50.0);
+        assert_eq!(points[0].visit_duration, 25.0);
+        assert_eq!(points[0].views_per_visit, 1.25);
+        assert_eq!(points[1].visits, 0);
 
-        let report = a.report(&q, t0 + 120).await.unwrap();
+        let report = a.report(&q, t0 + 120, None).await.unwrap();
         assert_eq!(report["realtime"], 3);
         assert_eq!(report["totals"]["visitors"], 3);
         assert_eq!(report["previous"]["visitors"], 0);
+        let before = report["previous_timeseries"].as_array().unwrap();
+        assert_eq!(before.len(), 24);
+        assert_eq!(before[0]["ts"], t0 - 86_400);
+        assert!(before.iter().all(|p| p["visitors"] == 0));
+        // Live at t0 + 120: the window starts 28 minutes before t0.
+        assert_eq!(report["live"]["visitors"], 3);
+        let minutes = report["live"]["minutes"].as_array().unwrap();
+        assert_eq!(minutes.len(), 30);
+        assert_eq!((minutes[27].clone(), minutes[28].clone(), minutes[29].clone()), (json!(0), json!(1), json!(1)));
+        let only = a.report(&q, t0, Some(&["page".to_string()])).await.unwrap();
+        assert_eq!(only["breakdowns"].as_object().unwrap().len(), 1);
+
+        // Sessions, newest first, with their steps in order.
+        let list = a.sessions(&q, SessionKind::All, None, 50).await.unwrap();
+        assert_eq!(list["counts"], json!({"all": 4, "bounced": 2, "engaged": 2, "events": 1}));
+        let items = list["items"].as_array().unwrap();
+        let starts: Vec<_> = items.iter().map(|i| i["start"].as_i64().unwrap() - t0).collect();
+        assert_eq!(starts, vec![90 + 31 * 60, 120, 60, 0]);
+        let first = &items[3];
+        assert_eq!(first["source"], "Google");
+        assert_eq!(first["end"].as_i64().unwrap() - t0, 90);
+        assert_eq!(first["entry"], "/");
+        assert_eq!(first["exit"], "/pricing");
+        assert!(first["visitor"].is_string());
+        let paths: Vec<_> = first["steps"].as_array().unwrap().iter().map(|s| s["path"].clone()).collect();
+        assert_eq!(paths, vec![json!("/"), json!("/pricing")]);
+        let names: Vec<_> = items[2]["steps"].as_array().unwrap().iter().map(|s| s["name"].clone()).collect();
+        assert_eq!(names, vec![json!("pageview"), json!("signup")]);
+        assert!(list["cursor"].is_null());
+        // Two pages of two.
+        let one = a.sessions(&q, SessionKind::All, None, 2).await.unwrap();
+        let cursor = one["cursor"].as_str().unwrap().to_string();
+        let (ts, id) = cursor.split_once(':').unwrap();
+        let two = a.sessions(&q, SessionKind::All, Some((ts.parse().unwrap(), id.parse().unwrap())), 2).await.unwrap();
+        let ids = |v: &Value| v["items"].as_array().unwrap().iter().map(|i| i["id"].as_i64().unwrap()).collect::<Vec<_>>();
+        let all_ids: Vec<_> = ids(&one).into_iter().chain(ids(&two)).collect();
+        assert_eq!(all_ids, ids(&list));
+        assert!(two["cursor"].is_null());
+        let bounced = a.sessions(&q, SessionKind::Bounced, None, 50).await.unwrap();
+        assert_eq!(bounced["items"].as_array().unwrap().len(), 2);
+        let with = a.sessions(&q, SessionKind::WithEvents, None, 50).await.unwrap();
+        assert_eq!(with["items"].as_array().unwrap().len(), 1);
+        let google = a.sessions(&g, SessionKind::All, None, 50).await.unwrap();
+        assert_eq!(google["items"].as_array().unwrap().len(), 1);
+        assert_eq!(google["counts"]["all"], 1);
+
+        let recent = a.recent_events(&q, 50).await.unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!((recent[0]["name"].clone(), recent[0]["path"].clone()), (json!("signup"), json!("/pricing")));
 
         a.forget_app("site").await.unwrap();
         assert_eq!(a.totals(&q, q.from, q.to).await.unwrap().visits, 0);

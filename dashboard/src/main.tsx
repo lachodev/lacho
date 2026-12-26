@@ -46,7 +46,7 @@ function Gate() {
         <Route path="/apps/new" element={<NewApp />} />
         <Route path="/apps/:appId" element={<AppLayout />}>
           <Route index element={<Overview />} />
-          <Route path="analytics" element={<Analytics />} />
+          <Route path="analytics/*" element={<Analytics />} />
           <Route path="deployments" element={<Deployments />} />
           <Route path="logs" element={<Logs />} />
           <Route path="env" element={<Environment />} />

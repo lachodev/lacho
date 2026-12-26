@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::accounts::scopes;
-use crate::analytics::Query;
+use crate::analytics::{Query, SessionKind};
 use crate::api::op::{lenient, op, ApiError, Ctx, NoInput, Op, Reply};
 use crate::db;
 
@@ -18,6 +18,20 @@ pub fn ops() -> Vec<Op> {
             "/v1/apps/{app}/analytics",
             "Web analytics for an app: visitors, visits, page views, bounce rate and visit duration against the period before, a time series, and the top pages, entry and exit pages, sources, referrers, UTM tags, countries, devices, browsers and their versions, operating systems (with iOS and Android versions) and custom events. period is today, 24h, 7d (default), 30d, month, 12m or all; or give from and to as Unix seconds. Filter by any dimension (page, entry, exit, source, referrer, utm_medium, utm_campaign, country, device, browser, browser_version, os, os_version, event); the value (none) matches visits without one, such as Direct for source.",
             get,
+        ),
+        op(
+            "analytics.sessions",
+            Method::GET,
+            "/v1/apps/{app}/analytics/sessions",
+            "Visits newest first, each with its pages and events in order, source, country, device, browser and OS. Same period and filters as analytics.get. kind is all, bounced, engaged or events; counts has the size of each. Pass cursor back as before for the next page. visitor is a hash that changes every day, never a person.",
+            sessions,
+        ),
+        op(
+            "analytics.events",
+            Method::GET,
+            "/v1/apps/{app}/analytics/events",
+            "Custom events (sent with lacho.track) newest first, with their properties and the visit they belong to. Same period and filters as analytics.get.",
+            events,
         ),
         op(
             "analytics.update",
@@ -45,6 +59,40 @@ pub fn ops() -> Vec<Op> {
 
 #[derive(Deserialize, JsonSchema)]
 struct GetInput {
+    #[serde(flatten)]
+    range: RangeInput,
+    /// Rows per breakdown, 1 to 1000. Default 10.
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
+    limit: Option<i64>,
+    /// Only these breakdowns, comma separated (for example page,entry,exit). Default all.
+    dims: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct SessionsInput {
+    #[serde(flatten)]
+    range: RangeInput,
+    /// all (default), bounced, engaged (more than one page or an event) or events.
+    kind: Option<String>,
+    /// The cursor of the previous page.
+    before: Option<String>,
+    /// Visits per page, 1 to 200. Default 50.
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct EventsInput {
+    #[serde(flatten)]
+    range: RangeInput,
+    /// 1 to 200. Default 50.
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
+    limit: Option<i64>,
+}
+
+/// The app, the period and the filters; shared by the analytics reads.
+#[derive(Deserialize, JsonSchema)]
+struct RangeInput {
     app: String,
     period: Option<String>,
     #[serde(default, deserialize_with = "lenient::opt_i64")]
@@ -54,9 +102,6 @@ struct GetInput {
     /// Minutes east of UTC for days and hours (the browser's -getTimezoneOffset()).
     #[serde(default, deserialize_with = "lenient::opt_i64")]
     tz_offset: Option<i64>,
-    /// Rows per breakdown, 1 to 1000. Default 10.
-    #[serde(default, deserialize_with = "lenient::opt_i64")]
-    limit: Option<i64>,
     page: Option<String>,
     entry: Option<String>,
     exit: Option<String>,
@@ -98,7 +143,8 @@ fn range(period: &str, now: i64, tz_offset_min: i64) -> Option<(i64, i64)> {
     })
 }
 
-async fn get(ctx: Ctx, input: GetInput) -> Result<Reply, ApiError> {
+/// The app's id and the query `input` describes.
+async fn query(ctx: &Ctx, input: RangeInput) -> Result<(String, Query, i64), ApiError> {
     let app = ctx.app(&input.app, scopes::APPS_READ).await?;
     let now = chrono::Utc::now().timestamp();
     let tz = input.tz_offset.unwrap_or(0).clamp(-14 * 60, 14 * 60);
@@ -151,17 +197,64 @@ async fn get(ctx: Ctx, input: GetInput) -> Result<Reply, ApiError> {
         to,
         tz_offset_min: tz,
         filters,
-        limit: input.limit.unwrap_or(10),
+        limit: 10,
     };
-    let mut report = ctx.core.analytics.report(&q, now).await?;
-    report["app"] = json!(app.app_id);
-    report["enabled"] = json!(db::app_analytics(&ctx.core.db, &app.app_id).await?);
-    report["filters"] = json!(q
+    Ok((app.app_id, q, now))
+}
+
+fn filters_json(q: &Query) -> serde_json::Value {
+    json!(q
         .filters
         .iter()
         .map(|(d, v)| json!({ "dimension": d, "value": if v.is_empty() { None } else { Some(v) } }))
-        .collect::<Vec<_>>());
+        .collect::<Vec<_>>())
+}
+
+async fn get(ctx: Ctx, input: GetInput) -> Result<Reply, ApiError> {
+    let (app_id, mut q, now) = query(&ctx, input.range).await?;
+    q.limit = input.limit.unwrap_or(10);
+    let dims: Option<Vec<String>> = input
+        .dims
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| d.split(',').map(|x| x.trim().to_string()).collect());
+    let mut report = ctx.core.analytics.report(&q, now, dims.as_deref()).await?;
+    report["app"] = json!(app_id);
+    report["enabled"] = json!(db::app_analytics(&ctx.core.db, &app_id).await?);
+    report["filters"] = filters_json(&q);
     Reply::ok(report)
+}
+
+async fn sessions(ctx: Ctx, input: SessionsInput) -> Result<Reply, ApiError> {
+    let kind = match input.kind.as_deref().filter(|k| !k.is_empty()) {
+        None => SessionKind::All,
+        Some(k) => SessionKind::parse(k).ok_or_else(|| {
+            ApiError::bad_request(format!("unknown kind `{k}`: use all, bounced, engaged or events"))
+        })?,
+    };
+    let before = match input.before.as_deref().filter(|b| !b.is_empty()) {
+        None => None,
+        Some(b) => Some(
+            b.split_once(':')
+                .and_then(|(t, i)| Some((t.parse().ok()?, i.parse().ok()?)))
+                .ok_or_else(|| ApiError::bad_request("before is the cursor of the previous page"))?,
+        ),
+    };
+    let (_, q, _) = query(&ctx, input.range).await?;
+    let mut out = ctx
+        .core
+        .analytics
+        .sessions(&q, kind, before, input.limit.unwrap_or(50))
+        .await?;
+    out["from"] = json!(q.from);
+    out["to"] = json!(q.to);
+    out["filters"] = filters_json(&q);
+    Reply::ok(out)
+}
+
+async fn events(ctx: Ctx, input: EventsInput) -> Result<Reply, ApiError> {
+    let (_, q, _) = query(&ctx, input.range).await?;
+    let items = ctx.core.analytics.recent_events(&q, input.limit.unwrap_or(50)).await?;
+    Reply::ok(json!({ "items": items, "filters": filters_json(&q) }))
 }
 
 #[derive(Deserialize, JsonSchema)]
