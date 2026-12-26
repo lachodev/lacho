@@ -32,6 +32,8 @@ pub struct Core {
     platform_key: Arc<RwLock<String>>,
     pub runtime: Runtime,
     pub edge: EdgeState,
+    /// Built-in web analytics (`{data_dir}/analytics.db`).
+    pub analytics: crate::analytics::Analytics,
     pub dns: Arc<dyn DnsChecker>,
     pub certs: Arc<dyn CertIssuer>,
     pub builder: Arc<dyn Builder>,
@@ -83,7 +85,9 @@ impl Core {
             dns01,
         )?;
         let platform_key = Arc::new(RwLock::new(config.platform_key.clone()));
+        let analytics = crate::analytics::Analytics::open(&config.data_dir).await?;
         let core = Core {
+            analytics,
             dns: Arc::new(HickoryDnsChecker::new(&config.dns_nameservers)),
             db,
             config: Arc::new(config),
@@ -397,13 +401,16 @@ impl Core {
                 });
             }
         }
+        let with_analytics = db::apps_with_analytics(&self.db).await?;
         let mut sites: HashMap<String, Arc<Site>> = HashMap::new();
         let mut routes = Vec::with_capacity(rows.len());
         for row in rows {
             let site = match sites.get(&row.app_id) {
                 Some(s) => s.clone(),
                 None => {
-                    let s = Arc::new(self.site(&row.app_id, row.static_routes));
+                    let mut site = self.site(&row.app_id, row.static_routes);
+                    site.analytics = with_analytics.contains(&row.app_id);
+                    let s = Arc::new(site);
                     sites.insert(row.app_id.clone(), s.clone());
                     s
                 }
@@ -444,6 +451,7 @@ impl Core {
             not_found: manifest
                 .not_found
                 .map(|p| format!("/{}", p.trim_start_matches('/'))),
+            analytics: false,
         }
     }
 

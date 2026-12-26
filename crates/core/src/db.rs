@@ -331,6 +331,31 @@ pub async fn list_routing_snapshot(pool: &SqlitePool) -> anyhow::Result<Vec<Rout
         .collect())
 }
 
+/// Apps with built-in analytics on.
+pub async fn apps_with_analytics(pool: &SqlitePool) -> anyhow::Result<std::collections::HashSet<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT app_id FROM apps WHERE analytics = 1")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+pub async fn app_analytics(pool: &SqlitePool, app_id: &str) -> anyhow::Result<bool> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT analytics FROM apps WHERE app_id = ?")
+        .bind(app_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.is_some_and(|r| r.0 != 0))
+}
+
+pub async fn set_app_analytics(pool: &SqlitePool, app_id: &str, on: bool) -> anyhow::Result<()> {
+    sqlx::query("UPDATE apps SET analytics = ? WHERE app_id = ?")
+        .bind(on as i64)
+        .bind(app_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteRow {
     pub host: String,

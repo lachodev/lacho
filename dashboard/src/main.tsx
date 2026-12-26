@@ -8,6 +8,7 @@ import { Addons, AppLayout, Deployments, Domains, Environment, Keys, Logs, Overv
 import { Apps } from "@/pages/apps";
 import { Host, HostBackups, HostConfig, HostOverview, HostPlugins, HostRuntimes } from "@/pages/host";
 import { NewApp } from "@/pages/new-app";
+import { Analytics } from "@/pages/analytics";
 import { OrgAgent, OrgSettings, OrgUsers } from "@/pages/organization";
 
 function Gate() {
@@ -44,6 +45,7 @@ function Gate() {
         <Route path="/apps/new" element={<NewApp />} />
         <Route path="/apps/:appId" element={<AppLayout />}>
           <Route index element={<Overview />} />
+          <Route path="analytics" element={<Analytics />} />
           <Route path="deployments" element={<Deployments />} />
           <Route path="logs" element={<Logs />} />
           <Route path="env" element={<Environment />} />

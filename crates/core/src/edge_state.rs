@@ -35,6 +35,8 @@ pub struct Site {
     pub guest_prefixes: Vec<String>,
     /// File under `static_dir` served with 404 for misses.
     pub not_found: Option<String>,
+    /// Built-in analytics: the edge adds the tracker to HTML and takes `/_lacho/e`.
+    pub analytics: bool,
 }
 
 #[derive(Clone, Debug)]

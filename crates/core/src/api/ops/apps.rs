@@ -571,6 +571,9 @@ async fn delete(ctx: Ctx, input: AppRef) -> Result<Reply, ApiError> {
     remove_runtime(&ctx, &app).await?;
     let _ = tokio::fs::remove_dir_all(ctx.core.work_dir(&app.org_id, &app.app_id)).await;
     db::delete_app(&ctx.core.db, &app.org_id, &app.app_id).await?;
+    if let Err(e) = ctx.core.analytics.forget_app(&app.app_id).await {
+        tracing::warn!(app = %app.app_id, "analytics: could not delete data: {e}");
+    }
     ctx.core.reconcile_routes().await?;
     Reply::done()
 }

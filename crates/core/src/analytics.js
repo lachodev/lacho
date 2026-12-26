@@ -1,0 +1,56 @@
+/* Lacho analytics. No cookies, nothing stored in the browser. */
+(function () {
+  var w = window, d = document, l = location, n = navigator;
+  if (w.__lachoAnalytics || n.webdriver) return;
+  w.__lachoAnalytics = 1;
+  var endpoint = "/_lacho/e", last = null;
+
+  function send(name, extra) {
+    var body = { n: name, u: l.href, r: d.referrer || null, w: w.innerWidth };
+    if (extra) body.p = extra;
+    var data = JSON.stringify(body);
+    try {
+      if (n.sendBeacon && n.sendBeacon(endpoint, data)) return;
+    } catch (e) {}
+    try {
+      fetch(endpoint, { method: "POST", body: data, keepalive: true }).catch(function () {});
+    } catch (e) {}
+  }
+
+  function pageview() {
+    var here = l.pathname + l.search;
+    if (here === last) return;
+    last = here;
+    send("pageview");
+  }
+
+  var push = history.pushState;
+  if (push) {
+    history.pushState = function () {
+      var out = push.apply(this, arguments);
+      pageview();
+      return out;
+    };
+    w.addEventListener("popstate", pageview);
+  }
+
+  d.addEventListener("visibilitychange", function () {
+    if (d.visibilityState === "hidden") send("leave");
+  });
+
+  /* lacho.track("signup", { plan: "pro" }) */
+  w.lacho = w.lacho || {};
+  w.lacho.track = function (name, props) {
+    send(String(name), props && typeof props === "object" ? props : null);
+  };
+
+  if (d.visibilityState === "prerender") {
+    d.addEventListener("visibilitychange", function once() {
+      if (d.visibilityState === "prerender") return;
+      d.removeEventListener("visibilitychange", once);
+      pageview();
+    });
+  } else {
+    pageview();
+  }
+})();

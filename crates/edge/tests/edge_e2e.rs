@@ -661,3 +661,108 @@ async fn axum_app_with_addons_serves_concurrent_requests() {
         "one instance served them all"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn analytics_tracks_pages_without_cookies() {
+    let e = start(false).await;
+    let org = e.org().await;
+    let site = e.project(
+        "stats",
+        &[
+            ("dist/index.html", b"<html><head><title>x</title></head><body>home</body></html>"),
+            ("dist/a.js", b"console.log(1)"),
+            ("lacho.json", br#"{"spa": true}"#),
+        ],
+    );
+    e.deploy(&org, "stats", &site).await;
+    let host = "stats.lacho.test";
+
+    // Off: pages are untouched and /_lacho/ belongs to the app.
+    assert!(!e.get(host, "/", &[]).await.text().contains("/_lacho/a.js"));
+    let r = e.send(reqwest::Method::POST, host, "/_lacho/e", &[], Some(json!({}))).await;
+    assert_eq!(r.status, 404);
+
+    let on = e
+        .api(
+            reqwest::Method::PATCH,
+            "/v1/apps/stats/analytics",
+            Some(json!({ "enabled": true })),
+        )
+        .await;
+    assert_eq!(on["enabled"], true);
+
+    let r = e.get(host, "/", &[("accept-encoding", "br, gzip")]).await;
+    assert_eq!(r.status, 200);
+    assert!(
+        r.text().contains("<script defer src=\"/_lacho/a.js\"></script></head>"),
+        "{}",
+        r.text()
+    );
+    assert_eq!(r.header("content-encoding"), "", "edited HTML goes out plain");
+    assert!(r.headers.get("set-cookie").is_none());
+    let etag = r.header("etag").to_string();
+    let r = e.get(host, "/", &[("if-none-match", &etag)]).await;
+    assert_eq!(r.status, 304);
+    assert!(e.get(host, "/deep/link", &[]).await.text().contains("/_lacho/a.js"), "SPA fallback too");
+    assert_eq!(e.get(host, "/a.js", &[]).await.text(), "console.log(1)", "only HTML changes");
+
+    let r = e.get(host, "/_lacho/a.js", &[]).await;
+    assert_eq!(r.status, 200);
+    assert!(r.header("content-type").starts_with("text/javascript"));
+    assert!(r.text().contains("/_lacho/e"));
+
+    let safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15";
+    for (path, referrer) in [("/", "https://news.ycombinator.com/item?id=1"), ("/pricing", "")] {
+        let r = e
+            .send(
+                reqwest::Method::POST,
+                host,
+                "/_lacho/e",
+                &[("user-agent", safari)],
+                Some(json!({ "n": "pageview", "u": format!("https://{host}{path}"), "r": referrer, "w": 1440 })),
+            )
+            .await;
+        assert_eq!(r.status, 202);
+    }
+    let r = e
+        .send(
+            reqwest::Method::POST,
+            host,
+            "/_lacho/e",
+            &[("user-agent", "Googlebot/2.1")],
+            Some(json!({ "n": "pageview", "u": format!("https://{host}/") })),
+        )
+        .await;
+    assert_eq!(r.status, 202, "bots get the same answer, and are not counted");
+    e.core.analytics.flush().await;
+
+    let report = e
+        .api(reqwest::Method::GET, "/v1/apps/stats/analytics?period=today", None)
+        .await;
+    assert_eq!(report["enabled"], true);
+    assert_eq!(report["totals"]["visitors"], 1, "{report}");
+    assert_eq!(report["totals"]["visits"], 1);
+    assert_eq!(report["totals"]["pageviews"], 2);
+    assert_eq!(report["realtime"], 1);
+    assert_eq!(report["breakdowns"]["source"][0]["value"], "Hacker News");
+    assert_eq!(report["breakdowns"]["browser"][0]["value"], "Safari");
+    assert_eq!(report["breakdowns"]["device"][0]["value"], "Desktop");
+    assert_eq!(report["breakdowns"]["page"].as_array().unwrap().len(), 2);
+    let filtered = e
+        .api(
+            reqwest::Method::GET,
+            "/v1/apps/stats/analytics?period=today&page=/pricing",
+            None,
+        )
+        .await;
+    assert_eq!(filtered["totals"]["pageviews"], 1);
+    assert_eq!(filtered["filters"][0]["dimension"], "page");
+
+    e.api(
+        reqwest::Method::PATCH,
+        "/v1/apps/stats/analytics",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert!(!e.get(host, "/", &[]).await.text().contains("/_lacho/a.js"));
+}

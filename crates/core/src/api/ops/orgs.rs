@@ -245,6 +245,11 @@ async fn delete(ctx: Ctx, input: OrgRef) -> Result<Reply, ApiError> {
         super::apps::remove_runtime(&ctx, app).await?;
     }
     db::delete_org(&ctx.core.db, &input.org).await?;
+    for app in &apps {
+        if let Err(e) = ctx.core.analytics.forget_app(&app.app_id).await {
+            tracing::warn!(app = %app.app_id, "analytics: could not delete data: {e}");
+        }
+    }
     let _ = limits::delete(&ctx.core.db, Scope::Org, &input.org).await;
     ctx.core.reconcile_routes().await?;
     Reply::done()

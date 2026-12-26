@@ -1,0 +1,178 @@
+//! Built-in web analytics: turn it on per app, and read the numbers.
+
+use axum::http::Method;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::accounts::scopes;
+use crate::analytics::Query;
+use crate::api::op::{lenient, op, ApiError, Ctx, Op, Reply};
+use crate::db;
+
+pub fn ops() -> Vec<Op> {
+    vec![
+        op(
+            "analytics.get",
+            Method::GET,
+            "/v1/apps/{app}/analytics",
+            "Web analytics for an app: visitors, visits, page views, bounce rate and visit duration against the period before, a time series, and the top pages, entry and exit pages, sources, referrers, UTM tags, countries, devices, browsers, operating systems and custom events. period is today, 24h, 7d (default), 30d, month, 12m or all; or give from and to as Unix seconds. Filter by any dimension (page, entry, exit, source, referrer, utm_medium, utm_campaign, country, device, browser, os, event); the value (none) matches visits without one, such as Direct for source.",
+            get,
+        ),
+        op(
+            "analytics.update",
+            Method::PATCH,
+            "/v1/apps/{app}/analytics",
+            "Turn built-in analytics on or off for an app. When on, the edge adds a small script to the app's HTML pages and counts page views at /_lacho/e on the app's own host. No cookies; visitors are counted with a hash that changes every day.",
+            update,
+        ),
+    ]
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct GetInput {
+    app: String,
+    period: Option<String>,
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
+    from: Option<i64>,
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
+    to: Option<i64>,
+    /// Minutes east of UTC for days and hours (the browser's -getTimezoneOffset()).
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
+    tz_offset: Option<i64>,
+    /// Rows per breakdown, 1 to 1000. Default 10.
+    #[serde(default, deserialize_with = "lenient::opt_i64")]
+    limit: Option<i64>,
+    page: Option<String>,
+    entry: Option<String>,
+    exit: Option<String>,
+    source: Option<String>,
+    referrer: Option<String>,
+    utm_medium: Option<String>,
+    utm_campaign: Option<String>,
+    country: Option<String>,
+    device: Option<String>,
+    browser: Option<String>,
+    os: Option<String>,
+    event: Option<String>,
+}
+
+/// `[from, to)` for a named period, in the viewer's time zone.
+fn range(period: &str, now: i64, tz_offset_min: i64) -> Option<(i64, i64)> {
+    let off = tz_offset_min * 60;
+    let day_start = (now + off).div_euclid(86_400) * 86_400 - off;
+    Some(match period {
+        "today" => (day_start, day_start + 86_400),
+        "24h" => (now - 86_400, now),
+        "7d" => (day_start - 6 * 86_400, day_start + 86_400),
+        "30d" => (day_start - 29 * 86_400, day_start + 86_400),
+        "month" => {
+            let local = chrono::DateTime::from_timestamp(now + off, 0)?.date_naive();
+            let first = chrono::NaiveDate::from_ymd_opt(
+                chrono::Datelike::year(&local),
+                chrono::Datelike::month(&local),
+                1,
+            )?;
+            let start = first.and_hms_opt(0, 0, 0)?.and_utc().timestamp() - off;
+            (start, day_start + 86_400)
+        }
+        "12m" => (day_start - 364 * 86_400, day_start + 86_400),
+        "all" => (0, day_start + 86_400),
+        _ => return None,
+    })
+}
+
+async fn get(ctx: Ctx, input: GetInput) -> Result<Reply, ApiError> {
+    let app = ctx.app(&input.app, scopes::APPS_READ).await?;
+    let now = chrono::Utc::now().timestamp();
+    let tz = input.tz_offset.unwrap_or(0).clamp(-14 * 60, 14 * 60);
+    let (mut from, mut to) = match (input.from, input.to) {
+        (Some(f), Some(t)) => (f, t),
+        (None, None) => {
+            let period = input.period.as_deref().unwrap_or("7d");
+            range(period, now, tz).ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "unknown period `{period}`: use today, 24h, 7d, 30d, month, 12m or all"
+                ))
+            })?
+        }
+        _ => return Err(ApiError::bad_request("give both from and to, or neither")),
+    };
+    if to <= from {
+        return Err(ApiError::bad_request("to must be after from"));
+    }
+    if to - from > 5 * 366 * 86_400 {
+        from = to - 5 * 366 * 86_400;
+    }
+    to = to.min(now + 86_400);
+    let mut filters = Vec::new();
+    for (dim, value) in [
+        ("page", input.page),
+        ("entry", input.entry),
+        ("exit", input.exit),
+        ("source", input.source),
+        ("referrer", input.referrer),
+        ("utm_medium", input.utm_medium),
+        ("utm_campaign", input.utm_campaign),
+        ("country", input.country),
+        ("device", input.device),
+        ("browser", input.browser),
+        ("os", input.os),
+        ("event", input.event),
+    ] {
+        let Some(v) = value.filter(|v| !v.is_empty()) else { continue };
+        let v = if v == "(none)" { String::new() } else { v };
+        if v.is_empty() && matches!(dim, "page" | "event") {
+            continue;
+        }
+        filters.push((dim.to_string(), v));
+    }
+    let q = Query {
+        app_id: app.app_id.clone(),
+        from,
+        to,
+        tz_offset_min: tz,
+        filters,
+        limit: input.limit.unwrap_or(10),
+    };
+    let mut report = ctx.core.analytics.report(&q, now).await?;
+    report["app"] = json!(app.app_id);
+    report["enabled"] = json!(db::app_analytics(&ctx.core.db, &app.app_id).await?);
+    report["filters"] = json!(q
+        .filters
+        .iter()
+        .map(|(d, v)| json!({ "dimension": d, "value": if v.is_empty() { None } else { Some(v) } }))
+        .collect::<Vec<_>>());
+    Reply::ok(report)
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct UpdateInput {
+    app: String,
+    enabled: bool,
+}
+
+async fn update(ctx: Ctx, input: UpdateInput) -> Result<Reply, ApiError> {
+    let app = ctx.app(&input.app, scopes::APPS_WRITE).await?;
+    db::set_app_analytics(&ctx.core.db, &app.app_id, input.enabled).await?;
+    ctx.core.reconcile_routes().await?;
+    Reply::ok(json!({ "app": app.app_id, "enabled": input.enabled }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::range;
+
+    #[test]
+    fn periods() {
+        let now = 1_767_268_800; // 2026-01-01 12:00 UTC
+        let day = 1_767_225_600;
+        assert_eq!(range("today", now, 0), Some((day, day + 86_400)));
+        assert_eq!(range("7d", now, 0), Some((day - 6 * 86_400, day + 86_400)));
+        assert_eq!(range("24h", now, 0), Some((now - 86_400, now)));
+        // UTC+3: the local day started at 21:00 UTC the day before.
+        assert_eq!(range("today", now, 180).unwrap().0, day - 3 * 3600);
+        assert_eq!(range("month", now, 0).unwrap().0, day);
+        assert!(range("week", now, 0).is_none());
+    }
+}

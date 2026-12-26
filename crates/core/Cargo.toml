@@ -46,6 +46,7 @@ lettre = { version = "0.11", default-features = false, features = ["smtp-transpo
 tower.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+maxminddb = "0.27"
 
 [dev-dependencies]
 toml.workspace = true

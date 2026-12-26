@@ -2,6 +2,7 @@
 //! through direct calls.
 
 pub mod accounts;
+pub mod analytics;
 pub mod api;
 pub mod app_id;
 pub mod archive;

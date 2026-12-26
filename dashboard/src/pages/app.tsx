@@ -32,7 +32,7 @@ type AppDetail = {
 type AppCtx = ShellContext & { app: AppDetail | null; reload: () => void; githubOn: boolean };
 
 const GROUPS = [
-  ["App", [["", "Overview"], ["deployments", "Deployments"], ["logs", "Logs"]]],
+  ["App", [["", "Overview"], ["analytics", "Analytics"], ["deployments", "Deployments"], ["logs", "Logs"]]],
   ["Configure", [["env", "Environment"], ["domains", "Domains"], ["addons", "Addons"]]],
   ["Access", [["keys", "API keys"]]],
   ["Manage", [["settings", "Settings"]]],

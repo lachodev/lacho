@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
+use lacho_core::analytics;
 use lacho_core::edge_state::Route;
 use lacho_core::Core;
 use pingora::apps::{HttpPersistentSettings, HttpServerApp, ReusedHttpStream};
@@ -165,12 +166,23 @@ impl EdgeApp {
             return respond(s, 301, &[("location", &location)], Bytes::new()).await;
         }
 
+        let analytics = self
+            .core
+            .edge
+            .route(&host)
+            .is_some_and(|r| r.site.analytics);
+        if analytics && path.starts_with("/_lacho/") {
+            if let Some(done) = self.analytics(s, &path, &host).await {
+                return done;
+            }
+        }
+
         match self.target(&host, &path, s) {
             Target::Api => self.api(s, &host).await,
             Target::Static { dir, route, status } => {
-                self.static_file(s, &dir, &route, status).await
+                self.static_file(s, &dir, &route, status, analytics).await
             }
-            Target::Guest(app) => self.guest(s, &app, &host).await,
+            Target::Guest(app) => self.guest(s, &app, &host, analytics).await,
             Target::NoApp => {
                 page(
                     s,
@@ -206,18 +218,67 @@ impl EdgeApp {
         )
     }
 
+    /// The tracker and its event endpoint. `None`: not ours, route as usual.
+    async fn analytics(
+        &self,
+        s: &mut ServerSession,
+        path: &str,
+        host: &str,
+    ) -> Option<pingora::Result<()>> {
+        let method = s.req_header().method.clone();
+        if path == analytics::SCRIPT_PATH && matches!(method, Method::GET | Method::HEAD) {
+            return Some(
+                respond(
+                    s,
+                    200,
+                    &[
+                        ("content-type", "text/javascript; charset=utf-8"),
+                        ("cache-control", "public, max-age=3600"),
+                    ],
+                    Bytes::from_static(analytics::SCRIPT.as_bytes()),
+                )
+                .await,
+            );
+        }
+        if path != analytics::EVENT_PATH || method != Method::POST {
+            return None;
+        }
+        let route = self.core.edge.route(host)?;
+        let body = match read_body(s, analytics::MAX_EVENT_BYTES).await {
+            Ok(Some(b)) => b,
+            Ok(None) => return Some(too_large(s).await),
+            Err(e) => return Some(Err(e)),
+        };
+        self.core.analytics.record(analytics::Hit {
+            app_id: route.app_id.clone(),
+            host: host.to_string(),
+            ip: s.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip()),
+            user_agent: header_str(s.req_header().headers.get("user-agent")).to_string(),
+            body,
+            ts: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        });
+        Some(respond(s, 202, &[("cache-control", "no-store")], Bytes::new()).await)
+    }
+
     async fn static_file(
         &self,
         s: &mut ServerSession,
         dir: &std::path::Path,
         route: &str,
         status: u16,
+        analytics: bool,
     ) -> pingora::Result<()> {
         let accept = header_str(s.req_header().headers.get("accept-encoding")).to_string();
         let file = match statics::open(dir, route, &accept) {
             Ok(f) => f,
             Err(_) => return page(s, 404, "Not found", "This page does not exist.").await,
         };
+        if analytics && file.content_type.starts_with("text/html") {
+            return self.static_html_with_tracker(s, dir, route, status).await;
+        }
         let vary = statics::has_variants(dir, route);
         let mut header = ResponseHeader::build(status, Some(6))?;
         header.insert_header("content-type", file.content_type)?;
@@ -272,7 +333,60 @@ impl EdgeApp {
         Ok(())
     }
 
-    async fn guest(&self, s: &mut ServerSession, app: &str, host: &str) -> pingora::Result<()> {
+    /// An HTML file with the tracker added. Read whole and sent uncompressed;
+    /// pages are small.
+    async fn static_html_with_tracker(
+        &self,
+        s: &mut ServerSession,
+        dir: &std::path::Path,
+        route: &str,
+        status: u16,
+    ) -> pingora::Result<()> {
+        let file = match statics::open(dir, route, "") {
+            Ok(f) => f,
+            Err(_) => return page(s, 404, "Not found", "This page does not exist.").await,
+        };
+        let raw = match tokio::fs::read(&file.path).await {
+            Ok(b) => b,
+            Err(_) => return Err(pingora::Error::new_str("static file vanished")),
+        };
+        let body = analytics::inject(&raw).unwrap_or(raw);
+        let etag = format!("{}-a\"", file.etag.trim_end_matches('"'));
+        if status == 200
+            && statics::not_modified(
+                s.req_header()
+                    .headers
+                    .get("if-none-match")
+                    .and_then(|v| v.to_str().ok()),
+                &etag,
+            )
+        {
+            let mut header = ResponseHeader::build(304, Some(3))?;
+            header.insert_header("cache-control", file.cache_control)?;
+            header.insert_header("etag", &etag)?;
+            s.write_response_header(Box::new(header)).await?;
+            return s.finish_body().await;
+        }
+        respond(
+            s,
+            status,
+            &[
+                ("content-type", file.content_type),
+                ("cache-control", file.cache_control),
+                ("etag", &etag),
+            ],
+            Bytes::from(body),
+        )
+        .await
+    }
+
+    async fn guest(
+        &self,
+        s: &mut ServerSession,
+        app: &str,
+        host: &str,
+        analytics: bool,
+    ) -> pingora::Result<()> {
         let body = match read_body(s, self.core.config.max_upload_bytes).await? {
             Some(b) => b,
             None => return too_large(s).await,
@@ -315,6 +429,15 @@ impl EdgeApp {
                 return page(s, status, reason(status), &e.to_string()).await;
             }
         };
+        let mut reply = reply;
+        if analytics && is_plain_html(&reply.headers) {
+            if let Some(body) = analytics::inject(&reply.body) {
+                reply.body = body;
+                reply
+                    .headers
+                    .retain(|(n, _)| !n.eq_ignore_ascii_case("etag"));
+            }
+        }
         let mut header = ResponseHeader::build(reply.status, Some(reply.headers.len() + 1))?;
         for (name, value) in &reply.headers {
             let lower = name.to_ascii_lowercase();
@@ -451,6 +574,18 @@ fn decide(route: &Route, path: &str, readable: bool) -> Target {
         },
         _ => Target::NotFound,
     }
+}
+
+/// An HTML reply the edge can safely edit: `text/html`, not compressed.
+fn is_plain_html(headers: &[(String, String)]) -> bool {
+    let get = |k: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.to_ascii_lowercase())
+    };
+    get("content-type").is_some_and(|t| t.starts_with("text/html"))
+        && get("content-encoding").is_none_or(|e| e.trim() == "identity")
 }
 
 fn prefix_matches(path: &str, prefix: &str) -> bool {
@@ -632,6 +767,7 @@ mod tests {
                 static_prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
                 guest_prefixes: Vec::new(),
                 not_found: None,
+                analytics: false,
             }),
         }
     }

@@ -1,3 +1,4 @@
+pub(crate) mod analytics;
 pub(crate) mod apps;
 pub(crate) mod config;
 pub(crate) mod deploys;
@@ -82,6 +83,7 @@ pub(crate) fn rest() -> Vec<Op> {
     ops.extend(deploys::ops());
     ops.extend(config::ops());
     ops.extend(usage::ops());
+    ops.extend(analytics::ops());
     ops
 }
 
