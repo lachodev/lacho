@@ -60,7 +60,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     country TEXT,
     device TEXT,
     browser TEXT,
-    os TEXT
+    os TEXT,
+    browser_version TEXT,
+    os_version TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_app_start ON sessions(app_id, start_ts);
 CREATE INDEX IF NOT EXISTS sessions_visitor ON sessions(app_id, visitor, end_ts);
@@ -110,6 +112,8 @@ struct Event {
     device: Option<String>,
     browser: Option<String>,
     os: Option<String>,
+    browser_version: Option<String>,
+    os_version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +177,20 @@ impl Analytics {
             .connect_with(opts)
             .await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        // Columns added after the first release.
+        for col in ["browser_version", "os_version"] {
+            let (n,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?",
+            )
+            .bind(col)
+            .fetch_one(&pool)
+            .await?;
+            if n == 0 {
+                sqlx::raw_sql(&format!("ALTER TABLE sessions ADD COLUMN {col} TEXT"))
+                    .execute(&pool)
+                    .await?;
+            }
+        }
         let geo_dir = data_dir.join("geoip");
         let geo = find_geoip(&geo_dir);
         if geo.is_none() {
@@ -356,7 +374,7 @@ impl Analytics {
         let salt = self.salt(hit.ts).await?;
         let ip = hit.ip.map(|i| i.to_string()).unwrap_or_default();
         let visitor = visitor_id(&salt, &hit.app_id, &ip, &hit.user_agent);
-        let (browser, os) = user_agent(&hit.user_agent);
+        let agent = user_agent(&hit.user_agent, raw.platform_version.as_deref());
         let country = hit.ip.and_then(|ip| self.country(ip));
         Ok(Some(Event {
             app_id: hit.app_id.clone(),
@@ -370,8 +388,10 @@ impl Analytics {
             utm_campaign: raw.utm_campaign,
             country,
             device: raw.width.map(|w| device(w).to_string()),
-            browser,
-            os,
+            browser: agent.browser,
+            os: agent.os,
+            browser_version: agent.browser_version,
+            os_version: agent.os_version,
         }))
     }
 
@@ -487,8 +507,9 @@ impl Analytics {
                     };
                     sqlx::query(
                         "INSERT INTO sessions (id, app_id, visitor, start_ts, end_ts, pageviews, events, \
-                         entry_path, exit_path, source, referrer, utm_medium, utm_campaign, country, device, browser, os) \
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                         entry_path, exit_path, source, referrer, utm_medium, utm_campaign, country, device, browser, os, \
+                         browser_version, os_version) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
                     .bind(id)
                     .bind(&e.app_id)
@@ -507,6 +528,8 @@ impl Analytics {
                     .bind(&e.device)
                     .bind(&e.browser)
                     .bind(&e.os)
+                    .bind(&e.browser_version)
+                    .bind(&e.os_version)
                     .execute(&mut *tx)
                     .await?;
                     id
@@ -594,9 +617,12 @@ struct Raw {
     utm_medium: Option<String>,
     utm_campaign: Option<String>,
     width: Option<u32>,
+    /// `navigator.userAgentData` platformVersion, where the browser has it.
+    platform_version: Option<String>,
 }
 
-/// `{"n": "pageview" | "leave" | <name>, "u": href, "r": referrer, "w": width, "p": props}`
+/// `{"n": "pageview" | "leave" | <name>, "u": href, "r": referrer, "w": width,
+/// "p": props, "pv": platform version}`
 fn parse_body(body: &Value, host: &str) -> Option<Raw> {
     let name = body.get("n")?.as_str()?.trim();
     let url = body.get("u")?.as_str()?;
@@ -642,6 +668,11 @@ fn parse_body(body: &Value, host: &str) -> Option<Raw> {
             .get("w")
             .and_then(Value::as_u64)
             .map(|w| w.min(100_000) as u32),
+        platform_version: body
+            .get("pv")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            .map(str::to_string),
     })
 }
 
@@ -806,7 +837,7 @@ fn is_bot(ua: &str) -> bool {
 }
 
 /// Browser and operating system names, from the user agent.
-fn user_agent(ua: &str) -> (Option<String>, Option<String>) {
+fn user_agent(ua: &str, platform_version: Option<&str>) -> Agent {
     let has = |p: &str| ua.contains(p);
     let browser = if has("Edg/") || has("EdgA/") || has("EdgiOS/") {
         "Edge"
@@ -845,7 +876,80 @@ fn user_agent(ua: &str) -> (Option<String>, Option<String>) {
         ""
     };
     let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
-    (some(browser), some(os))
+    let browser_version = browser_version(ua, browser).map(|v| format!("{browser} {v}"));
+    let os_version = os_version(ua, os, browser, platform_version).map(|v| format!("{os} {v}"));
+    Agent {
+        browser: some(browser),
+        os: some(os),
+        browser_version,
+        os_version,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Agent {
+    browser: Option<String>,
+    os: Option<String>,
+    /// "Chrome 143", "Safari 26.1".
+    browser_version: Option<String>,
+    /// "iOS 26", "Android 16". Only where the number is real: desktop
+    /// browsers freeze it (every Mac says 10.15.7).
+    os_version: Option<String>,
+}
+
+/// The digits and dots right after `marker`.
+fn version_after<'a>(ua: &'a str, marker: &str) -> Option<&'a str> {
+    let rest = &ua[ua.find(marker)? + marker.len()..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '_'))
+        .unwrap_or(rest.len());
+    Some(&rest[..end]).filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// `n` leading parts of a version: "143.0.7499.40" -> "143".
+fn version_parts(v: &str, n: usize) -> String {
+    v.split(['.', '_']).take(n).collect::<Vec<_>>().join(".")
+}
+
+fn browser_version(ua: &str, browser: &str) -> Option<String> {
+    let markers: &[&str] = match browser {
+        "Edge" => &["Edg/", "EdgA/", "EdgiOS/"],
+        "Opera" => &["OPR/"],
+        "Samsung Internet" => &["SamsungBrowser/"],
+        "Yandex Browser" => &["YaBrowser/"],
+        "Vivaldi" => &["Vivaldi/"],
+        "DuckDuckGo" => &["DuckDuckGo/"],
+        "Firefox" => &["Firefox/", "FxiOS/"],
+        "Chrome" => &["CriOS/", "Chrome/", "Chromium/"],
+        // Safari's own version; features follow it, minor releases too.
+        "Safari" => return version_after(ua, "Version/").map(|v| version_parts(v, 2)),
+        _ => return None,
+    };
+    markers
+        .iter()
+        .find_map(|m| version_after(ua, m))
+        .map(|v| version_parts(v, 1))
+}
+
+fn os_version(ua: &str, os: &str, browser: &str, platform_version: Option<&str>) -> Option<String> {
+    let major = |v: &str| Some(version_parts(v, 1)).filter(|m| m != "0" && !m.is_empty());
+    match os {
+        // Since iOS 26 the user agent says "OS 18_6" whatever the version;
+        // Safari's version matches iOS, so trust that.
+        "iOS" if browser == "Safari" => version_after(ua, "Version/").and_then(major),
+        "iOS" => {
+            let v = version_after(ua, " OS ")?;
+            (version_parts(v, 2) != "18.6").then(|| major(v)).flatten()
+        }
+        // Chrome's user agent always says "Android 10; K"; its client hint
+        // has the real version. Other browsers still send it.
+        "Android" => match platform_version {
+            Some(pv) => major(pv),
+            None if ua.contains("Android 10; K)") => None,
+            None => version_after(ua, "Android ").and_then(major),
+        },
+        _ => None,
+    }
 }
 
 /// Put the tracker tag into an HTML page: before `</head>`, else before
@@ -880,7 +984,7 @@ fn find_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Dimensions a report can be filtered and broken down by.
 pub const DIMENSIONS: &[&str] = &[
     "page", "entry", "exit", "source", "referrer", "utm_medium", "utm_campaign", "country",
-    "device", "browser", "os", "event",
+    "device", "browser", "browser_version", "os", "os_version", "event",
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -913,6 +1017,8 @@ fn session_column(dim: &str) -> Option<&'static str> {
         "device" => "s.device",
         "browser" => "s.browser",
         "os" => "s.os",
+        "browser_version" => "s.browser_version",
+        "os_version" => "s.os_version",
         _ => return None,
     })
 }
@@ -1205,6 +1311,10 @@ mod tests {
         assert_eq!(raw.source.as_deref(), Some("X"));
         assert_eq!(raw.referrer.as_deref(), Some("t.co"));
         assert!(matches!(raw.kind, Kind::Custom { ref name, ref props } if name == "signup" && props.as_deref() == Some("{\"plan\":\"pro\"}")));
+        let pv = |v: Value| parse_body(&json!({"n":"pageview","u":"/","pv":v}), "a").unwrap().platform_version;
+        assert_eq!(pv(json!("16.0.0")).as_deref(), Some("16.0.0"));
+        assert_eq!(pv(json!("16; drop")), None);
+        assert_eq!(pv(json!(16)), None);
         assert!(parse_body(&json!({"n":"pageview"}), "a").is_none());
         assert!(parse_body(&json!({"n":"","u":"/"}), "a").is_none());
     }
@@ -1215,10 +1325,25 @@ mod tests {
         let win_edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0";
         let android = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
         let iphone_chrome = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/120.0 Mobile/15E148 Safari/604.1";
-        assert_eq!(user_agent(mac_safari), (Some("Safari".into()), Some("macOS".into())));
-        assert_eq!(user_agent(win_edge), (Some("Edge".into()), Some("Windows".into())));
-        assert_eq!(user_agent(android), (Some("Chrome".into()), Some("Android".into())));
-        assert_eq!(user_agent(iphone_chrome), (Some("Chrome".into()), Some("iOS".into())));
+        let agent = |ua, pv| {
+            let a = user_agent(ua, pv);
+            (a.browser, a.browser_version, a.os, a.os_version)
+        };
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(agent(mac_safari, None), (s("Safari"), s("Safari 17.1"), s("macOS"), None));
+        assert_eq!(agent(win_edge, None), (s("Edge"), s("Edge 120"), s("Windows"), None));
+        assert_eq!(agent(android, None), (s("Chrome"), s("Chrome 120"), s("Android"), s("Android 14")));
+        assert_eq!(agent(iphone_chrome, None), (s("Chrome"), s("Chrome 120"), s("iOS"), s("iOS 17")));
+        // Frozen versions: Chrome on Android says 10; K, iOS 26 says 18_6.
+        let android_frozen = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36";
+        assert_eq!(agent(android_frozen, None).3, None);
+        assert_eq!(agent(android_frozen, Some("16.0.0")).3, s("Android 16"));
+        let ios26_safari = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1";
+        assert_eq!(agent(ios26_safari, None), (s("Safari"), s("Safari 26.1"), s("iOS"), s("iOS 26")));
+        let ios26_chrome = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0.7499.92 Mobile/15E148 Safari/604.1";
+        assert_eq!(agent(ios26_chrome, None), (s("Chrome"), s("Chrome 143"), s("iOS"), None));
+        let firefox = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0";
+        assert_eq!(agent(firefox, None).1, s("Firefox 146"));
         assert!(is_bot("Googlebot/2.1"));
         assert!(is_bot("curl/8.4.0"));
         assert!(is_bot(""));
@@ -1270,6 +1395,30 @@ mod tests {
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         e.write_all(bytes).unwrap();
         e.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn old_databases_gain_version_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = SqliteConnectOptions::new()
+            .filename(dir.path().join("analytics.db"))
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new().connect_with(opts).await.unwrap();
+        let old = SCHEMA.replace("    os TEXT,\n    browser_version TEXT,\n    os_version TEXT\n", "    os TEXT\n");
+        assert_ne!(old, SCHEMA);
+        sqlx::raw_sql(&old).execute(&pool).await.unwrap();
+        pool.close().await;
+        let a = Analytics::open(dir.path()).await.unwrap();
+        let cols: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('sessions')")
+            .fetch_all(&a.pool)
+            .await
+            .unwrap();
+        let cols: Vec<_> = cols.into_iter().map(|c| c.0).collect();
+        assert!(cols.contains(&"browser_version".to_string()), "{cols:?}");
+        assert!(cols.contains(&"os_version".to_string()), "{cols:?}");
+        drop(a);
+        // Opening again is a no-op.
+        Analytics::open(dir.path()).await.unwrap();
     }
 
     #[tokio::test]

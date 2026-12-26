@@ -32,7 +32,7 @@ const PERIODS = [
   ["all", "All time"],
 ] as const;
 
-const DIMENSIONS = ["page", "entry", "exit", "source", "referrer", "utm_medium", "utm_campaign", "country", "device", "browser", "os", "event"] as const;
+const DIMENSIONS = ["page", "entry", "exit", "source", "referrer", "utm_medium", "utm_campaign", "country", "device", "browser", "browser_version", "os", "os_version", "event"] as const;
 type Dim = (typeof DIMENSIONS)[number];
 
 const DIM_LABEL: Record<Dim, string> = {
@@ -46,7 +46,9 @@ const DIM_LABEL: Record<Dim, string> = {
   country: "Country",
   device: "Device",
   browser: "Browser",
+  browser_version: "Browser version",
   os: "OS",
+  os_version: "OS version",
   event: "Event",
 };
 
@@ -64,7 +66,7 @@ function flag(code: string) {
 }
 
 function label(dim: Dim, value: string | null) {
-  if (value === null) return dim === "source" || dim === "referrer" ? "Direct / None" : dim === "utm_medium" || dim === "utm_campaign" ? "(none)" : "Unknown";
+  if (value === null) return dim === "source" || dim === "referrer" ? "Direct / None" : dim === "utm_medium" || dim === "utm_campaign" ? "(none)" : dim.endsWith("_version") ? "Unknown version" : "Unknown";
   if (dim === "country") return `${flag(value)} ${regionNames?.of(value) || value}`.trim();
   return value;
 }
@@ -245,7 +247,7 @@ export function Analytics() {
             ) : undefined
           }
         />
-        <Breakdown title="Devices" report={report} tabs={[["device", "Devices"], ["browser", "Browsers"], ["os", "Operating systems"]]} onPick={setParam} />
+        <Breakdown title="Devices" report={report} tabs={deviceTabs(params.get("browser"), params.get("os"))} onPick={setParam} />
       </div>
       <Breakdown
         title="Custom events"
@@ -399,6 +401,15 @@ function Chart({ points, interval, metric }: { points: Point[]; interval: "hour"
   );
 }
 
+/** Picking a browser, or iOS or Android, shows its versions in that tab. */
+function deviceTabs(browser: string | null, os: string | null): [Dim, string][] {
+  return [
+    ["device", "Devices"],
+    browser ? ["browser_version", `${browser} versions`] : ["browser", "Browsers"],
+    os === "iOS" || os === "Android" ? ["os_version", `${os} versions`] : ["os", "Operating systems"],
+  ];
+}
+
 function Breakdown({
   title, report, tabs, onPick, countLabel = {}, note,
 }: {
@@ -409,7 +420,9 @@ function Breakdown({
   countLabel?: Partial<Record<Dim, string>>;
   note?: ReactNode;
 }) {
-  const [tab, setTab] = useState<Dim>(tabs[0][0]);
+  // By position, so a tab can switch to a drill-down (Chrome -> its versions).
+  const [index, setIndex] = useState(0);
+  const tab = tabs[Math.min(index, tabs.length - 1)][0];
   const rows = report.breakdowns[tab] || [];
   const top = Math.max(1, ...rows.map((r) => r.visitors));
   const filtered = report.filters.some((f) => f.dimension === tab);
@@ -419,8 +432,8 @@ function Breakdown({
         <CardTitle className="text-sm">{tabs.length === 1 ? tabs[0][1] : title}</CardTitle>
         {tabs.length > 1 && (
           <div className="flex flex-wrap gap-1">
-            {tabs.map(([d, l]) => (
-              <button key={d} type="button" onClick={() => setTab(d)} className={cn("rounded-md px-2 py-1 text-xs", tab === d ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:text-foreground")}>
+            {tabs.map(([d, l], i) => (
+              <button key={d} type="button" onClick={() => setIndex(i)} className={cn("rounded-md px-2 py-1 text-xs", tab === d ? "bg-muted font-medium text-foreground" : "text-muted-foreground hover:text-foreground")}>
                 {l}
               </button>
             ))}

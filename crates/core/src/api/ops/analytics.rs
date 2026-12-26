@@ -16,7 +16,7 @@ pub fn ops() -> Vec<Op> {
             "analytics.get",
             Method::GET,
             "/v1/apps/{app}/analytics",
-            "Web analytics for an app: visitors, visits, page views, bounce rate and visit duration against the period before, a time series, and the top pages, entry and exit pages, sources, referrers, UTM tags, countries, devices, browsers, operating systems and custom events. period is today, 24h, 7d (default), 30d, month, 12m or all; or give from and to as Unix seconds. Filter by any dimension (page, entry, exit, source, referrer, utm_medium, utm_campaign, country, device, browser, os, event); the value (none) matches visits without one, such as Direct for source.",
+            "Web analytics for an app: visitors, visits, page views, bounce rate and visit duration against the period before, a time series, and the top pages, entry and exit pages, sources, referrers, UTM tags, countries, devices, browsers and their versions, operating systems (with iOS and Android versions) and custom events. period is today, 24h, 7d (default), 30d, month, 12m or all; or give from and to as Unix seconds. Filter by any dimension (page, entry, exit, source, referrer, utm_medium, utm_campaign, country, device, browser, browser_version, os, os_version, event); the value (none) matches visits without one, such as Direct for source.",
             get,
         ),
         op(
@@ -67,7 +67,9 @@ struct GetInput {
     country: Option<String>,
     device: Option<String>,
     browser: Option<String>,
+    browser_version: Option<String>,
     os: Option<String>,
+    os_version: Option<String>,
     event: Option<String>,
 }
 
@@ -131,7 +133,9 @@ async fn get(ctx: Ctx, input: GetInput) -> Result<Reply, ApiError> {
         ("country", input.country),
         ("device", input.device),
         ("browser", input.browser),
+        ("browser_version", input.browser_version),
         ("os", input.os),
+        ("os_version", input.os_version),
         ("event", input.event),
     ] {
         let Some(v) = value.filter(|v| !v.is_empty()) else { continue };
