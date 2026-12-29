@@ -158,6 +158,20 @@ struct DirEnt {
     d_name: [u8; 256],
 }
 
+extern "C" {
+    fn __real_readdir(dirp: *mut u8) -> *mut u8;
+    fn __real_closedir(dirp: *mut u8) -> i32;
+}
+
+/// Marks a `DIR*` that is a [`ListedDir`]. `fdopendir` (`remove_dir_all`
+/// lists folders by descriptor) returns the C library's own, whose address is
+/// always even.
+const LISTED: usize = 1;
+
+fn listed(dirp: *mut u8) -> Option<*mut ListedDir> {
+    (dirp.addr() & LISTED != 0).then(|| dirp.map_addr(|a| a & !LISTED).cast())
+}
+
 /// `std::fs::read_dir` calls `opendir`. The listing runs on the host worker.
 /// This thread keeps polling other tasks until the names are ready.
 #[export_name = "__wrap_opendir"]
@@ -191,7 +205,9 @@ pub unsafe extern "C" fn wrap_opendir(path: *const i8) -> *mut u8 {
             d_type: 0,
             d_name: [0; 256],
         },
-    })) as *mut u8
+    }))
+    .cast::<u8>()
+    .map_addr(|a| a | LISTED)
 }
 
 #[export_name = "__wrap_readdir"]
@@ -199,7 +215,10 @@ pub unsafe extern "C" fn wrap_readdir(dirp: *mut u8) -> *mut u8 {
     if dirp.is_null() {
         return std::ptr::null_mut();
     }
-    let dir = unsafe { &mut *(dirp as *mut ListedDir) };
+    let Some(dir) = listed(dirp) else {
+        return unsafe { __real_readdir(dirp) };
+    };
+    let dir = unsafe { &mut *dir };
     if dir.at >= dir.names.len() {
         return std::ptr::null_mut();
     }
@@ -214,8 +233,12 @@ pub unsafe extern "C" fn wrap_readdir(dirp: *mut u8) -> *mut u8 {
 
 #[export_name = "__wrap_closedir"]
 pub unsafe extern "C" fn wrap_closedir(dirp: *mut u8) -> i32 {
-    if !dirp.is_null() {
-        drop(unsafe { Box::from_raw(dirp as *mut ListedDir) });
+    if dirp.is_null() {
+        return 0;
+    }
+    match listed(dirp) {
+        Some(dir) => drop(unsafe { Box::from_raw(dir) }),
+        None => return unsafe { __real_closedir(dirp) },
     }
     0
 }

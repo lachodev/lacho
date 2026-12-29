@@ -41,6 +41,7 @@ async fn serve() -> u8 {
         .route("/view", get(view))
         .route("/seeded", get(seeded))
         .route("/fs", get(files))
+        .route("/remove-tree", get(remove_tree))
         .route("/process", get(process))
         .route("/tasks", get(tasks))
         .route("/std", get(std_roundtrip))
@@ -137,6 +138,23 @@ async fn crates() -> String {
         .and_then(|()| std::fs::read_to_string("latest.txt"))
         .unwrap_or_else(|e| e.to_string());
     format!("{size} {raw} {} {link}", roots > 100)
+}
+
+/// `remove_dir_all` lists a folder by its descriptor, `read_dir` by its path.
+async fn remove_tree() -> String {
+    std::fs::create_dir_all("tree/a/b").unwrap();
+    std::fs::create_dir_all("tree/empty").unwrap();
+    for name in ["tree/one.txt", "tree/a/two.txt", "tree/a/b/three.txt"] {
+        std::fs::write(name, name).unwrap();
+    }
+    let mut names: Vec<_> = std::fs::read_dir("tree")
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let removed = std::fs::remove_dir_all("tree").map_err(|e| e.to_string());
+    let missing = std::fs::remove_dir_all("tree").map_err(|e| e.kind());
+    format!("{names:?} {removed:?} {} {missing:?}", std::path::Path::new("tree").exists())
 }
 
 /// A name through `std::net`, as reqwest and hyper resolve one.

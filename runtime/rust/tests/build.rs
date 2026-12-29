@@ -4424,6 +4424,10 @@ async fn a_framework_program_runs_with_its_env_files_and_commands() {
     assert_eq!(get(&rt, "program-app", "/env"), "hi from env");
     assert_eq!(get(&rt, "program-app", "/view"), "<h1>shipped view</h1>\n");
     assert_eq!(get(&rt, "program-app", "/fs"), r#"world 11 ["b.txt"] true false"#);
+    assert_eq!(
+        get(&rt, "program-app", "/remove-tree"),
+        r#"["a", "empty", "one.txt"] Ok(()) false Err(NotFound)"#
+    );
     assert_eq!(get(&rt, "program-app", "/process"), "Unsupported");
     assert_eq!(get(&rt, "program-app", "/tasks"), "7");
     let std = get(&rt, "program-app", "/std");
