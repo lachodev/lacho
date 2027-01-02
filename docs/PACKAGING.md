@@ -7,6 +7,8 @@ One amd64 deb. On a Mac it cross-compiles with Zig. On Linux x86_64 it builds na
 # dist/lacho_<version>_amd64.deb
 ```
 
+On a Mac it also builds `target/release/lacho` for the Mac from the same commit. That is the `lacho` to build apps with on this machine (`lacho deploy --build-here`, and `deploy_folder` in `lacho mcp`). A server takes a package only from a Lacho of its own build (version and commit, `lacho` in `system.status`), so after installing a release that binary still matches it. Restart `lacho mcp` clients after a release, because a running one keeps the binary it started with.
+
 The package installs:
 
 | Path | What |

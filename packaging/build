@@ -52,9 +52,12 @@ else
   }
   cargo zigbuild --release -p lacho --target "$target"
   release_dir="target/${target}/release"
-  # The dashboard is built here, by this machine's own lacho.
-  cargo build -p lacho
-  host_lacho=target/debug/lacho
+  # This machine's own Lacho, from the same commit as the package: it builds
+  # the dashboard below, and it is the `lacho` that builds apps here for the
+  # server (`lacho deploy --build-here`, `lacho mcp`'s deploy_folder), which
+  # takes only packages from a Lacho of its own build.
+  cargo build --release -p lacho
+  host_lacho=target/release/lacho
 fi
 cpu=x86_64
 [[ $arch == arm64 ]] && cpu=aarch64

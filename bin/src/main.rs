@@ -13,7 +13,9 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "lacho",
-    version,
+    // Version and commit: what a server compares before it takes a package
+    // built here.
+    version = lacho_runtime::LACHO_BUILD,
     about = "Run apps, the edge, the API and the dashboard from one binary"
 )]
 struct Cli {
